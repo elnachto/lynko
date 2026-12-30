@@ -1,8 +1,7 @@
 [package]
-name = "lynko-nucleo"
+name = "lynko"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-memchr = "2"
-rayon = "1"
+lynko-core = { path = "../core" }
