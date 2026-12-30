@@ -53,3 +53,10 @@ pub fn animations() -> bool {
 pub fn spanish() -> bool {
     std::env::var("LANG").is_ok_and(|language| language.starts_with("es"))
 }
+
+pub fn text_scale() -> f32 {
+    std::env::var("LYNKO_TEXT")
+        .ok()
+        .and_then(|scale| scale.parse().ok())
+        .unwrap_or(1.0)
+}

@@ -1,6 +1,6 @@
 import { ListView, ScrollView, Slider, Palette } from "std-widgets.slint";
 import { Look, Say, Shape } from "look.slint";
-import { Glyph, Tool, Choice, Swatch, Segment, Heading } from "parts.slint";
+import { Caption, Glyph, Tool, Choice, Swatch, Segment, Heading } from "parts.slint";
 import "fonts/Figtree-400.ttf";
 import "fonts/Figtree-500.ttf";
 import "fonts/Figtree-600.ttf";
@@ -28,6 +28,7 @@ export component AppWindow inherits Window {
     in property <[Place]> quick;
     in property <[DriveInfo]> drives;
     in property <bool> at-home;
+    in property <bool> show-quick;
     in property <string> status;
     in property <string> message;
     in property <bool> can-back;
@@ -87,11 +88,19 @@ export component AppWindow inherits Window {
     callback terminal;
     callback system-changed;
 
-    property <length> cell-width: view == 0 ? 196px : view == 1 ? 152px : view == 2 ? 118px : 236px;
-    property <length> cell-height: view == 0 ? 188px : view == 1 ? 146px : view == 2 ? 104px : view == 3 ? 36px : 38px;
+    property <length> cell-width: view == 0 ? 196px : view == 1 ? 148px : view == 2 ? 112px * Look.scale : 236px * Look.scale;
+    property <length> cell-height: view < 3 ? icon-side + 24px + 34px * Look.scale : view == 3 ? 32px * Look.scale : Look.row;
     property <length> icon-side: view == 0 ? 128px : view == 1 ? 88px : view == 2 ? 52px : 22px;
     property <length> menu-x;
     property <length> menu-y;
+    property <bool> closing;
+    property <bool> menu-moving;
+    property <duration> menu-started;
+    property <float> menu-part: menu-moving ? clamp((animation-tick() - menu-started) / 180ms, 0, 1) : 1;
+    property <float> menu-fade: closing ? 0 : 1;
+    property <float> menu-shown: (1 - (1 - menu-part) * (1 - menu-part) * (1 - menu-part)) * menu-fade;
+    animate menu-fade { duration: closing ? 90ms : 0ms; }
+    changed menu-part => { if (root.menu-part >= 1) { root.menu-moving = false; } }
     property <duration> started;
     property <bool> moving;
     property <length> from-x;
@@ -101,13 +110,15 @@ export component AppWindow inherits Window {
     changed system-dark => { root.system-changed(); }
 
     title: "Lynko";
+    no-frame: true;
+    resize-border-width: root.maximized ? 0px : 5px;
     preferred-width: 1240px;
     preferred-height: 800px;
     min-width: 820px;
     min-height: 480px;
     background: Look.window;
     default-font-family: "Figtree";
-    default-font-size: 14px;
+    default-font-size: Look.body;
     forward-focus: keys;
 
     public function enter(x: length, y: length) {
@@ -120,6 +131,23 @@ export component AppWindow inherits Window {
             settle.running = false;
             settle.running = true;
         }
+    }
+
+    function close-menu() {
+        if (Look.motion) {
+            root.closing = true;
+            closer.running = true;
+        } else {
+            root.menu = 0;
+        }
+    }
+
+    function open-menu(kind: int) {
+        closer.running = false;
+        root.closing = false;
+        root.menu-started = animation-tick();
+        root.menu-moving = Look.motion;
+        root.menu = kind;
     }
 
     pure function arrival(index: int) -> float {
@@ -152,9 +180,15 @@ export component AppWindow inherits Window {
 
     function context(index: int, x: length, y: length) {
         root.pick(index);
-        root.menu-x = min(x, root.width - 290px);
-        root.menu-y = min(y, root.height - 300px);
-        root.menu = 3;
+        root.menu-x = min(x, root.width - 290px * Look.scale);
+        root.menu-y = min(y, root.height - 250px * Look.scale);
+        root.open-menu(3);
+    }
+
+    closer := Timer {
+        interval: 110ms;
+        running: false;
+        triggered => { root.menu = 0; root.closing = false; self.running = false; }
     }
 
     settle := Timer {
@@ -165,7 +199,7 @@ export component AppWindow inherits Window {
 
     keys := FocusScope {
         key-pressed(event) => {
-            if (event.text == Key.Escape && root.menu != 0) { root.menu = 0; return accept; }
+            if (event.text == Key.Escape && root.menu != 0) { root.close-menu(); return accept; }
             if (event.modifiers.control) {
                 if (event.text == "t") { root.new-tab(); return accept; }
                 if (event.text == "w") { root.close-tab(root.tab); return accept; }
@@ -194,43 +228,56 @@ export component AppWindow inherits Window {
 
         VerticalLayout {
             header := Rectangle {
-                height: 44px;
-                Image { x: 14px; y: 11px; width: 28px; height: 22px; source: root.logo; }
-                for info[i] in root.tabs: Rectangle {
-                    x: 54px + i * (self.width + 2px);
-                    y: 6px;
-                    width: min(210px, (header.width - 110px) / max(1, root.tabs.length) - 2px);
-                    height: 38px;
-                    border-top-left-radius: 10px;
-                    border-top-right-radius: 10px;
-                    background: i == root.tab ? Look.pane : tab-touch.has-hover ? Look.nav : transparent;
-                    animate background { duration: Look.quick; }
-                    accessible-role: AccessibleRole.tab;
-                    accessible-label: info.name;
-                    accessible-action-default => { root.pick-tab(i); }
-                    tab-touch := TouchArea {
-                        clicked => { root.pick-tab(i); }
-                        pointer-event(event) => {
-                            if (event.button == PointerEventButton.middle && event.kind == PointerEventKind.up) { root.close-tab(i); }
+                height: 40px;
+                property <length> tab-width: min(210px, (header.width - 270px) / max(1, root.tabs.length) - 2px);
+                WindowMoveArea {
+                    TouchArea { double-clicked => { root.maximized = !root.maximized; } }
+                    Image { x: 14px; y: 9px; width: 28px; height: 22px; source: root.logo; }
+                    for info[i] in root.tabs: Rectangle {
+                        x: 54px + i * (header.tab-width + 2px);
+                        y: 6px;
+                        width: header.tab-width;
+                        height: 34px;
+                        border-top-left-radius: 10px;
+                        border-top-right-radius: 10px;
+                        background: i == root.tab ? Look.pane : tab-touch.has-hover ? Look.nav : transparent;
+                        animate background { duration: Look.quick; }
+                        accessible-role: AccessibleRole.tab;
+                        accessible-label: info.name;
+                        accessible-action-default => { root.pick-tab(i); }
+                        tab-touch := TouchArea {
+                            clicked => { root.pick-tab(i); }
+                            pointer-event(event) => {
+                                if (event.button == PointerEventButton.middle && event.kind == PointerEventKind.up) { root.close-tab(i); }
+                            }
                         }
+                        Image { x: 12px; width: 17px; height: 17px; source: info.icon; }
+                        Text { x: 38px; width: parent.width - 72px; text: info.name; color: Look.ink; font-weight: 600; overflow: elide; }
+                        Tool { x: parent.width - 31px; width: 25px; height: 25px; side: 13px; shape: Shape.close; label: Say.t("Close tab", "Cerrar pestaña"); clicked => { root.close-tab(i); } }
                     }
-                    Image { x: 12px; width: 18px; height: 18px; source: info.icon; }
-                    Text { x: 39px; width: parent.width - 74px; text: info.name; color: Look.ink; font-weight: 600; overflow: elide; }
-                    Tool { x: parent.width - 32px; width: 26px; height: 26px; side: 13px; shape: Shape.close; label: Say.t("Close tab", "Cerrar pestaña"); clicked => { root.close-tab(i); } }
+                    Tool {
+                        x: 58px + root.tabs.length * (header.tab-width + 2px);
+                        y: 7px;
+                        width: 30px;
+                        height: 30px;
+                        side: 17px;
+                        shape: Shape.plus;
+                        label: Say.t("New tab", "Pestaña nueva");
+                        clicked => { root.new-tab(); }
+                    }
                 }
-                Tool {
-                    x: 58px + root.tabs.length * (min(210px, (header.width - 110px) / max(1, root.tabs.length) - 2px) + 2px);
-                    y: 8px;
-                    width: 32px;
-                    height: 32px;
-                    side: 18px;
-                    shape: Shape.plus;
-                    label: Say.t("New tab", "Pestaña nueva");
-                    clicked => { root.new-tab(); }
+                HorizontalLayout {
+                    x: header.width - 138px;
+                    width: 138px;
+                    height: 34px;
+                    y: 0px;
+                    Caption { shape: Shape.minimize; label: Say.t("Minimize", "Minimizar"); clicked => { root.minimized = true; } }
+                    Caption { shape: root.maximized ? Shape.restore : Shape.maximize; label: root.maximized ? Say.t("Restore", "Restaurar") : Say.t("Maximize", "Maximizar"); clicked => { root.maximized = !root.maximized; } }
+                    Caption { shape: Shape.close; danger: true; label: Say.t("Close", "Cerrar"); clicked => { root.close(); } }
                 }
             }
             Rectangle {
-                height: 54px;
+                height: Look.tool + 16px;
                 background: Look.pane;
                 HorizontalLayout {
                     padding: 8px;
@@ -256,7 +303,7 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     alignment: center;
                                     Rectangle {
-                                        height: 30px;
+                                        height: 28px * Look.scale;
                                         border-radius: 7px;
                                         background: crumb-touch.has-hover ? Look.nav : transparent;
                                         accessible-role: button;
@@ -271,7 +318,7 @@ export component AppWindow inherits Window {
                     }
                     Rectangle { width: 4px; }
                     Rectangle {
-                        width: 270px;
+                        width: 250px * Look.scale;
                         border-radius: 9px;
                         background: Look.window;
                         border-width: filter-input.has-focus ? 2px : 0px;
@@ -295,15 +342,15 @@ export component AppWindow inherits Window {
                 }
             }
             Rectangle {
-                height: 47px;
+                height: Look.tool + 9px;
                 background: Look.pane;
                 HorizontalLayout {
                     padding-left: 12px;
                     padding-right: 12px;
                     padding-bottom: 9px;
                     spacing: 4px;
-                    sort-tool := Tool { shape: Shape.sort; text: Say.t("Sort", "Ordenar"); menu: true; enabled: !root.at-home; on: root.menu == 1; clicked => { root.menu = 1; } }
-                    view-tool := Tool { shape: Shape.grid; text: Say.t("View", "Ver"); menu: true; enabled: !root.at-home; on: root.menu == 2; clicked => { root.menu = 2; } }
+                    sort-tool := Tool { shape: Shape.sort; text: Say.t("Sort", "Ordenar"); menu: true; enabled: !root.at-home; on: root.menu == 1; clicked => { root.open-menu(1); } }
+                    view-tool := Tool { shape: Shape.grid; text: Say.t("View", "Ver"); menu: true; enabled: !root.at-home; on: root.menu == 2; clicked => { root.open-menu(2); } }
                     Rectangle { horizontal-stretch: 1; }
                     Tool { shape: Shape.palette; text: Say.t("Customize", "Personalizar"); on: root.painting; clicked => { root.painting = !root.painting; } }
                     Tool { shape: Shape.side; text: Say.t("Details", "Detalles"); enabled: !root.at-home; on: root.details && !root.painting && !root.at-home; clicked => { if (root.painting) { root.painting = false; } else { root.toggle-details(); } } }
@@ -312,38 +359,41 @@ export component AppWindow inherits Window {
             }
             HorizontalLayout {
                 Rectangle {
-                    width: 226px;
+                    width: 212px * Look.scale;
                     ScrollView {
-                        content-height: 24px + root.places.length * 37px + 20px;
-                        content-width: 226px;
+                        content-height: 40px + root.places.length * Look.row;
+                        content-width: 212px * Look.scale;
                         if root.place >= 0: Rectangle {
                             x: 8px;
-                            y: 10px + root.place * 37px + (root.place > 0 ? 10px : 0px) + (root.places[root.place].gap ? 10px : 0px);
-                            width: 210px;
-                            height: 36px;
+                            y: 10px + root.place * Look.row + (root.place > 0 ? 10px : 0px) + (root.places[root.place].gap ? 10px : 0px);
+                            width: 212px * Look.scale - 16px;
+                            height: Look.row - 1px;
                             border-radius: 8px;
                             background: Look.pane;
                             animate y { duration: Look.glide; easing: cubic-bezier(0.2, 0.9, 0.25, 1.08); }
                         }
                         for info[i] in root.places: Rectangle {
                             x: 8px;
-                            y: 10px + i * 37px + (i > 0 ? 10px : 0px) + (info.gap ? 10px : 0px);
-                            width: 210px;
-                            height: 36px;
+                            y: 10px + i * Look.row + (i > 0 ? 10px : 0px) + (info.gap ? 10px : 0px);
+                            width: 212px * Look.scale - 16px;
+                            height: Look.row - 1px;
                             border-radius: 8px;
                             background: place-touch.has-hover && i != root.place ? Look.nav : transparent;
                             animate background { duration: Look.quick; }
                             accessible-role: button;
                             accessible-label: info.name;
                             accessible-action-default => { root.visit(i); }
-                            Image { x: 10px; width: 22px; height: 22px; source: info.icon; }
-                            Text { x: 43px; width: parent.width - 50px; text: info.name; color: Look.ink; font-weight: i == root.place ? 700 : 500; overflow: elide; }
+                            Image { x: 10px; width: 20px; height: 20px; source: info.icon; }
+                            Text { x: 40px; width: parent.width - 47px; text: info.name; color: Look.ink; font-weight: i == root.place ? 700 : 500; overflow: elide; }
                             place-touch := TouchArea { clicked => { root.visit(i); } }
                         }
                     }
                 }
                 content := Rectangle {
-                    out property <length> space: self.height - (root.view == 4 ? 50px : 16px);
+                    out property <bool> dates: self.width > 640px * Look.scale;
+                    out property <bool> kinds: self.width > 460px * Look.scale;
+                    out property <length> tail: (118px + (kinds ? 160px : 0px) + (dates ? 150px : 0px)) * Look.scale;
+                    out property <length> space: self.height - (root.view == 4 ? 16px + Look.row : 16px);
                     horizontal-stretch: 1;
                     background: Look.pane;
                     clip: true;
@@ -357,8 +407,8 @@ export component AppWindow inherits Window {
                             padding: 20px;
                             spacing: 12px;
                             alignment: start;
-                            Text { text: Say.t("Quick access", "Acceso rápido"); color: Look.ink; font-size: 16px; font-weight: 700; }
-                            quick-area := Rectangle {
+                            if root.show-quick: Text { text: Say.t("Quick access", "Acceso rápido"); color: Look.ink; font-size: Look.title; font-weight: 700; }
+                            if root.show-quick: quick-area := Rectangle {
                                 property <int> across: max(1, floor(self.width / 150px));
                                 property <length> part: self.width / across;
                                 height: ceil(root.quick.length / across) * 128px;
@@ -379,18 +429,18 @@ export component AppWindow inherits Window {
                                     quick-touch := TouchArea { clicked => { root.visit-quick(i); } }
                                 }
                             }
-                            Text { text: Say.t("Drives", "Discos y memorias"); color: Look.ink; font-size: 16px; font-weight: 700; }
+                            Text { text: Say.t("Drives", "Discos y memorias"); color: Look.ink; font-size: Look.title; font-weight: 700; }
                             drive-area := Rectangle {
-                                property <int> across: max(1, floor(self.width / 260px));
+                                property <int> across: max(1, floor(self.width / (250px * Look.scale)));
                                 property <length> part: self.width / across;
-                                height: ceil(root.drives.length / across) * 98px;
+                                height: ceil(root.drives.length / across) * (88px * Look.scale + 10px);
                                 for info[i] in root.drives: Rectangle {
                                     property <float> late: root.arrival(i + root.quick.length);
                                     property <float> rest: (1 - late) * (1 - late) * (1 - late);
                                     x: mod(i, drive-area.across) * drive-area.part + root.from-x * rest;
-                                    y: floor(i / drive-area.across) * 98px + root.from-y * rest;
+                                    y: floor(i / drive-area.across) * (88px * Look.scale + 10px) + root.from-y * rest;
                                     width: drive-area.part - 10px;
-                                    height: 88px;
+                                    height: 88px * Look.scale;
                                     opacity: 1 - rest;
                                     border-radius: 12px;
                                     border-width: 1px;
@@ -404,14 +454,14 @@ export component AppWindow inherits Window {
                                     Text { x: parent.width - self.width - 14px; y: 14px; text: info.format; color: Look.muted; }
                                     Rectangle {
                                         x: 76px;
-                                        y: 39px;
+                                        y: 39px * Look.scale;
                                         width: parent.width - 90px;
                                         height: 7px;
                                         border-radius: 3.5px;
                                         background: Look.line;
                                         Rectangle { x: 0px; width: parent.width * info.used; border-radius: 3.5px; background: Look.bar; }
                                     }
-                                    Text { x: 76px; y: 55px; text: info.free; color: Look.muted; font-size: 13px; }
+                                    Text { x: 76px; y: 55px * Look.scale; text: info.free; color: Look.muted; font-size: Look.small; }
                                     drive-touch := TouchArea { clicked => { root.visit-drive(i); } }
                                 }
                             }
@@ -421,30 +471,30 @@ export component AppWindow inherits Window {
                     if !root.at-home && root.view == 4: VerticalLayout {
                         padding: 8px;
                         Rectangle {
-                            height: 34px;
-                            property <length> tail: 438px;
+                            height: Look.row;
                             for title[i] in [Say.t("Name", "Nombre"), Say.t("Modified", "Modificado"), Say.t("Type", "Tipo"), Say.t("Size", "Tamaño")]: Rectangle {
-                                x: i == 0 ? 0px : i == 1 ? parent.width - 428px : i == 2 ? parent.width - 278px : parent.width - 118px;
-                                width: i == 0 ? parent.width - 440px : i == 1 ? 146px : i == 2 ? 156px : 110px;
+                                x: i == 0 ? 0px : i == 1 ? parent.width - 428px * Look.scale : i == 2 ? parent.width - 278px * Look.scale : parent.width - 118px * Look.scale;
+                                visible: i == 0 || i == 3 || (i == 1 ? content.dates : content.kinds);
+                                width: i == 0 ? parent.width - content.tail - 12px : i == 1 ? 146px * Look.scale : i == 2 ? 156px * Look.scale : 110px * Look.scale;
                                 border-radius: 7px;
                                 background: title-touch.has-hover ? Look.hover : transparent;
                                 accessible-role: button;
                                 accessible-label: title;
                                 accessible-action-default => { root.set-sort(i); }
-                                Text { x: 12px; text: title + (root.sort == i ? (root.descending ? " ↓" : " ↑") : ""); color: Look.muted; font-size: 13px; font-weight: 600; }
+                                Text { x: 12px; text: title + (root.sort == i ? (root.descending ? " ↓" : " ↑") : ""); color: Look.muted; font-size: Look.small; font-weight: 600; }
                                 title-touch := TouchArea { clicked => { if (root.sort == i) { root.set-descending(!root.descending); } else { root.set-sort(i); } } }
                             }
                         }
                         ListView {
                             content-y <=> root.offset;
                             for item[i] in root.items: Rectangle {
-                                height: 38px;
+                                height: Look.row;
                                 property <float> rest: (1 - root.arrival(i)) * (1 - root.arrival(i)) * (1 - root.arrival(i));
                                 Rectangle {
                                     x: root.from-x * rest;
                                     y: root.from-y * rest;
                                     width: parent.width - 10px;
-                                    height: 37px;
+                                    height: Look.row - 1px;
                                     border-radius: 8px;
                                     opacity: 1 - rest;
                                     background: root.selected == i ? Look.selected : row-touch.has-hover ? Look.hover : transparent;
@@ -452,11 +502,11 @@ export component AppWindow inherits Window {
                                     accessible-label: item.name;
                                     accessible-item-selected: root.selected == i;
                                     accessible-action-default => { root.open(i); }
-                                    Image { x: 12px; width: 24px; height: 24px; source: item.icon; }
-                                    Text { x: 46px; width: parent.width - 478px; text: item.name; color: Look.ink; font-size: 14.5px; font-weight: 500; overflow: elide; }
-                                    Text { x: parent.width - 406px; text: item.modified; color: Look.muted; }
-                                    Text { x: parent.width - 256px; width: 144px; text: item.kind; color: Look.muted; overflow: elide; }
-                                    Text { x: parent.width - 96px; text: item.size; color: Look.muted; }
+                                    Image { x: 12px; width: 22px; height: 22px; source: item.icon; }
+                                    Text { x: 44px; width: parent.width - content.tail - 50px; text: item.name; color: Look.ink; font-size: Look.body; font-weight: 500; overflow: elide; }
+                                    if content.dates: Text { x: parent.width - 406px * Look.scale; text: item.modified; color: Look.muted; }
+                                    if content.kinds: Text { x: parent.width - 256px * Look.scale; width: 144px * Look.scale; text: item.kind; color: Look.muted; overflow: elide; }
+                                    Text { x: parent.width - 96px * Look.scale; text: item.size; color: Look.muted; }
                                     row-touch := TouchArea {
                                         double-clicked => { root.open(i); }
                                         pointer-event(event) => {
@@ -510,7 +560,7 @@ export component AppWindow inherits Window {
                                         x: root.view == 3 ? 38px : 6px;
                                         y: root.view == 3 ? 0px : root.icon-side + 12px;
                                         width: parent.width - (root.view == 3 ? 44px : 12px);
-                                        height: root.view == 3 ? parent.height : 36px;
+                                        height: root.view == 3 ? parent.height : 34px * Look.scale;
                                         text: item.name;
                                         color: Look.ink;
                                         font-weight: 500;
@@ -535,42 +585,42 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    if !root.at-home && root.message != "": Text { y: 70px; width: parent.width - 40px; text: root.message; color: Look.muted; font-size: 16px; horizontal-alignment: center; wrap: word-wrap; }
+                    if !root.at-home && root.message != "": Text { y: 70px; width: parent.width - 40px; text: root.message; color: Look.muted; font-size: Look.title; horizontal-alignment: center; wrap: word-wrap; }
                 }
                 Rectangle {
                     property <bool> shown: root.painting || (root.details && !root.at-home);
-                    width: shown ? (root.painting ? 304px : 262px) : 0px;
+                    width: shown ? (root.painting ? 300px : 256px) * Look.scale : 0px;
                     background: Look.pane;
                     clip: true;
                     animate width { duration: Look.soft; easing: ease-out; }
                     Rectangle { x: 0px; width: 1px; background: Look.line; }
                     if root.details && !root.painting && !root.at-home: VerticalLayout {
                         x: 0px;
-                        width: 262px;
+                        width: 256px * Look.scale;
                         padding: 18px;
                         spacing: 14px;
                         alignment: start;
                         Rectangle { height: 150px; Image { width: 128px; height: 128px; source: root.fact-icon; image-fit: contain; } }
-                        Text { text: root.fact-name; color: Look.ink; font-size: 16px; font-weight: 700; wrap: word-wrap; }
+                        Text { text: root.fact-name; color: Look.ink; font-size: Look.title; font-weight: 700; wrap: word-wrap; }
                         for fact in root.facts: HorizontalLayout {
                             spacing: 8px;
-                            Text { width: 84px; text: fact.name; color: Look.muted; }
+                            Text { width: 80px * Look.scale; text: fact.name; color: Look.muted; }
                             Text { text: fact.value; color: Look.ink; wrap: char-wrap; horizontal-stretch: 1; }
                         }
                     }
                     if root.painting: ScrollView {
                         x: 1px;
-                        width: 303px;
-                        content-width: 303px;
+                        width: 300px * Look.scale - 1px;
+                        content-width: 300px * Look.scale - 1px;
                         content-height: paint.preferred-height;
                         paint := VerticalLayout {
-                            width: 303px;
+                            width: 300px * Look.scale - 1px;
                             padding: 16px;
                             padding-top: 12px;
                             spacing: 9px;
                             alignment: start;
                             HorizontalLayout {
-                                Text { text: Say.t("Customize", "Personalizar"); color: Look.ink; font-size: 17px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                                Text { text: Say.t("Customize", "Personalizar"); color: Look.ink; font-size: Look.title; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
                                 Tool { width: 32px; height: 32px; side: 15px; shape: Shape.close; label: Say.t("Close", "Cerrar"); clicked => { root.painting = false; } }
                             }
                             Heading { text: Say.t("Appearance", "Apariencia"); }
@@ -624,7 +674,7 @@ export component AppWindow inherits Window {
                                     accessible-checked: i == root.theme;
                                     accessible-action-default => { root.set-theme(i); }
                                     Image { y: 9px; width: 48px; height: 48px; source: info.icon; }
-                                    Text { y: 61px; width: parent.width - 6px; text: info.name; color: Look.ink; font-size: 13px; font-weight: 600; horizontal-alignment: center; overflow: elide; }
+                                    Text { y: 61px; width: parent.width - 6px; text: info.name; color: Look.ink; font-size: Look.small; font-weight: 600; horizontal-alignment: center; overflow: elide; }
                                     theme-touch := TouchArea { clicked => { root.set-theme(i); } }
                                 }
                             }
@@ -635,58 +685,64 @@ export component AppWindow inherits Window {
                 }
             }
             Rectangle {
-                height: 32px;
-                Text { x: 18px; text: root.status; color: Look.muted; font-size: 13px; }
+                height: 28px * Look.scale;
+                Text { x: 18px; text: root.status; color: Look.muted; font-size: Look.small; }
             }
         }
 
         if root.menu != 0: Rectangle {
             TouchArea {
-                clicked => { root.menu = 0; }
-                pointer-event(event) => { if (event.kind == PointerEventKind.down) { root.menu = 0; } }
+                enabled: !root.closing;
+                pointer-event(event) => { if (event.kind == PointerEventKind.down) { root.close-menu(); } }
             }
             Rectangle {
                 x: root.menu == 1 ? sort-tool.absolute-position.x : root.menu == 2 ? view-tool.absolute-position.x : root.menu-x;
-                y: root.menu == 3 ? root.menu-y : sort-tool.absolute-position.y + 42px;
-                width: root.menu == 3 ? 280px : 226px;
-                height: menu-rows.preferred-height;
+                y: (root.menu == 3 ? root.menu-y : sort-tool.absolute-position.y + Look.tool + 4px) - (1 - root.menu-shown) * 10px;
+                width: (root.menu == 3 ? 280px : 226px) * Look.scale;
+                height: menu-rows.preferred-height * (0.55 + 0.45 * root.menu-shown);
+                opacity: min(1, root.menu-shown * 1.6);
                 border-radius: 12px;
                 border-width: 1px;
                 border-color: Look.line;
                 background: Look.menu;
                 drop-shadow-blur: 24px;
                 drop-shadow-offset-y: 8px;
-                drop-shadow-color: #00000040;
+                drop-shadow-color: #000000.with-alpha(0.25 * root.menu-shown);
+                clip: true;
                 TouchArea { }
                 menu-rows := VerticalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: self.preferred-height;
                     padding: 6px;
                     if root.menu == 1: VerticalLayout {
-                        for text[i] in [Say.t("Name", "Nombre"), Say.t("Modified", "Modificado"), Say.t("Type", "Tipo"), Say.t("Size", "Tamaño")]: Choice { text: text; checkable: true; checked: root.sort == i; clicked => { root.menu = 0; root.set-sort(i); } }
+                        for text[i] in [Say.t("Name", "Nombre"), Say.t("Modified", "Modificado"), Say.t("Type", "Tipo"), Say.t("Size", "Tamaño")]: Choice { text: text; checkable: true; checked: root.sort == i; clicked => { root.close-menu(); root.set-sort(i); } }
                         Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
-                        Choice { text: Say.t("Ascending", "Ascendente"); checkable: true; checked: !root.descending; clicked => { root.menu = 0; root.set-descending(false); } }
-                        Choice { text: Say.t("Descending", "Descendente"); checkable: true; checked: root.descending; clicked => { root.menu = 0; root.set-descending(true); } }
+                        Choice { text: Say.t("Ascending", "Ascendente"); checkable: true; checked: !root.descending; clicked => { root.close-menu(); root.set-descending(false); } }
+                        Choice { text: Say.t("Descending", "Descendente"); checkable: true; checked: root.descending; clicked => { root.close-menu(); root.set-descending(true); } }
                     }
                     if root.menu == 2: VerticalLayout {
-                        for text[i] in [Say.t("Extra large icons", "Iconos muy grandes"), Say.t("Large icons", "Iconos grandes"), Say.t("Medium icons", "Iconos medianos"), Say.t("Small icons", "Iconos pequeños"), Say.t("Details", "Detalles")]: Choice { text: text; shape: i < 3 ? Shape.grid : Shape.rows; checkable: true; checked: root.view == i; clicked => { root.menu = 0; root.set-view(i); } }
+                        for text[i] in [Say.t("Extra large icons", "Iconos muy grandes"), Say.t("Large icons", "Iconos grandes"), Say.t("Medium icons", "Iconos medianos"), Say.t("Small icons", "Iconos pequeños"), Say.t("Details", "Detalles")]: Choice { text: text; shape: i < 3 ? Shape.grid : Shape.rows; checkable: true; checked: root.view == i; clicked => { root.close-menu(); root.set-view(i); } }
                     }
                     if root.menu == 3: VerticalLayout {
-                        Choice { text: Say.t("Open", "Abrir"); shape: Shape.open; key: "Enter"; clicked => { root.menu = 0; root.open(root.selected); } }
-                        if root.folder-selected: Choice { text: Say.t("Open in new tab", "Abrir en otra pestaña"); shape: Shape.tab; clicked => { root.menu = 0; root.open-in-tab(root.selected); } }
+                        Choice { text: Say.t("Open", "Abrir"); shape: Shape.open; key: "Enter"; clicked => { root.close-menu(); root.open(root.selected); } }
+                        if root.folder-selected: Choice { text: Say.t("Open in new tab", "Abrir en otra pestaña"); shape: Shape.tab; clicked => { root.close-menu(); root.open-in-tab(root.selected); } }
                         if root.folder-selected: Rectangle {
-                            height: 40px;
+                            height: 38px;
                             Glyph { x: 12px; side: 18px; commands: Shape.palette; }
                             HorizontalLayout {
                                 x: 40px;
                                 width: 224px;
-                                padding-top: 8px;
-                                padding-bottom: 8px;
+                                padding-top: 7px;
+                                padding-bottom: 7px;
                                 spacing: 6px;
                                 alignment: start;
-                                for info[i] in root.tones: Swatch { side: 24px; tone: info.tone; label: info.name; on: i == root.folder-tone; clicked => { root.menu = 0; root.set-folder-tone(i == root.folder-tone ? -1 : i); } }
+                                for info[i] in root.tones: Swatch { side: 24px; tone: info.tone; label: info.name; on: i == root.folder-tone; clicked => { root.close-menu(); root.set-folder-tone(i == root.folder-tone ? -1 : i); } }
                             }
                         }
-                        Choice { text: Say.t("Copy path", "Copiar ruta"); shape: Shape.link; clicked => { root.menu = 0; root.copy-path(); } }
-                        Choice { text: Say.t("Open in Terminal", "Abrir en Terminal"); shape: Shape.terminal; clicked => { root.menu = 0; root.terminal(); } }
+                        Choice { text: Say.t("Copy path", "Copiar ruta"); shape: Shape.link; clicked => { root.close-menu(); root.copy-path(); } }
+                        Choice { text: Say.t("Open in Terminal", "Abrir en Terminal"); shape: Shape.terminal; clicked => { root.close-menu(); root.terminal(); } }
                     }
                 }
             }

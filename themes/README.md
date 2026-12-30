@@ -34,7 +34,7 @@ A theme is a single `.lynkotheme` file: icons plus an accent color. It is plain 
 | `front` | Main surface |
 | `back` | Darker surface behind it |
 | `highlight` | Lighter surface |
-| `glyph` | Symbol drawn on top of a folder |
+| `glyph` | Dark detail on top of the main surface |
 | `outline` | Contour, switches to a light tone in dark mode |
 | `edge` | Very dark contour |
 | `metal`, `metal-dark` | Drives |
@@ -42,10 +42,11 @@ A theme is a single `.lynkotheme` file: icons plus an accent color. It is plain 
 
 ## Icon names
 
-- Folders: `folder`, `folder-desktop`, `folder-downloads`, `folder-documents`, `folder-pictures`, `folder-music`, `folder-videos`
+- Folder: `folder`
+- Places of Windows: `computer`, `desktop`, `downloads`, `documents`, `pictures`, `music`, `videos`
 - Storage: `drive`, `usb`
 - Files: `document`, `spreadsheet`, `presentation`, `pdf`, `text`, `archive`, `code`, `audio`, `video`, `image`, `application`, `theme`
-- Places and groups: `home`, `deleted`, `space`, `games`, `apps`, `duplicates`, `ghost-folder`, `ghost-file`
+- Other places and groups: `home`, `deleted`, `space`, `games`, `apps`, `duplicates`, `ghost-folder`, `ghost-file`
 
 File icons are only used when "File icons" is set to Lynko. By default each file shows the icon of the program that opens it.
 

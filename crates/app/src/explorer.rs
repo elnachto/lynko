@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 const HOME: &str = "";
+const COMPUTER: &str = ":computer";
 const STEP: f32 = 24.0;
 const LOGO: &str = include_str!("../../../docs/logo.svg");
 const SORTS: [Sort; 4] = [Sort::Name, Sort::Modified, Sort::Kind, Sort::Size];
@@ -106,6 +107,10 @@ fn paint([r, g, b]: [u8; 3]) -> Color {
     Color::from_rgb_u8(r, g, b)
 }
 
+fn virtual_place(path: &str) -> bool {
+    path == HOME || path == COMPUTER
+}
+
 fn last_name(path: &str) -> String {
     std::path::Path::new(path)
         .file_name()
@@ -139,6 +144,9 @@ impl Explorer {
         if path == HOME {
             return self.icon("home");
         }
+        if path == COMPUTER {
+            return self.icon("computer");
+        }
         if let Some(known) = self.known.iter().find(|known| known.path == path) {
             return self.icon(known.icon);
         }
@@ -154,6 +162,9 @@ impl Explorer {
     fn folder_name(&self, path: &str) -> String {
         if path == HOME {
             return self.say("Home", "Inicio");
+        }
+        if path == COMPUTER {
+            return self.say("This PC", "Este equipo");
         }
         if let Some(known) = self.known.iter().find(|known| known.path == path) {
             return known.name.clone();
@@ -214,7 +225,7 @@ impl Explorer {
 
     fn icon_pixels(&self) -> u32 {
         let scale = self.window.upgrade().map_or(1.0, |window| window.window().scale_factor());
-        let side = [128.0, 88.0, 52.0, 24.0, 24.0][self.settings.borrow().view.clamp(0, 4) as usize];
+        let side = [128.0, 88.0, 52.0, 22.0, 22.0][self.settings.borrow().view.clamp(0, 4) as usize];
         ((side * scale).ceil() as u32).clamp(16, 256)
     }
 
@@ -235,6 +246,7 @@ impl Explorer {
     fn sidebar(&self) -> Vec<String> {
         let mut paths = vec![HOME.to_string()];
         paths.extend(self.known.iter().map(|known| known.path.clone()));
+        paths.push(COMPUTER.to_string());
         paths.extend(self.drives.borrow().iter().map(|drive| drive.path.clone()));
         paths
     }
@@ -272,7 +284,8 @@ impl Explorer {
         window.set_place(paths.iter().position(|path| *path == location).map_or(-1, |i| i as i32));
         window.set_location_icon(self.folder_icon(&location));
         window.set_crumbs(model(self.trail().iter().map(|path| self.folder_name(path).into()).collect()));
-        window.set_at_home(location == HOME);
+        window.set_at_home(virtual_place(&location));
+        window.set_show_quick(location == HOME);
         window.set_quick(model(
             self.known
                 .iter()
@@ -311,7 +324,8 @@ impl Explorer {
         }
         let mut trail = vec![location];
         while let Some(parent) = self.above(&trail[trail.len() - 1]) {
-            if parent == HOME || trail.len() == 5 {
+            let known = self.known.iter().any(|known| known.path == trail[trail.len() - 1]);
+            if known || parent == HOME || trail.len() == 5 {
                 break;
             }
             trail.push(parent);
@@ -325,7 +339,10 @@ impl Explorer {
         if path == HOME {
             return None;
         }
-        Some(folder::parent(path).unwrap_or_else(|| HOME.to_string()))
+        if path == COMPUTER {
+            return Some(HOME.to_string());
+        }
+        Some(folder::parent(path).unwrap_or_else(|| COMPUTER.to_string()))
     }
 
     fn load(&self, x: f32, y: f32, fresh: bool) {
@@ -338,10 +355,10 @@ impl Explorer {
         }
         let location = self.location();
         self.show_frame();
-        if location == HOME {
+        if virtual_place(&location) {
             self.items.entries.borrow_mut().clear();
             self.arrange(true);
-            window.set_status(self.say("Home", "Inicio").into());
+            window.set_status(self.folder_name(&location).into());
             window.invoke_enter(x, y);
             return;
         }
@@ -475,7 +492,7 @@ impl Explorer {
         window.set_folder_tone(folder_color.map_or(-1, |color| {
             theme::PRESETS.iter().position(|(id, ..)| *id == color).map_or(-1, |i| i as i32)
         }));
-        if location != HOME {
+        if !virtual_place(&location) {
             window.set_status(many.into());
         }
     }
@@ -700,6 +717,28 @@ impl Explorer {
         }
     }
 
+    fn show_system(&self) {
+        let Some(window) = self.window.upgrade() else { return };
+        let look = window.global::<Look>();
+        look.set_motion(system::animations());
+        look.set_scale(system::text_scale());
+    }
+
+    fn awake(&self) {
+        self.show_system();
+        std::thread::spawn(|| {
+            let drives = system::drives();
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| {
+                    if *explorer.drives.borrow() != drives {
+                        *explorer.drives.borrow_mut() = drives;
+                        explorer.show_frame();
+                    }
+                });
+            });
+        });
+    }
+
     fn refresh(&self) {
         *self.drives.borrow_mut() = system::drives();
         self.load(0.0, 0.0, false);
@@ -752,12 +791,12 @@ impl Frame for slint::Window {
 
 fn known(spanish: bool) -> Vec<Known> {
     [
-        ("Desktop", "Escritorio", dirs::desktop_dir(), "folder-desktop"),
-        ("Downloads", "Descargas", dirs::download_dir(), "folder-downloads"),
-        ("Documents", "Documentos", dirs::document_dir(), "folder-documents"),
-        ("Pictures", "Imágenes", dirs::picture_dir(), "folder-pictures"),
-        ("Music", "Música", dirs::audio_dir(), "folder-music"),
-        ("Videos", "Videos", dirs::video_dir(), "folder-videos"),
+        ("Desktop", "Escritorio", dirs::desktop_dir(), "desktop"),
+        ("Downloads", "Descargas", dirs::download_dir(), "downloads"),
+        ("Documents", "Documentos", dirs::document_dir(), "documents"),
+        ("Pictures", "Imágenes", dirs::picture_dir(), "pictures"),
+        ("Music", "Música", dirs::audio_dir(), "music"),
+        ("Videos", "Videos", dirs::video_dir(), "videos"),
     ]
     .into_iter()
     .filter_map(|(english, translated, path, icon)| {
@@ -775,7 +814,6 @@ pub fn run() -> Result<(), slint::PlatformError> {
     let window = AppWindow::new()?;
     let spanish = system::spanish();
     window.global::<Say>().set_spanish(spanish);
-    window.global::<Look>().set_motion(system::animations());
     let start = std::env::args()
         .nth(1)
         .filter(|path| std::path::Path::new(path).is_dir())
@@ -809,13 +847,33 @@ pub fn run() -> Result<(), slint::PlatformError> {
     EXPLORER.with(|slot| *slot.borrow_mut() = Some(explorer.clone()));
     window.set_items(Rc::new(Rows(items)).into());
     connect(&window);
+    explorer.show_system();
     window.show()?;
+    watch(&window);
     explorer.show_look();
     explorer.load(0.0, STEP, true);
     let result = slint::run_event_loop();
     explorer.save();
     EXPLORER.with(|slot| slot.borrow_mut().take());
     result
+}
+
+fn watch(window: &AppWindow) {
+    use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
+    window.window().on_winit_window_event(|_, event| {
+        if matches!(event, WindowEvent::Focused(true)) {
+            let _ = slint::invoke_from_event_loop(|| {
+                current(|explorer| explorer.awake());
+            });
+        }
+        EventResult::Propagate
+    });
+    #[cfg(windows)]
+    window.window().with_winit_window(|window| {
+        use slint::winit_030::winit::platform::windows::{CornerPreference, WindowExtWindows};
+        window.set_undecorated_shadow(true);
+        window.set_corner_preference(CornerPreference::Round);
+    });
 }
 
 fn connect(window: &AppWindow) {
@@ -827,7 +885,7 @@ fn connect(window: &AppWindow) {
     window.on_new_tab(|| with(|e| e.new_tab(HOME)));
     window.on_visit(|i| with(|e| e.visit(i as usize)));
     window.on_visit_quick(|i| with(|e| e.visit(i as usize + 1)));
-    window.on_visit_drive(|i| with(|e| e.visit(i as usize + 1 + e.known.len())));
+    window.on_visit_drive(|i| with(|e| e.visit(i as usize + 2 + e.known.len())));
     window.on_crumb(|i| {
         with(|e| {
             if let Some(path) = e.trail().get(i as usize) {

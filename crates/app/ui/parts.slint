@@ -17,10 +17,10 @@ export component Tool inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> on;
     in property <bool> menu;
-    in property <length> side: 20px;
+    in property <length> side: 18px;
     callback clicked;
-    height: 38px;
-    width: text == "" ? 38px : row.preferred-width;
+    height: Look.tool;
+    width: text == "" ? Look.tool : row.preferred-width;
     border-radius: 8px;
     opacity: enabled ? 1 : 0.35;
     background: on ? Look.selected : touch.has-hover && enabled ? Look.nav : transparent;
@@ -48,7 +48,7 @@ export component Choice inherits Rectangle {
     in property <bool> checked;
     in property <bool> checkable;
     callback clicked;
-    height: 36px;
+    height: 33px * Look.scale;
     border-radius: 7px;
     background: touch.has-hover ? Look.hover : transparent;
     accessible-role: button;
@@ -57,7 +57,7 @@ export component Choice inherits Rectangle {
     if checkable && checked: Glyph { x: 11px; side: 17px; commands: "M4.5 10.5l3.5 3.5 7.5-8"; }
     if shape != "": Glyph { x: root.checkable ? 40px : 12px; side: 18px; commands: root.shape; }
     Text { x: (root.checkable ? 40px : 12px) + (root.shape != "" ? 30px : 0px); text: root.text; color: Look.ink; }
-    Text { x: parent.width - self.width - 12px; text: root.key; color: Look.muted; font-size: 13px; }
+    Text { x: parent.width - self.width - 12px; text: root.key; color: Look.muted; font-size: Look.small; }
     touch := TouchArea { clicked => { root.clicked(); } }
 }
 
@@ -95,7 +95,7 @@ export component Segment inherits Rectangle {
     in property <[string]> shapes;
     in property <int> current;
     callback picked(int);
-    height: 42px;
+    height: 40px * Look.scale;
     border-radius: 10px;
     background: Look.window;
     property <length> part: (self.width - 8px) / max(1, texts.length);
@@ -103,7 +103,7 @@ export component Segment inherits Rectangle {
         x: 4px + root.current * root.part;
         y: 4px;
         width: root.part;
-        height: 34px;
+        height: parent.height - 8px;
         border-radius: 7px;
         background: Look.pane;
         animate x { duration: Look.glide; easing: cubic-bezier(0.2, 0.9, 0.25, 1); }
@@ -119,7 +119,7 @@ export component Segment inherits Rectangle {
             alignment: center;
             spacing: 6px;
             if root.shapes.length > i: VerticalLayout { alignment: center; Glyph { side: 15px; commands: root.shapes[i]; } }
-            Text { text: text; color: Look.ink; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+            Text { text: text; color: Look.ink; font-size: Look.small; font-weight: 600; vertical-alignment: center; }
         }
         TouchArea { clicked => { root.picked(i); } }
     }
@@ -127,6 +127,21 @@ export component Segment inherits Rectangle {
 
 export component Heading inherits Text {
     color: Look.ink;
-    font-size: 14px;
+    font-size: Look.body;
     font-weight: 700;
+}
+
+export component Caption inherits Rectangle {
+    in property <string> shape;
+    in property <string> label;
+    in property <bool> danger;
+    callback clicked;
+    width: 46px;
+    background: touch.pressed ? (danger ? #b3271a : Look.selected) : touch.has-hover ? (danger ? #c42b1c : Look.nav) : transparent;
+    animate background { duration: Look.quick; }
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { root.clicked(); }
+    Glyph { side: 16px; stroke-width: 1.1px; stroke: root.danger && touch.has-hover ? white : Look.ink; commands: root.shape; }
+    touch := TouchArea { clicked => { root.clicked(); } }
 }

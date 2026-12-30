@@ -8,6 +8,7 @@ mod other;
 #[cfg(not(windows))]
 pub use other::*;
 
+#[derive(PartialEq)]
 pub struct Drive {
     pub label: String,
     pub path: String,

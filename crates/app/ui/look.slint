@@ -12,6 +12,12 @@ export global Look {
     in-out property <color> menu: #ffffff;
     in-out property <color> bar: #1fa774;
     in-out property <bool> motion: true;
+    in-out property <float> scale: 1;
+    out property <length> small: 12px * scale;
+    out property <length> body: 13px * scale;
+    out property <length> title: 15px * scale;
+    out property <length> row: 34px * scale;
+    out property <length> tool: max(34px, 30px * scale);
     out property <duration> quick: motion ? 90ms : 0ms;
     out property <duration> soft: motion ? 200ms : 0ms;
     out property <duration> glide: motion ? 260ms : 0ms;
@@ -44,6 +50,9 @@ export global Shape {
     out property <string> link: "M8.5 11.5l3-3M9 6l2-2a3.5 3.5 0 0 1 5 5l-2 2M11 14l-2 2a3.5 3.5 0 0 1-5-5l2-2";
     out property <string> check: "M4.5 10.5l3.5 3.5 7.5-8";
     out property <string> palette: "M10 3a7 7 0 1 0 0 14c1.4 0 2-.9 2-1.8 0-1.2-.9-1.4-.9-2.3 0-.8.6-1.4 1.5-1.4H14a3 3 0 0 0 3-3C17 5.3 13.9 3 10 3zM6.5 10h.1M8 6.8h.1M12 6.3h.1";
+    out property <string> minimize: "M5 10h10";
+    out property <string> maximize: "M5.5 5.5h9v9h-9z";
+    out property <string> restore: "M5 7.5h7.5V15H5zM7.5 7.500V5H15v7.500h-2.500";
     out property <string> sun: "M13.5 10a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0zM10 2v1.5M10 16.5V18M2 10h1.5M16.5 10H18M4.4 4.4l1 1M14.6 14.6l1 1M15.6 4.4l-1 1M5.4 14.6l-1 1";
     out property <string> moon: "M16.5 12A7 7 0 0 1 8 3.5a7 7 0 1 0 8.5 8.5z";
     out property <string> computer: "M3 4h14v9.5H3zM7 17h6M10 13.5V17";

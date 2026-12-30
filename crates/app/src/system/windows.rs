@@ -14,6 +14,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Time::{
     FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
 };
@@ -266,4 +267,24 @@ pub fn animations() -> bool {
 
 pub fn spanish() -> bool {
     unsafe { GetUserDefaultUILanguage() & 0x3ff == SPANISH }
+}
+
+pub fn text_scale() -> f32 {
+    let mut percent = 100u32;
+    let mut length = size_of::<u32>() as u32;
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Accessibility"),
+            w!("TextScaleFactor"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut percent as *mut u32 as *mut _),
+            Some(&mut length),
+        )
+    };
+    if read.is_err() {
+        percent = 100;
+    }
+    percent.clamp(100, 225) as f32 / 100.0
 }
