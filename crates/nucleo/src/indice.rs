@@ -1,3 +1,4 @@
+use crate::instantanea::{self, como_bytes, Origen, Plano};
 use crate::ntfs::{Actual, Lote, Volumen};
 use crate::texto::{codificar, decodificar, plegado, plegar, NOMBRE_ENTERO, SIN_DETALLE};
 use memchr::memmem;
@@ -5,6 +6,7 @@ use rayon::prelude::*;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::io::{self, Read, Seek};
+use std::path::Path;
 use std::sync::OnceLock;
 
 pub(crate) const RAIZ: u32 = 5;
@@ -32,11 +34,21 @@ const SECUNDARIAS: [&str; 14] = [
 const SECUNDARIAS_EN_RAIZ: [&str; 4] = ["windows", "windows.old", "programdata", "$extend"];
 
 #[derive(Clone, Copy)]
+#[repr(C)]
 struct Entrada {
     registro: u32,
     padre: u32,
     detalle: u32,
     pliegue: u32,
+}
+
+unsafe impl Plano for Entrada {
+    const CERO: Entrada = Entrada {
+        registro: 0,
+        padre: 0,
+        detalle: 0,
+        pliegue: 0,
+    };
 }
 
 #[derive(Default)]
@@ -92,7 +104,7 @@ pub struct Indice {
     detalles: Vec<u8>,
     pliegues: Vec<u8>,
     principal: Vec<u32>,
-    extras: Vec<(u32, u32)>,
+    extras: Vec<[u32; 2]>,
     extras_nuevas: HashMap<u32, Vec<u32>>,
     secuencia: Vec<u16>,
     tamano: Cantidades,
@@ -203,7 +215,7 @@ impl Indice {
                 } else {
                     indice
                         .extras
-                        .push((enlace.registro, indice.entradas.len() as u32));
+                        .push([enlace.registro, indice.entradas.len() as u32]);
                 }
                 indice.entradas.push(Entrada {
                     registro: enlace.registro,
@@ -242,6 +254,122 @@ impl Indice {
         indice.extras.sort_unstable();
         indice.secundaria = indice.marcar_secundarias();
         Ok(indice)
+    }
+
+    pub fn guardar(&self, ruta: &Path, origen: Origen, pendientes: &[u32]) -> io::Result<()> {
+        let mut extras = self.extras.clone();
+        for (&registro, entradas) in &self.extras_nuevas {
+            extras.extend(entradas.iter().map(|&e| [registro, e]));
+        }
+        extras.retain(|&[registro, e]| self.entradas[e as usize].registro == registro);
+        extras.sort_unstable();
+        let altas = |c: &Cantidades| -> Vec<u64> {
+            c.altas
+                .iter()
+                .flat_map(|(&i, &valor)| [i as u64, valor])
+                .collect()
+        };
+        let marcas: Vec<u8> = self
+            .carpeta
+            .iter()
+            .zip(&self.secundaria)
+            .map(|(&c, &s)| c as u8 | (s as u8) << 1)
+            .collect();
+        instantanea::escribir(
+            ruta,
+            origen,
+            self.muertas as u64,
+            [
+                self.unidad.as_bytes(),
+                como_bytes(&self.entradas),
+                &self.detalles,
+                &self.pliegues,
+                como_bytes(&self.principal),
+                como_bytes(&extras),
+                como_bytes(&self.secuencia),
+                como_bytes(&self.tamano.bajas),
+                como_bytes(&altas(&self.tamano)),
+                como_bytes(&self.asignado.bajas),
+                como_bytes(&altas(&self.asignado)),
+                como_bytes(&self.fecha),
+                &marcas,
+                como_bytes(pendientes),
+            ],
+        )
+    }
+
+    pub fn leer(ruta: &Path) -> io::Result<(Self, Vec<u32>)> {
+        let lectura = &instantanea::abrir(ruta)?;
+        let (mut entradas, mut detalles, mut pliegues) = (Ok(vec![]), Ok(vec![]), Ok(vec![]));
+        let (mut principal, mut secuencia, mut fecha) = (Ok(vec![]), Ok(vec![]), Ok(vec![]));
+        let (mut tamano, mut asignado, mut marcas) = (Ok(vec![]), Ok(vec![]), Ok(vec![]));
+        rayon::scope(|s| {
+            s.spawn(|_| entradas = lectura.seccion::<Entrada>(1, true));
+            s.spawn(|_| detalles = lectura.seccion::<u8>(2, true));
+            s.spawn(|_| pliegues = lectura.seccion::<u8>(3, true));
+            s.spawn(|_| principal = lectura.seccion::<u32>(4, true));
+            s.spawn(|_| secuencia = lectura.seccion::<u16>(6, true));
+            s.spawn(|_| tamano = lectura.seccion::<u32>(7, true));
+            s.spawn(|_| asignado = lectura.seccion::<u32>(9, true));
+            s.spawn(|_| fecha = lectura.seccion::<u32>(11, true));
+            s.spawn(|_| marcas = lectura.seccion::<u8>(12, false));
+        });
+        let altas = |i: usize| -> io::Result<HashMap<u32, u64>> {
+            let pares = lectura.seccion::<u64>(i, false)?;
+            Ok(pares.chunks_exact(2).map(|p| (p[0] as u32, p[1])).collect())
+        };
+        let marcas = marcas?;
+        let marca = |bit: u8| -> Vec<bool> {
+            let mut lista = Vec::with_capacity(holgado(marcas.len()));
+            lista.extend(marcas.iter().map(|m| m & bit != 0));
+            lista
+        };
+        let indice = Indice {
+            unidad: String::from_utf8_lossy(&lectura.seccion::<u8>(0, false)?).into_owned(),
+            entradas: entradas?,
+            detalles: detalles?,
+            pliegues: pliegues?,
+            principal: principal?,
+            extras: lectura.seccion::<[u32; 2]>(5, false)?,
+            extras_nuevas: HashMap::new(),
+            secuencia: secuencia?,
+            tamano: Cantidades {
+                bajas: tamano?,
+                altas: altas(8)?,
+            },
+            asignado: Cantidades {
+                bajas: asignado?,
+                altas: altas(10)?,
+            },
+            fecha: fecha?,
+            carpeta: marca(1),
+            secundaria: marca(2),
+            acumulado: OnceLock::new(),
+            muertas: lectura.extra as usize,
+            danados: 0,
+            bytes_mft: 0,
+        };
+        let registros = indice.principal.len();
+        let parejo = [
+            indice.secuencia.len(),
+            indice.tamano.bajas.len(),
+            indice.asignado.bajas.len(),
+            indice.fecha.len(),
+            marcas.len(),
+        ]
+        .iter()
+        .all(|&largo| largo == registros);
+        if !parejo {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "índice guardado no válido",
+            ));
+        }
+        Ok((indice, lectura.seccion::<u32>(13, false)?))
+    }
+
+    pub(crate) fn desgastado(&self) -> bool {
+        self.muertas > self.entradas.len() / 10
     }
 
     fn es_secundaria(&self, entrada: u32) -> bool {
@@ -567,11 +695,11 @@ impl Indice {
     }
 
     pub(crate) fn enlaces(&self, registro: u32) -> Vec<u32> {
-        let desde = self.extras.partition_point(|e| e.0 < registro);
+        let desde = self.extras.partition_point(|e| e[0] < registro);
         let mut enlaces: Vec<u32> = self.extras[desde..]
             .iter()
-            .take_while(|e| e.0 == registro)
-            .map(|e| e.1)
+            .take_while(|e| e[0] == registro)
+            .map(|e| e[1])
             .collect();
         if let Some(nuevas) = self.extras_nuevas.get(&registro) {
             enlaces.extend(nuevas);

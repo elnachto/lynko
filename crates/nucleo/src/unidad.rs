@@ -1,6 +1,7 @@
 use crate::diario::{Ajuste, Diario, Evento, BORRADO, CREADO, RENOMBRE_ANTES, RENOMBRE_DESPUES};
 use crate::historial::{Borrado, Historial};
 use crate::indice::{es_ruido, es_temporal, Indice, RAIZ};
+use crate::instantanea::{self, Origen};
 use crate::ntfs::{Actual, Volumen};
 use crate::volumen;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -15,6 +16,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const PAUSA: Duration = Duration::from_millis(300);
 const ENTRE_GUARDADOS: Duration = Duration::from_secs(60);
 const MARGEN: i64 = 5 * 60 * 10_000_000;
+const PRIMER_GUARDADO: Duration = Duration::from_secs(5);
+const DE_NOMBRE: u32 = BORRADO | RENOMBRE_ANTES | RENOMBRE_DESPUES | CREADO;
+const VIGENCIA: i64 = 7 * 24 * 3600 * 10_000_000;
+const ATRASO_LEVE: i64 = 4 * 1024 * 1024;
+pub(crate) const ATRASO_MAXIMO: i64 = 64 * 1024 * 1024;
 const TOPE_POR_CARPETA: usize = 20_000;
 
 struct Renombre {
@@ -30,6 +36,13 @@ pub struct Unidad {
     renombres: HashMap<u32, Renombre>,
 }
 
+#[derive(Clone, Default)]
+pub struct Opciones {
+    pub datos: Option<PathBuf>,
+    pub ajustar: bool,
+    pub reindexar: bool,
+}
+
 pub struct Apertura {
     pub unidad: Arc<RwLock<Unidad>>,
     pub vigia: Option<Vigia>,
@@ -37,6 +50,7 @@ pub struct Apertura {
     pub desde: Option<i64>,
     pub recuperados: usize,
     pub ajuste: Option<Ajuste>,
+    pub guardado: bool,
 }
 
 pub struct Vigia {
@@ -53,6 +67,48 @@ impl Drop for Vigia {
     }
 }
 
+pub(crate) struct Archivos {
+    borrados: PathBuf,
+    estado: PathBuf,
+    pub(crate) indice: PathBuf,
+}
+
+impl Archivos {
+    pub(crate) fn de(origen: &str, datos: Option<&Path>) -> Option<Archivos> {
+        let letra = volumen::letra_de_unidad(origen)?;
+        let datos = datos?;
+        Some(Archivos {
+            borrados: datos.join(format!("{letra}.borrados")),
+            estado: datos.join(format!("{letra}.estado")),
+            indice: datos.join(format!("{letra}.indice")),
+        })
+    }
+}
+
+struct Guardado {
+    indice: Indice,
+    origen: Origen,
+    pendientes: Vec<u32>,
+}
+
+fn leer_guardado(ruta: &Path, nombre: &str, diario: &Diario) -> Option<Guardado> {
+    let origen = instantanea::abrir(ruta).ok()?.origen;
+    let vigente = origen.diario == diario.id
+        && origen.posicion >= diario.primero
+        && origen.posicion <= diario.posicion
+        && diario.posicion - origen.posicion <= ATRASO_MAXIMO
+        && (0..VIGENCIA).contains(&(ahora() - origen.escaneo));
+    if !vigente {
+        return None;
+    }
+    let (indice, pendientes) = Indice::leer(ruta).ok()?;
+    (indice.unidad() == nombre && !indice.desgastado()).then_some(Guardado {
+        indice,
+        origen,
+        pendientes,
+    })
+}
+
 impl Unidad {
     pub fn nueva(indice: Indice, historial: Historial) -> Self {
         Unidad {
@@ -63,38 +119,61 @@ impl Unidad {
         }
     }
 
-    pub fn abrir(origen: &str, datos: Option<&Path>, ajustar: bool) -> io::Result<Apertura> {
+    pub fn abrir(origen: &str, opciones: &Opciones) -> io::Result<Apertura> {
         let nombre = match volumen::letra_de_unidad(origen) {
             Some(letra) => format!("{letra}:"),
             None => origen.to_string(),
         };
         let lector = volumen::abrir(origen)?;
-        let mut diario = Diario::abrir(origen, ajustar);
-        let indice = Indice::construir(&nombre, lector)?;
-
-        let letra = volumen::letra_de_unidad(origen);
-        let archivo = |extension: &str| -> Option<PathBuf> {
-            Some(datos?.join(format!("{}.{extension}", letra?)))
+        let mut diario = Diario::abrir(origen, opciones.ajustar);
+        let archivos = Archivos::de(origen, opciones.datos.as_deref());
+        let previo = match (&diario, &archivos) {
+            (Ok(diario), Some(archivos)) if !opciones.reindexar => {
+                leer_guardado(&archivos.indice, &nombre, diario)
+            }
+            _ => None,
         };
-        let historial = Historial::cargar(archivo("borrados"))?;
+        let guardado = previo.is_some();
+        let escaneo = previo.as_ref().map_or_else(ahora, |p| p.origen.escaneo);
+        let posicion_guardada = previo.as_ref().map(|p| p.origen.posicion);
+        let (indice, mut pendientes) = match previo {
+            Some(previo) => (previo.indice, previo.pendientes),
+            None => (Indice::construir(&nombre, lector)?, Vec::new()),
+        };
+
+        let historial = Historial::cargar(archivos.as_ref().map(|a| a.borrados.clone()))?;
         let mut unidad = Unidad::nueva(indice, historial);
         let mut recuperados = 0;
         let mut desde = None;
         let mut recientes = Vec::new();
+        let mut consulta = None;
 
         if let Ok(diario) = &mut diario {
+            let mut volumen = Volumen::abrir(volumen::abrir(origen)?)?;
             let fin = diario.posicion;
-            diario.posicion = archivo("estado")
-                .and_then(|a| leer_estado(&a, diario.id))
-                .filter(|&p| p >= diario.primero && p <= fin)
+            diario.posicion = posicion_guardada
+                .or_else(|| {
+                    leer_estado(&archivos.as_ref()?.estado, diario.id)
+                        .filter(|&p| p >= diario.primero && p <= fin)
+                })
                 .unwrap_or(diario.primero);
             let corte = ahora() - MARGEN;
             let conocidos = unidad.historial.nombres();
             let mut eventos = Vec::new();
+            let mut cambiados: BTreeSet<u32> = pendientes.drain(..).collect();
             while diario.posicion < fin {
                 let antes = diario.posicion;
                 for e in diario.leer()? {
                     desde.get_or_insert(e.fecha / 10_000_000 - 11_644_473_600);
+                    if guardado {
+                        if e.motivo & BORRADO == 0 && e.registro != RAIZ {
+                            cambiados.insert(e.registro);
+                        }
+                        if e.motivo & DE_NOMBRE != 0 {
+                            eventos.push(e);
+                        }
+                        continue;
+                    }
                     if e.fecha >= corte {
                         recientes.push(e.clone());
                     }
@@ -106,25 +185,38 @@ impl Unidad {
                     break;
                 }
             }
-            recuperados = unidad.recuperar(&eventos);
+            let habia = unidad.historial.cantidad();
+            if guardado {
+                let actuales = cambiados
+                    .into_iter()
+                    .filter_map(|r| Some((r, volumen.consultar(r)?)))
+                    .collect();
+                pendientes = unidad.aplicar(&eventos, actuales).into_iter().collect();
+            }
+            unidad.recuperar(&eventos);
+            recuperados = unidad.historial.cantidad().saturating_sub(habia);
             unidad.historial.guardar()?;
+            consulta = Some(volumen);
         }
 
         let ajuste = diario.as_ref().ok().and_then(|d| d.ajuste);
         let unidad = Arc::new(RwLock::new(unidad));
-        let (vigia, sin_diario) = match diario {
-            Ok(diario) => {
-                let consulta = Volumen::abrir(volumen::abrir(origen)?)?;
-                let vigia = Vigia::iniciar(
-                    Arc::clone(&unidad),
+        let (vigia, sin_diario) = match (diario, consulta) {
+            (Ok(diario), Some(consulta)) => {
+                let vigia = Vigia::iniciar(Ronda {
+                    unidad: Arc::clone(&unidad),
                     diario,
                     consulta,
-                    recientes,
-                    archivo("estado"),
-                );
+                    archivos,
+                    escaneo,
+                    posicion_guardada,
+                    eventos: recientes,
+                    pendientes: pendientes.into_iter().collect(),
+                });
                 (Some(vigia), None)
             }
-            Err(e) => (None, Some(e)),
+            (Err(e), _) => (None, Some(e)),
+            _ => (None, None),
         };
         Ok(Apertura {
             unidad,
@@ -133,6 +225,7 @@ impl Unidad {
             desde,
             recuperados,
             ajuste,
+            guardado,
         })
     }
 
@@ -459,77 +552,127 @@ fn leer_estado(archivo: &Path, id: u64) -> Option<i64> {
         .flatten()
 }
 
-impl Vigia {
-    fn iniciar(
-        unidad: Arc<RwLock<Unidad>>,
-        mut diario: Diario,
-        mut consulta: Volumen<File>,
-        recientes: Vec<Evento>,
-        estado: Option<PathBuf>,
-    ) -> Vigia {
-        let parar = Arc::new(AtomicBool::new(false));
-        let aviso_de_parada = Arc::clone(&parar);
-        let hilo = std::thread::spawn(move || {
-            let mut eventos = recientes;
-            let mut pendientes: BTreeSet<u32> = BTreeSet::new();
-            let mut guardado = None;
-            let mut ultimo = Instant::now();
-            let id = diario.id;
-            let guardar = |posicion: i64, guardado: &mut Option<i64>| {
-                if let (Some(archivo), true) = (&estado, *guardado != Some(posicion)) {
-                    if fs::write(archivo, format!("{id} {posicion}")).is_ok() {
-                        *guardado = Some(posicion);
-                    }
+struct Ronda {
+    unidad: Arc<RwLock<Unidad>>,
+    diario: Diario,
+    consulta: Volumen<File>,
+    archivos: Option<Archivos>,
+    escaneo: i64,
+    posicion_guardada: Option<i64>,
+    eventos: Vec<Evento>,
+    pendientes: BTreeSet<u32>,
+}
+
+impl Ronda {
+    fn aplicar(&mut self) {
+        if self.eventos.is_empty() && self.pendientes.is_empty() {
+            return;
+        }
+        let mut cambiados = std::mem::take(&mut self.pendientes);
+        cambiados.extend(
+            self.eventos
+                .iter()
+                .filter(|e| e.motivo & BORRADO == 0 && e.registro != RAIZ)
+                .map(|e| e.registro),
+        );
+        let actuales = cambiados
+            .into_iter()
+            .filter_map(|r| Some((r, self.consulta.consultar(r)?)))
+            .collect();
+        if let Ok(mut unidad) = self.unidad.write() {
+            self.pendientes = unidad.aplicar(&self.eventos, actuales);
+            if unidad.historial.hay_pendientes() {
+                if let Err(e) = unidad.historial.guardar() {
+                    unidad.aviso = Some(format!("no se pudo guardar el historial: {e}"));
                 }
-            };
-            loop {
-                if !eventos.is_empty() || !pendientes.is_empty() {
-                    pendientes.extend(
-                        eventos
-                            .iter()
-                            .filter(|e| e.motivo & BORRADO == 0 && e.registro != RAIZ)
-                            .map(|e| e.registro),
-                    );
-                    let actuales = std::mem::take(&mut pendientes)
-                        .into_iter()
-                        .filter_map(|r| Some((r, consulta.consultar(r)?)))
-                        .collect();
-                    if let Ok(mut unidad) = unidad.write() {
-                        pendientes = unidad.aplicar(&eventos, actuales);
-                        if unidad.historial.hay_pendientes() {
-                            if let Err(e) = unidad.historial.guardar() {
-                                unidad.aviso =
-                                    Some(format!("no se pudo guardar el historial: {e}"));
-                            }
-                        }
-                    }
-                }
-                if aviso_de_parada.load(Ordering::Relaxed) {
-                    guardar(diario.posicion, &mut guardado);
-                    break;
-                }
-                if ultimo.elapsed() >= ENTRE_GUARDADOS {
-                    guardar(diario.posicion, &mut guardado);
-                    ultimo = Instant::now();
-                }
-                if eventos.is_empty() {
-                    std::thread::sleep(PAUSA);
-                }
-                eventos = match diario.leer() {
-                    Ok(eventos) => eventos,
-                    Err(e) => {
-                        if let Ok(mut unidad) = unidad.write() {
-                            unidad.aviso =
-                                Some(format!("dejó de actualizarse, reinicia Lynko: {e}"));
-                        }
-                        break;
-                    }
-                };
             }
-        });
+        }
+        self.eventos.clear();
+    }
+
+    fn atraso(&self) -> i64 {
+        self.posicion_guardada
+            .map_or(i64::MAX, |p| self.diario.posicion - p)
+    }
+
+    fn guardar_indice(&mut self) {
+        let Some(archivos) = &self.archivos else {
+            return;
+        };
+        let origen = Origen {
+            diario: self.diario.id,
+            posicion: self.diario.posicion,
+            escaneo: self.escaneo,
+        };
+        let pendientes: Vec<u32> = self.pendientes.iter().copied().collect();
+        let resultado = match self.unidad.read() {
+            Ok(unidad) => unidad.indice.guardar(&archivos.indice, origen, &pendientes),
+            Err(_) => return,
+        };
+        match resultado {
+            Ok(()) => self.posicion_guardada = Some(origen.posicion),
+            Err(e) => {
+                if let Ok(mut unidad) = self.unidad.write() {
+                    unidad.aviso = Some(format!("no se pudo guardar el índice: {e}"));
+                }
+            }
+        }
+    }
+
+    fn guardar_estado(&self) {
+        if let Some(archivos) = &self.archivos {
+            let texto = format!("{} {}", self.diario.id, self.diario.posicion);
+            let _ = fs::write(&archivos.estado, texto);
+        }
+    }
+
+    fn vigilar(mut self, parar: &AtomicBool) {
+        let mut revision = Instant::now();
+        let mut estado = self.diario.posicion;
+        let mut espera = PRIMER_GUARDADO;
+        loop {
+            self.aplicar();
+            if parar.load(Ordering::Relaxed) {
+                if self.atraso() > ATRASO_LEVE {
+                    self.guardar_indice();
+                }
+                self.guardar_estado();
+                return;
+            }
+            if revision.elapsed() >= espera {
+                if self.atraso() > ATRASO_MAXIMO / 2 {
+                    self.guardar_indice();
+                }
+                if self.diario.posicion != estado {
+                    self.guardar_estado();
+                    estado = self.diario.posicion;
+                }
+                espera = ENTRE_GUARDADOS;
+                revision = Instant::now();
+            }
+            match self.diario.leer() {
+                Ok(eventos) => self.eventos = eventos,
+                Err(e) => {
+                    if let Ok(mut unidad) = self.unidad.write() {
+                        unidad.aviso = Some(format!("dejó de actualizarse, reinicia Lynko: {e}"));
+                    }
+                    return;
+                }
+            }
+            if self.eventos.is_empty() {
+                std::thread::sleep(PAUSA);
+            }
+        }
+    }
+}
+
+impl Vigia {
+    fn iniciar(ronda: Ronda) -> Vigia {
+        let parar = Arc::new(AtomicBool::new(false));
+        let senal = Arc::clone(&parar);
         Vigia {
             parar,
-            hilo: Some(hilo),
+            hilo: Some(std::thread::spawn(move || ronda.vigilar(&senal))),
         }
     }
 }
@@ -719,5 +862,44 @@ mod pruebas {
             ]
         );
         assert_eq!(u.recuperar(&eventos), 0);
+    }
+
+    #[test]
+    fn el_indice_guardado_sigue_funcionando() {
+        let ruta = std::env::temp_dir().join(format!("lynko-{}.indice", std::process::id()));
+        let origen = Origen {
+            diario: 7,
+            posicion: 99,
+            escaneo: 5,
+        };
+        let mut u = unidad();
+        let mut grande = actual(1, DOCUMENTOS, "Película Ñ.mkv");
+        grande.tamano = 9_000_000_000;
+        grande.asignado = 9_000_001_536;
+        grande.nombres.push((52, "otro nombre.mkv".to_string()));
+        u.aplicar(&[], HashMap::from([(58, grande)]));
+        u.indice.guardar(&ruta, origen, &[3, 4]).unwrap();
+        assert_eq!(instantanea::abrir(&ruta).unwrap().origen, origen);
+
+        let (indice, pendientes) = Indice::leer(&ruta).unwrap();
+        assert_eq!(pendientes, [3, 4]);
+        let mut v = Unidad::nueva(indice, Historial::default());
+        assert_eq!(v.indice.cantidad(), u.indice.cantidad());
+        let hallado = v.indice.buscar("pelicula", 1).mejores[0].entrada;
+        assert_eq!(v.indice.ruta(hallado), "C:\\Documentos\\Película Ñ.mkv");
+        assert_eq!(v.indice.tamano(hallado), 9_000_000_000);
+        assert_eq!(v.indice.ocupado(hallado), 9_000_001_536);
+        let e = [evento(BORRADO, 58, DOCUMENTOS, "Película Ñ.mkv", 10)];
+        v.aplicar(&e, HashMap::new());
+        assert_eq!(v.indice.buscar("mkv", 9).total, 0);
+
+        let mut bytes = fs::read(&ruta).unwrap();
+        let medio = bytes.len() / 2;
+        bytes[medio] ^= 1;
+        fs::write(&ruta, &bytes).unwrap();
+        assert!(Indice::leer(&ruta).is_err());
+        fs::write(&ruta, &bytes[..medio]).unwrap();
+        assert!(Indice::leer(&ruta).is_err());
+        fs::remove_file(&ruta).unwrap();
     }
 }

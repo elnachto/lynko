@@ -1,37 +1,41 @@
-use lynko_nucleo::{volumen, Ajuste, Apertura, Historial, Indice, Unidad};
+use lynko_nucleo::{volumen, Ajuste, Apertura, Disco, Historial, Indice, Opciones};
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const LIMITE: usize = 20;
 const SIN_AJUSTES: &str = "--sin-ajustes";
+const REINDEXAR: &str = "--reindexar";
+const REPOSO: Duration = Duration::from_secs(60);
 
 fn main() -> ExitCode {
     let mut origenes: Vec<String> = std::env::args().skip(1).collect();
-    let ajustar = !origenes.iter().any(|a| a == SIN_AJUSTES);
-    origenes.retain(|a| a != SIN_AJUSTES);
+    let opciones = Opciones {
+        datos: carpeta_de_datos(),
+        ajustar: !origenes.iter().any(|a| a == SIN_AJUSTES),
+        reindexar: origenes.iter().any(|a| a == REINDEXAR),
+    };
+    origenes.retain(|a| a != SIN_AJUSTES && a != REINDEXAR);
     if origenes.is_empty() {
         origenes = volumen::unidades();
     }
 
-    let datos = carpeta_de_datos();
     let reloj = Instant::now();
     let cargas: Vec<_> = std::thread::scope(|ambito| {
         let hilos: Vec<_> = origenes
             .iter()
-            .map(|origen| ambito.spawn(|| cargar(origen, datos.as_deref(), ajustar)))
+            .map(|origen| ambito.spawn(|| cargar(origen, &opciones)))
             .collect();
         hilos.into_iter().filter_map(|h| h.join().ok()).collect()
     });
-    let mut unidades = Vec::new();
-    let mut vigias = Vec::new();
+    let mut discos = Vec::new();
     for (origen, carga) in origenes.iter().zip(cargas) {
         match carga {
-            Ok(apertura) => {
+            Ok((disco, apertura)) => {
                 presentar(&apertura);
-                unidades.push(apertura.unidad);
-                vigias.extend(apertura.vigia);
+                discos.push(disco);
             }
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 eprintln!("{origen} necesita permisos: abre la terminal como administrador.");
@@ -39,12 +43,21 @@ fn main() -> ExitCode {
             Err(e) => eprintln!("{origen} no se pudo indexar: {e}"),
         }
     }
-    if unidades.is_empty() {
+    if discos.is_empty() {
         return ExitCode::FAILURE;
     }
 
     println!("Listo en {:.2} s\n", reloj.elapsed().as_secs_f64());
     ayuda();
+    let discos = Arc::new(discos);
+    let cuidados = Arc::clone(&discos);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(5));
+        for disco in cuidados.iter() {
+            disco.reposar(REPOSO);
+            disco.mantener(REPOSO);
+        }
+    });
     let mut linea = String::new();
     loop {
         print!("\n> ");
@@ -60,6 +73,20 @@ fn main() -> ExitCode {
         if orden == ":salir" {
             break;
         }
+        if orden.is_empty() {
+            continue;
+        }
+        let unidades: Vec<_> = std::thread::scope(|ambito| {
+            let hilos: Vec<_> = discos
+                .iter()
+                .map(|disco| ambito.spawn(|| disco.usar()))
+                .collect();
+            hilos.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        for error in unidades.iter().filter_map(|u| u.as_ref().err()) {
+            println!("Aviso: un disco no se pudo leer: {error}");
+        }
+        let unidades: Vec<_> = unidades.into_iter().flatten().collect();
         for unidad in &unidades {
             if let Some(aviso) = unidad.write().ok().and_then(|mut u| u.aviso.take()) {
                 println!("Aviso: {aviso}");
@@ -69,7 +96,6 @@ fn main() -> ExitCode {
         let indices: Vec<&Indice> = abiertas.iter().map(|u| &u.indice).collect();
         let historiales: Vec<&Historial> = abiertas.iter().map(|u| &u.historial).collect();
         match orden {
-            "" => {}
             ":ayuda" => ayuda(),
             ":grandes" => grandes(&indices),
             ":espacio" => espacio(&indices, resto.trim_matches('"')),
@@ -78,7 +104,9 @@ fn main() -> ExitCode {
             _ => buscar(&indices, &historiales, texto),
         }
     }
-    drop(vigias);
+    for disco in discos.iter() {
+        disco.reposar(Duration::ZERO);
+    }
     ExitCode::SUCCESS
 }
 
@@ -93,21 +121,25 @@ fn carpeta_de_datos() -> Option<PathBuf> {
     }
 }
 
-fn cargar(origen: &str, datos: Option<&Path>, ajustar: bool) -> io::Result<Apertura> {
+fn cargar(origen: &str, opciones: &Opciones) -> io::Result<(Disco, Apertura)> {
     let reloj = Instant::now();
-    let apertura = Unidad::abrir(origen, datos, ajustar)?;
+    let (disco, apertura) = Disco::abrir(origen, opciones)?;
     if let Ok(unidad) = apertura.unidad.read() {
         let indice = &unidad.indice;
         println!(
-            "{} {} elementos en {:.2} s (MFT {}, memoria {})",
+            "{} {} elementos en {:.2} s ({}, memoria {})",
             indice.unidad(),
             indice.cantidad(),
             reloj.elapsed().as_secs_f64(),
-            medida(indice.bytes_mft),
+            if apertura.guardado {
+                "índice guardado".to_string()
+            } else {
+                format!("MFT {}", medida(indice.bytes_mft))
+            },
             medida(indice.memoria() as u64),
         );
     }
-    Ok(apertura)
+    Ok((disco, apertura))
 }
 
 fn presentar(apertura: &Apertura) {

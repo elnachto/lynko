@@ -41,6 +41,12 @@ Al abrirse, Lynko activa el diario de cambios de cada disco que indexa, o lo amp
 - Para que no lo toque: `cargo run --release -- --sin-ajustes`
 - Para ver el estado: `fsutil usn queryjournal C:`
 
+## Índice guardado
+
+La primera vez lee la tabla completa del disco. Después guarda el índice en `%LOCALAPPDATA%\Lynko` y al abrir solo aplica lo que cambió, según el diario de Windows. Tras un minuto sin usarlo suelta el índice de la memoria, y lo recupera con la siguiente búsqueda.
+
+El índice guardado contiene los nombres de los archivos del disco, no su contenido. Se rehace solo cada 7 días o si está dañado o muy atrasado. Para rehacerlo a mano: `cargo run --release -- --reindexar`
+
 ## Estructura
 
 - `crates/nucleo`: lectura de NTFS, índice y búsqueda
@@ -50,6 +56,7 @@ Al abrirse, Lynko activa el diario de cambios de cada disco que indexa, o lo amp
 
 1. Índice, búsqueda y espacio ocupado (listo)
 2. Cambios en vivo y memoria de borrados (listo)
+   - Índice guardado para abrir al instante (listo)
 3. Interfaz
 4. Búsqueda por significado con un modelo local
 5. Acciones en lenguaje natural, con vista previa y deshacer
