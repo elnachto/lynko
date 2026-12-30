@@ -1,5 +1,7 @@
-use crate::texto::plegar;
+use crate::texto::{codificar, decodificar, plegar};
 use rayon::prelude::*;
+use std::collections::BTreeSet;
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::mpsc::sync_channel;
 
@@ -16,8 +18,7 @@ const ATR_FIN: u32 = 0xFFFF_FFFF;
 pub struct Enlace {
     pub registro: u32,
     pub padre: u32,
-    pub nombre: usize,
-    pub nombre_largo: u16,
+    pub detalle: u32,
     pub pliegue: usize,
 }
 
@@ -31,6 +32,16 @@ pub struct Ficha {
     pub registro: u32,
     pub fecha: i64,
     pub carpeta: bool,
+    pub secuencia: u16,
+}
+
+pub struct Actual {
+    pub carpeta: bool,
+    pub secuencia: u16,
+    pub fecha: i64,
+    pub tamano: u64,
+    pub asignado: u64,
+    pub nombres: Vec<(u32, String)>,
 }
 
 #[derive(Default)]
@@ -38,9 +49,35 @@ pub struct Lote {
     pub enlaces: Vec<Enlace>,
     pub datos: Vec<Datos>,
     pub fichas: Vec<Ficha>,
-    pub nombres: Vec<u8>,
+    pub detalles: Vec<u8>,
     pub pliegues: Vec<u8>,
     pub danados: usize,
+}
+
+impl Lote {
+    pub fn agregar_enlace(&mut self, registro: u32, padre: u32, nombre: &str) {
+        self.enlaces.push(Enlace {
+            registro,
+            padre,
+            detalle: codificar(nombre, &mut self.detalles),
+            pliegue: self.pliegues.len(),
+        });
+        plegar(nombre, &mut self.pliegues);
+        self.pliegues.push(0);
+    }
+
+    fn nombre(&self, i: usize) -> String {
+        let fin = self
+            .enlaces
+            .get(i + 1)
+            .map_or(self.pliegues.len(), |e| e.pliegue);
+        let enlace = &self.enlaces[i];
+        decodificar(
+            &self.pliegues[enlace.pliegue..fin - 1],
+            &self.detalles,
+            enlace.detalle,
+        )
+    }
 }
 
 struct Tramo {
@@ -87,11 +124,11 @@ fn corregir(registro: &mut [u8]) -> bool {
         return false;
     }
     let marca = [registro[inicio], registro[inicio + 1]];
+    if (1..cantidad).any(|i| registro[i * 512 - 2..i * 512] != marca) {
+        return false;
+    }
     for i in 1..cantidad {
         let fin = i * 512 - 2;
-        if registro[fin..fin + 2] != marca {
-            return false;
-        }
         registro[fin] = registro[inicio + i * 2];
         registro[fin + 1] = registro[inicio + i * 2 + 1];
     }
@@ -366,6 +403,67 @@ impl<R: Read + Seek + Send> Volumen<R> {
     }
 }
 
+impl Volumen<File> {
+    #[cfg(windows)]
+    fn registro_vivo(&mut self, numero: u64) -> Option<Vec<u8>> {
+        let mut bytes = crate::volumen::registro_vivo(&self.lector, numero, self.registro)?;
+        corregir(&mut bytes);
+        (bytes.get(..4) == Some(b"FILE")).then_some(bytes)
+    }
+
+    #[cfg(not(windows))]
+    fn registro_vivo(&mut self, numero: u64) -> Option<Vec<u8>> {
+        self.leer_registro(numero).ok()
+    }
+
+    pub fn consultar(&mut self, numero: u32) -> Option<Actual> {
+        let base = self.registro_vivo(numero as u64)?;
+        if base[0x16] & 1 == 0 || u64_en(&base, 0x20)? & MASCARA_REFERENCIA != 0 {
+            return None;
+        }
+        let mut lote = Lote::default();
+        interpretar_registro(&base, numero as u64, &mut lote)?;
+
+        let lista = Atributos::de(&base)
+            .find(|(tipo, _)| *tipo == ATR_LISTA)
+            .map(|(_, atributo)| atributo.to_vec());
+        if let Some(atributo) = lista {
+            let contenido = self.contenido(&atributo).ok()?;
+            let mut extensiones = BTreeSet::new();
+            let mut p = 0;
+            while let (Some(largo), Some(referencia)) =
+                (u16_en(&contenido, p + 4), u64_en(&contenido, p + 0x10))
+            {
+                if largo < 0x1A {
+                    break;
+                }
+                extensiones.insert(referencia & MASCARA_REFERENCIA);
+                p += largo as usize;
+            }
+            extensiones.remove(&(numero as u64));
+            for extension in extensiones {
+                let bytes = self.registro_vivo(extension)?;
+                if u64_en(&bytes, 0x20)? & MASCARA_REFERENCIA != numero as u64 {
+                    return None;
+                }
+                interpretar_registro(&bytes, extension, &mut lote)?;
+            }
+        }
+
+        let ficha = lote.fichas.first()?;
+        Some(Actual {
+            carpeta: ficha.carpeta,
+            secuencia: ficha.secuencia,
+            fecha: ficha.fecha,
+            tamano: lote.datos.iter().map(|d| d.tamano).max().unwrap_or(0),
+            asignado: lote.datos.iter().map(|d| d.asignado).sum(),
+            nombres: (0..lote.enlaces.len())
+                .map(|i| (lote.enlaces[i].padre, lote.nombre(i)))
+                .collect(),
+        })
+    }
+}
+
 fn leer_en<R: Read + Seek>(
     lector: &mut R,
     tramos: &[Tramo],
@@ -438,6 +536,7 @@ fn interpretar_registro(bytes: &[u8], numero: u64, lote: &mut Lote) -> Option<()
                     registro: propio,
                     fecha: (fecha / 10_000_000) as i64 - 11_644_473_600,
                     carpeta,
+                    secuencia: u16_en(bytes, 0x10)?,
                 });
             }
             ATR_NOMBRE => {
@@ -455,16 +554,7 @@ fn interpretar_registro(bytes: &[u8], numero: u64, lote: &mut Lote) -> Option<()
                 )
                 .map(|c| c.unwrap_or('\u{FFFD}'))
                 .collect();
-                lote.enlaces.push(Enlace {
-                    registro: propio,
-                    padre,
-                    nombre: lote.nombres.len(),
-                    nombre_largo: nombre.len() as u16,
-                    pliegue: lote.pliegues.len(),
-                });
-                lote.nombres.extend_from_slice(nombre.as_bytes());
-                plegar(&nombre, &mut lote.pliegues);
-                lote.pliegues.push(0);
+                lote.agregar_enlace(propio, padre, &nombre);
             }
             ATR_DATOS => {
                 let principal = atributo[9] == 0;

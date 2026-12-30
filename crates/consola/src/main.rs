@@ -1,35 +1,45 @@
-use lynko_nucleo::{volumen, Indice};
+use lynko_nucleo::{volumen, Ajuste, Apertura, Historial, Indice, Unidad};
 use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
 const LIMITE: usize = 20;
+const SIN_AJUSTES: &str = "--sin-ajustes";
 
 fn main() -> ExitCode {
     let mut origenes: Vec<String> = std::env::args().skip(1).collect();
+    let ajustar = !origenes.iter().any(|a| a == SIN_AJUSTES);
+    origenes.retain(|a| a != SIN_AJUSTES);
     if origenes.is_empty() {
         origenes = volumen::unidades();
     }
 
+    let datos = carpeta_de_datos();
     let reloj = Instant::now();
     let cargas: Vec<_> = std::thread::scope(|ambito| {
         let hilos: Vec<_> = origenes
             .iter()
-            .map(|origen| ambito.spawn(move || cargar(origen)))
+            .map(|origen| ambito.spawn(|| cargar(origen, datos.as_deref(), ajustar)))
             .collect();
         hilos.into_iter().filter_map(|h| h.join().ok()).collect()
     });
-    let mut indices = Vec::new();
+    let mut unidades = Vec::new();
+    let mut vigias = Vec::new();
     for (origen, carga) in origenes.iter().zip(cargas) {
         match carga {
-            Ok(indice) => indices.push(indice),
+            Ok(apertura) => {
+                presentar(&apertura);
+                unidades.push(apertura.unidad);
+                vigias.extend(apertura.vigia);
+            }
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 eprintln!("{origen} necesita permisos: abre la terminal como administrador.");
             }
             Err(e) => eprintln!("{origen} no se pudo indexar: {e}"),
         }
     }
-    if indices.is_empty() {
+    if unidades.is_empty() {
         return ExitCode::FAILURE;
     }
 
@@ -46,57 +56,117 @@ fn main() -> ExitCode {
         }
         let texto = linea.trim();
         let (orden, resto) = texto.split_once(' ').unwrap_or((texto, ""));
+        let resto = resto.trim();
+        if orden == ":salir" {
+            break;
+        }
+        for unidad in &unidades {
+            if let Some(aviso) = unidad.write().ok().and_then(|mut u| u.aviso.take()) {
+                println!("Aviso: {aviso}");
+            }
+        }
+        let abiertas: Vec<_> = unidades.iter().filter_map(|u| u.read().ok()).collect();
+        let indices: Vec<&Indice> = abiertas.iter().map(|u| &u.indice).collect();
+        let historiales: Vec<&Historial> = abiertas.iter().map(|u| &u.historial).collect();
         match orden {
             "" => {}
-            ":salir" => break,
             ":ayuda" => ayuda(),
             ":grandes" => grandes(&indices),
-            ":espacio" => espacio(&indices, resto.trim().trim_matches('"')),
+            ":espacio" => espacio(&indices, resto.trim_matches('"')),
+            ":borrados" => borrados(&historiales, resto),
             _ if orden.starts_with(':') => println!("No conozco {orden}. Prueba :ayuda"),
-            _ => buscar(&indices, texto),
+            _ => buscar(&indices, &historiales, texto),
         }
     }
+    drop(vigias);
     ExitCode::SUCCESS
 }
 
-fn cargar(origen: &str) -> io::Result<Indice> {
-    let unidad = match volumen::letra_de_unidad(origen) {
-        Some(letra) => format!("{letra}:"),
-        None => origen.to_string(),
-    };
+fn carpeta_de_datos() -> Option<PathBuf> {
+    let ruta = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Lynko");
+    match std::fs::create_dir_all(&ruta) {
+        Ok(()) => Some(ruta),
+        Err(e) => {
+            eprintln!("El historial no se guardará: {e}");
+            None
+        }
+    }
+}
+
+fn cargar(origen: &str, datos: Option<&Path>, ajustar: bool) -> io::Result<Apertura> {
     let reloj = Instant::now();
-    let indice = Indice::construir(&unidad, volumen::abrir(origen)?)?;
-    println!(
-        "{unidad} {} elementos en {:.2} s (MFT {}, memoria {})",
-        indice.cantidad(),
-        reloj.elapsed().as_secs_f64(),
-        medida(indice.bytes_mft),
-        medida(indice.memoria() as u64),
-    );
-    if indice.danados > 0 {
+    let apertura = Unidad::abrir(origen, datos, ajustar)?;
+    if let Ok(unidad) = apertura.unidad.read() {
+        let indice = &unidad.indice;
         println!(
-            "{unidad} {} registros ilegibles se omitieron",
-            indice.danados
+            "{} {} elementos en {:.2} s (MFT {}, memoria {})",
+            indice.unidad(),
+            indice.cantidad(),
+            reloj.elapsed().as_secs_f64(),
+            medida(indice.bytes_mft),
+            medida(indice.memoria() as u64),
         );
     }
-    Ok(indice)
+    Ok(apertura)
+}
+
+fn presentar(apertura: &Apertura) {
+    let Ok(unidad) = apertura.unidad.read() else {
+        return;
+    };
+    let nombre = unidad.indice.unidad();
+    if unidad.indice.danados > 0 {
+        println!(
+            "{nombre} {} registros ilegibles se omitieron",
+            unidad.indice.danados
+        );
+    }
+    if let Some(e) = &apertura.sin_diario {
+        println!("{nombre} sin cambios en vivo ni memoria de borrados: {e}");
+        if matches!(e.raw_os_error(), Some(1178 | 1179)) {
+            println!("Para activarlos: fsutil usn createjournal m=268435456 a=33554432 {nombre}");
+        }
+        return;
+    }
+    match apertura.ajuste {
+        Some(Ajuste::Activado) => {
+            println!("{nombre} se activó el diario de cambios de Windows (hasta 256 MB de disco)")
+        }
+        Some(Ajuste::Ampliado) => {
+            println!("{nombre} se amplió el diario de cambios de Windows a 256 MB de disco")
+        }
+        None => {}
+    }
+    print!(
+        "{nombre} en vivo, {} borrados en memoria",
+        unidad.historial.cantidad()
+    );
+    match apertura.desde {
+        Some(desde) if apertura.recuperados > 0 => println!(
+            " ({} recuperados del diario de Windows desde {})",
+            apertura.recuperados,
+            momento(desde)
+        ),
+        _ => println!(),
+    }
 }
 
 fn ayuda() {
     println!("Escribe parte de un nombre para buscar. Ejemplo: informe redes ext:pdf");
-    println!(":espacio [ruta]   qué ocupa más dentro de una carpeta");
-    println!(":grandes          los archivos que más ocupan");
-    println!(":salir            cerrar");
+    println!(":borrados [texto]  lo último que se borró, o lo borrado que coincide");
+    println!(":espacio [ruta]    qué ocupa más dentro de una carpeta");
+    println!(":grandes           los archivos que más ocupan");
+    println!(":salir             cerrar");
 }
 
-fn buscar(indices: &[Indice], texto: &str) {
+fn buscar(indices: &[&Indice], historiales: &[&Historial], texto: &str) {
     let reloj = Instant::now();
     let mut total = 0;
     let mut juntos = Vec::new();
     for indice in indices {
         let resultado = indice.buscar(texto, LIMITE);
         total += resultado.total;
-        juntos.extend(resultado.mejores.into_iter().map(|a| (a, indice)));
+        juntos.extend(resultado.mejores.into_iter().map(|a| (a, *indice)));
     }
     juntos.sort_by_key(|(a, _)| a.orden);
     juntos.truncate(LIMITE);
@@ -111,22 +181,62 @@ fn buscar(indices: &[Indice], texto: &str) {
         println!(
             "{:>10}  {}  {}",
             detalle,
-            dia(indice.fecha(acierto.entrada)),
+            dia(volumen::hora_local(indice.fecha(acierto.entrada))),
             indice.ruta(acierto.entrada)
         );
     }
     println!(
-        "{total} resultados en {:.2} ms, buscando en {}",
+        "{} en {:.2} ms, buscando en {}",
+        contar(total, "resultado"),
         tiempo.as_secs_f64() * 1000.0,
         indices
             .iter()
-            .map(Indice::unidad)
+            .map(|i| i.unidad())
             .collect::<Vec<_>>()
             .join(" ")
     );
+    let perdidos: usize = historiales.iter().map(|h| h.buscar(texto, 0).0).sum();
+    if perdidos > 0 {
+        println!(
+            "Además hay {} con ese texto. Para ver: :borrados {texto}",
+            contar(perdidos, "borrado")
+        );
+    }
 }
 
-fn grandes(indices: &[Indice]) {
+fn borrados(historiales: &[&Historial], texto: &str) {
+    let mut total = 0;
+    let mut juntos = Vec::new();
+    for historial in historiales {
+        let (cuantos, hallados) = historial.buscar(texto, LIMITE);
+        total += cuantos;
+        juntos.extend(hallados);
+    }
+    juntos.sort_by_key(|b| std::cmp::Reverse(b.fecha));
+    juntos.truncate(LIMITE);
+    for borrado in juntos {
+        let detalle = match borrado.tamano {
+            Some(tamano) => medida(tamano),
+            None if borrado.carpeta => "carpeta".to_string(),
+            None => "?".to_string(),
+        };
+        println!(
+            "{}  {:>10}  {:<10}  {}{}",
+            momento(borrado.segundos()),
+            detalle,
+            if borrado.papelera {
+                "papelera"
+            } else {
+                "definitivo"
+            },
+            borrado.ruta,
+            if borrado.carpeta { "\\" } else { "" }
+        );
+    }
+    println!("{}", contar(total, "borrado"));
+}
+
+fn grandes(indices: &[&Indice]) {
     let mut juntos: Vec<_> = indices
         .iter()
         .flat_map(|i| i.archivos_grandes(LIMITE).into_iter().map(move |g| (g, i)))
@@ -137,8 +247,8 @@ fn grandes(indices: &[Indice]) {
     }
 }
 
-fn espacio(indices: &[Indice], ruta: &str) {
-    let elegidos: Vec<&Indice> = match ruta.split_once(':') {
+fn espacio(indices: &[&Indice], ruta: &str) {
+    let elegidos: Vec<&&Indice> = match ruta.split_once(':') {
         Some((letra, _)) => indices
             .iter()
             .filter(|i| i.unidad().eq_ignore_ascii_case(&format!("{letra}:")))
@@ -170,6 +280,13 @@ fn espacio(indices: &[Indice], ruta: &str) {
     }
 }
 
+fn contar(cantidad: usize, nombre: &str) -> String {
+    format!(
+        "{cantidad} {nombre}{}",
+        if cantidad == 1 { "" } else { "s" }
+    )
+}
+
 fn medida(bytes: u64) -> String {
     let mut valor = bytes as f64;
     for unidad in ["B", "KB", "MB", "GB"] {
@@ -183,6 +300,12 @@ fn medida(bytes: u64) -> String {
         valor /= 1024.0;
     }
     format!("{valor:.1} TB")
+}
+
+fn momento(segundos: i64) -> String {
+    let local = volumen::hora_local(segundos);
+    let minutos = local.rem_euclid(86_400) / 60;
+    format!("{} {:02}:{:02}", dia(local), minutos / 60, minutos % 60)
 }
 
 fn dia(segundos: i64) -> String {

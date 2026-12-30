@@ -1,18 +1,22 @@
-use crate::ntfs::Volumen;
-use crate::texto::plegado;
+use crate::ntfs::{Actual, Lote, Volumen};
+use crate::texto::{codificar, decodificar, plegado, plegar, NOMBRE_ENTERO, SIN_DETALLE};
 use memchr::memmem;
 use rayon::prelude::*;
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::io::{self, Read, Seek};
 use std::sync::OnceLock;
 
-const RAIZ: u32 = 5;
+pub(crate) const RAIZ: u32 = 5;
 const CLUSTERS_DANADOS: usize = 8;
 const NINGUNA: u32 = u32::MAX;
 const RESERVADOS: u32 = 16;
 const GRUPO: usize = 32 * 1024;
 const PROFUNDIDAD: usize = 512;
-const SECUNDARIAS: [&str; 11] = [
+const SECUNDARIAS: [&str; 14] = [
+    ".next",
+    ".venv",
+    ".vs",
     "appdata",
     "node_modules",
     "$recycle.bin",
@@ -31,9 +35,42 @@ const SECUNDARIAS_EN_RAIZ: [&str; 4] = ["windows", "windows.old", "programdata",
 struct Entrada {
     registro: u32,
     padre: u32,
-    nombre: u32,
+    detalle: u32,
     pliegue: u32,
-    nombre_largo: u16,
+}
+
+#[derive(Default)]
+struct Cantidades {
+    bajas: Vec<u32>,
+    altas: HashMap<u32, u64>,
+}
+
+impl Cantidades {
+    fn nuevas(largo: usize) -> Self {
+        Cantidades {
+            bajas: vec![0; largo],
+            altas: HashMap::new(),
+        }
+    }
+
+    fn en(&self, i: usize) -> u64 {
+        match self.bajas[i] {
+            u32::MAX => self.altas.get(&(i as u32)).copied().unwrap_or(0),
+            valor => valor as u64,
+        }
+    }
+
+    fn poner(&mut self, i: usize, valor: u64) {
+        if self.bajas[i] == u32::MAX {
+            self.altas.remove(&(i as u32));
+        }
+        self.bajas[i] = if valor < u32::MAX as u64 {
+            valor as u32
+        } else {
+            self.altas.insert(i as u32, valor);
+            u32::MAX
+        };
+    }
 }
 
 pub type Orden = (u8, u16, Reverse<i64>);
@@ -52,15 +89,19 @@ pub struct Busqueda {
 pub struct Indice {
     unidad: String,
     entradas: Vec<Entrada>,
-    nombres: Vec<u8>,
+    detalles: Vec<u8>,
     pliegues: Vec<u8>,
     principal: Vec<u32>,
-    tamano: Vec<u64>,
-    asignado: Vec<u64>,
-    fecha: Vec<i64>,
+    extras: Vec<(u32, u32)>,
+    extras_nuevas: HashMap<u32, Vec<u32>>,
+    secuencia: Vec<u16>,
+    tamano: Cantidades,
+    asignado: Cantidades,
+    fecha: Vec<u32>,
     carpeta: Vec<bool>,
     secundaria: Vec<bool>,
     acumulado: OnceLock<Vec<u64>>,
+    muertas: usize,
     pub danados: usize,
     pub bytes_mft: u64,
 }
@@ -110,11 +151,19 @@ impl Indice {
         let registros = volumen.registros();
         let bytes_mft = volumen.largo_mft();
         let lotes = volumen.recorrer()?;
+        Self::desde_lotes(unidad, registros, bytes_mft, lotes)
+    }
 
+    pub fn desde_lotes(
+        unidad: &str,
+        registros: usize,
+        bytes_mft: u64,
+        lotes: Vec<Lote>,
+    ) -> io::Result<Self> {
         let cantidad = lotes.iter().map(|l| l.enlaces.len()).sum();
-        let largo_nombres: usize = lotes.iter().map(|l| l.nombres.len()).sum();
+        let largo_detalles: usize = lotes.iter().map(|l| l.detalles.len()).sum();
         let largo_pliegues: usize = lotes.iter().map(|l| l.pliegues.len()).sum();
-        if largo_nombres.max(largo_pliegues) > u32::MAX as usize {
+        if largo_detalles >= NOMBRE_ENTERO as usize || largo_pliegues >= u32::MAX as usize {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "la unidad tiene demasiados nombres",
@@ -123,22 +172,26 @@ impl Indice {
 
         let mut indice = Indice {
             unidad: unidad.to_string(),
-            entradas: Vec::with_capacity(cantidad),
-            nombres: Vec::with_capacity(largo_nombres),
-            pliegues: Vec::with_capacity(largo_pliegues),
+            entradas: Vec::with_capacity(holgado(cantidad)),
+            detalles: Vec::with_capacity(holgado(largo_detalles)),
+            pliegues: Vec::with_capacity(holgado(largo_pliegues)),
             principal: vec![NINGUNA; registros],
-            tamano: vec![0; registros],
-            asignado: vec![0; registros],
+            extras: Vec::new(),
+            extras_nuevas: HashMap::new(),
+            secuencia: vec![0; registros],
+            tamano: Cantidades::nuevas(registros),
+            asignado: Cantidades::nuevas(registros),
             fecha: vec![0; registros],
             carpeta: vec![false; registros],
             secundaria: Vec::new(),
             acumulado: OnceLock::new(),
+            muertas: 0,
             danados: 0,
             bytes_mft,
         };
 
         for lote in lotes {
-            let base_nombre = indice.nombres.len();
+            let base_detalle = indice.detalles.len() as u32;
             let base_pliegue = indice.pliegues.len();
             for enlace in &lote.enlaces {
                 let registro = enlace.registro as usize;
@@ -147,38 +200,55 @@ impl Indice {
                 }
                 if indice.principal[registro] == NINGUNA {
                     indice.principal[registro] = indice.entradas.len() as u32;
+                } else {
+                    indice
+                        .extras
+                        .push((enlace.registro, indice.entradas.len() as u32));
                 }
                 indice.entradas.push(Entrada {
                     registro: enlace.registro,
                     padre: enlace.padre,
-                    nombre: (base_nombre + enlace.nombre) as u32,
+                    detalle: match enlace.detalle {
+                        SIN_DETALLE => SIN_DETALLE,
+                        detalle => detalle + base_detalle,
+                    },
                     pliegue: (base_pliegue + enlace.pliegue) as u32,
-                    nombre_largo: enlace.nombre_largo,
                 });
             }
             for dato in &lote.datos {
                 let registro = dato.registro as usize;
                 if registro < registros {
-                    indice.tamano[registro] = indice.tamano[registro].max(dato.tamano);
-                    indice.asignado[registro] += dato.asignado;
+                    let tamano = indice.tamano.en(registro).max(dato.tamano);
+                    let asignado = indice.asignado.en(registro) + dato.asignado;
+                    indice.tamano.poner(registro, tamano);
+                    indice.asignado.poner(registro, asignado);
                 }
             }
             for ficha in &lote.fichas {
                 let registro = ficha.registro as usize;
                 if registro < registros {
-                    indice.fecha[registro] = ficha.fecha;
+                    indice.fecha[registro] = fecha_corta(ficha.fecha);
                     indice.carpeta[registro] = ficha.carpeta;
+                    indice.secuencia[registro] = ficha.secuencia;
                 }
             }
-            indice.nombres.extend_from_slice(&lote.nombres);
+            indice.detalles.extend_from_slice(&lote.detalles);
             indice.pliegues.extend_from_slice(&lote.pliegues);
             indice.danados += lote.danados;
         }
-        if let Some(asignado) = indice.asignado.get_mut(CLUSTERS_DANADOS) {
-            *asignado = 0;
+        if registros > CLUSTERS_DANADOS {
+            indice.asignado.poner(CLUSTERS_DANADOS, 0);
         }
+        indice.extras.sort_unstable();
         indice.secundaria = indice.marcar_secundarias();
         Ok(indice)
+    }
+
+    fn es_secundaria(&self, entrada: u32) -> bool {
+        let nombre = self.pliegue(entrada as usize);
+        let en_raiz = self.entradas[entrada as usize].padre == RAIZ;
+        SECUNDARIAS.iter().any(|s| s.as_bytes() == nombre)
+            || (en_raiz && SECUNDARIAS_EN_RAIZ.iter().any(|s| s.as_bytes() == nombre))
     }
 
     fn marcar_secundarias(&self) -> Vec<bool> {
@@ -190,10 +260,7 @@ impl Indice {
                 if principal == NINGUNA || !self.carpeta[registro] {
                     return false;
                 }
-                let nombre = self.pliegue(principal as usize);
-                let en_raiz = self.entradas[principal as usize].padre == RAIZ;
-                SECUNDARIAS.iter().any(|s| s.as_bytes() == nombre)
-                    || (en_raiz && SECUNDARIAS_EN_RAIZ.iter().any(|s| s.as_bytes() == nombre))
+                self.es_secundaria(principal)
             })
             .collect();
         (0..propias.len())
@@ -223,24 +290,27 @@ impl Indice {
     }
 
     pub fn cantidad(&self) -> usize {
-        self.entradas.len()
+        self.entradas.len() - self.muertas
     }
 
     pub fn memoria(&self) -> usize {
         self.entradas.capacity() * std::mem::size_of::<Entrada>()
-            + self.nombres.capacity()
+            + self.detalles.capacity()
             + self.pliegues.capacity()
-            + self.principal.len() * (4 + 8 + 8 + 8 + 1 + 1)
+            + self.principal.capacity() * (4 + 2 + 4 + 4 + 4 + 1 + 1)
+            + self.extras.capacity() * 8
     }
 
     pub fn unidad(&self) -> &str {
         &self.unidad
     }
 
-    pub fn nombre(&self, entrada: u32) -> &str {
-        let e = &self.entradas[entrada as usize];
-        let inicio = e.nombre as usize;
-        std::str::from_utf8(&self.nombres[inicio..inicio + e.nombre_largo as usize]).unwrap_or("")
+    pub fn nombre(&self, entrada: u32) -> String {
+        decodificar(
+            self.pliegue(entrada as usize),
+            &self.detalles,
+            self.entradas[entrada as usize].detalle,
+        )
     }
 
     fn pliegue(&self, entrada: usize) -> &[u8] {
@@ -257,7 +327,8 @@ impl Indice {
     }
 
     pub fn tamano(&self, entrada: u32) -> u64 {
-        self.tamano[self.entradas[entrada as usize].registro as usize]
+        self.tamano
+            .en(self.entradas[entrada as usize].registro as usize)
     }
 
     pub fn ocupado(&self, entrada: u32) -> u64 {
@@ -265,12 +336,12 @@ impl Indice {
         if self.carpeta[registro] {
             self.acumulado()[registro]
         } else {
-            self.asignado[registro]
+            self.asignado.en(registro)
         }
     }
 
     pub fn fecha(&self, entrada: u32) -> i64 {
-        self.fecha[self.entradas[entrada as usize].registro as usize]
+        self.fecha[self.entradas[entrada as usize].registro as usize] as i64
     }
 
     pub fn ruta(&self, entrada: u32) -> String {
@@ -286,7 +357,7 @@ impl Indice {
                     padre = self.entradas[p as usize].padre;
                 }
                 _ => {
-                    partes.push("?");
+                    partes.push("?".to_string());
                     break;
                 }
             }
@@ -294,7 +365,7 @@ impl Indice {
         if self.entradas[entrada as usize].registro == RAIZ {
             partes.clear();
         }
-        partes.push(&self.unidad);
+        partes.push(self.unidad.clone());
         partes.reverse();
         partes.join("\\")
     }
@@ -367,7 +438,7 @@ impl Indice {
 
     fn evaluar(&self, indice: usize, nombre: &[u8], consulta: &Consulta) -> Option<Orden> {
         let registro = self.entradas[indice].registro;
-        if registro < RESERVADOS {
+        if registro < RESERVADOS || registro == NINGUNA {
             return None;
         }
         if !consulta
@@ -389,7 +460,7 @@ impl Indice {
             0
         };
         let clase = if consulta.completa.is_empty() {
-            return Some((castigo, 0, Reverse(self.fecha[registro as usize])));
+            return Some((castigo, 0, Reverse(self.fecha[registro as usize] as i64)));
         } else if nombre == consulta.completa {
             0
         } else if nombre.starts_with(&consulta.completa) {
@@ -400,7 +471,7 @@ impl Indice {
         Some((
             clase + castigo,
             nombre.len() as u16,
-            Reverse(self.fecha[registro as usize]),
+            Reverse(self.fecha[registro as usize] as i64),
         ))
     }
 
@@ -416,12 +487,16 @@ impl Indice {
         for parte in relativa.split(['\\', '/']).filter(|p| !p.is_empty()) {
             let padre = self.entradas[actual as usize].registro;
             let buscado = parte.to_lowercase();
+            let pliegue = plegado(parte);
             actual = self
                 .entradas
                 .par_iter()
                 .enumerate()
                 .find_first(|(i, e)| {
-                    e.padre == padre && self.nombre(*i as u32).to_lowercase() == buscado
+                    e.padre == padre
+                        && e.registro != NINGUNA
+                        && self.pliegue(*i) == pliegue
+                        && self.nombre(*i as u32).to_lowercase() == buscado
                 })
                 .map(|(i, _)| i as u32)?;
         }
@@ -438,6 +513,7 @@ impl Indice {
             .filter(|(i, e)| {
                 e.padre == padre
                     && e.registro != RAIZ
+                    && e.registro != NINGUNA
                     && self.principal[e.registro as usize] == *i as u32
             })
             .map(|(i, _)| (i as u32, self.ocupado(i as u32)))
@@ -452,19 +528,248 @@ impl Indice {
             .enumerate()
             .filter(|(i, e)| {
                 e.registro >= RESERVADOS
+                    && e.registro != NINGUNA
                     && !self.carpeta[e.registro as usize]
                     && self.principal[e.registro as usize] == *i as u32
             })
-            .map(|(i, e)| (i as u32, self.asignado[e.registro as usize]))
+            .map(|(i, e)| (i as u32, self.asignado.en(e.registro as usize)))
             .collect();
         mayores(archivos, limite)
+    }
+
+    pub(crate) fn viva(&self, registro: u32, secuencia: u16) -> bool {
+        self.existe(registro) && self.secuencia[registro as usize] == secuencia
+    }
+
+    pub(crate) fn existe(&self, registro: u32) -> bool {
+        matches!(self.principal.get(registro as usize), Some(&p) if p != NINGUNA)
+    }
+
+    pub(crate) fn secuencia(&self, registro: u32) -> u16 {
+        self.secuencia[registro as usize]
+    }
+
+    pub(crate) fn ruta_de(&self, registro: u32) -> Option<String> {
+        self.existe(registro)
+            .then(|| self.ruta(self.principal[registro as usize]))
+    }
+
+    pub(crate) fn es_carpeta_registro(&self, registro: u32) -> bool {
+        self.carpeta[registro as usize]
+    }
+
+    pub(crate) fn peso(&self, registro: u32) -> u64 {
+        if self.carpeta[registro as usize] {
+            self.acumulado()[registro as usize]
+        } else {
+            self.tamano.en(registro as usize)
+        }
+    }
+
+    pub(crate) fn enlaces(&self, registro: u32) -> Vec<u32> {
+        let desde = self.extras.partition_point(|e| e.0 < registro);
+        let mut enlaces: Vec<u32> = self.extras[desde..]
+            .iter()
+            .take_while(|e| e.0 == registro)
+            .map(|e| e.1)
+            .collect();
+        if let Some(nuevas) = self.extras_nuevas.get(&registro) {
+            enlaces.extend(nuevas);
+        }
+        if let Some(&principal) = self.principal.get(registro as usize) {
+            if principal != NINGUNA {
+                enlaces.push(principal);
+            }
+        }
+        enlaces.retain(|&e| self.entradas[e as usize].registro == registro);
+        enlaces.sort_unstable();
+        enlaces.dedup();
+        enlaces
+    }
+
+    pub(crate) fn enlace_con(&self, registro: u32, padre: u32, nombre: &str) -> Option<u32> {
+        self.enlaces(registro)
+            .into_iter()
+            .find(|&e| self.entradas[e as usize].padre == padre && self.nombre(e) == nombre)
+    }
+
+    pub(crate) fn descendientes(&self, raices: &HashMap<u32, usize>) -> Vec<(usize, u32, String)> {
+        self.entradas
+            .par_iter()
+            .enumerate()
+            .filter(|(_, e)| e.registro != NINGUNA && e.registro != RAIZ)
+            .filter_map(|(i, e)| {
+                let mut padre = e.padre;
+                let mut camino = Vec::new();
+                for _ in 0..PROFUNDIDAD {
+                    if let Some(&grupo) = raices.get(&padre) {
+                        let mut partes: Vec<String> =
+                            camino.iter().rev().map(|&c| self.nombre(c)).collect();
+                        partes.push(self.nombre(i as u32));
+                        return Some((grupo, e.registro, partes.join("\\")));
+                    }
+                    if padre == RAIZ {
+                        return None;
+                    }
+                    let principal = *self.principal.get(padre as usize)?;
+                    if principal == NINGUNA {
+                        return None;
+                    }
+                    camino.push(principal);
+                    padre = self.entradas[principal as usize].padre;
+                }
+                None
+            })
+            .collect()
+    }
+
+    pub(crate) fn presentes(&self, buscados: &HashMap<(u32, String), usize>) -> Vec<usize> {
+        let padres: std::collections::HashSet<u32> = buscados.keys().map(|k| k.0).collect();
+        self.entradas
+            .par_iter()
+            .enumerate()
+            .filter(|(_, e)| e.registro != NINGUNA && padres.contains(&e.padre))
+            .filter_map(|(i, e)| {
+                buscados
+                    .get(&(e.padre, self.nombre(i as u32).to_lowercase()))
+                    .copied()
+            })
+            .collect()
+    }
+
+    fn crecer(&mut self, registro: u32) {
+        let largo = registro as usize + 1;
+        let faltan = largo.saturating_sub(self.principal.len());
+        if faltan > 0 {
+            reservar(&mut self.principal, faltan);
+            reservar(&mut self.secuencia, faltan);
+            reservar(&mut self.tamano.bajas, faltan);
+            reservar(&mut self.asignado.bajas, faltan);
+            reservar(&mut self.fecha, faltan);
+            reservar(&mut self.carpeta, faltan);
+            reservar(&mut self.secundaria, faltan);
+            self.principal.resize(largo, NINGUNA);
+            self.secuencia.resize(largo, 0);
+            self.tamano.bajas.resize(largo, 0);
+            self.asignado.bajas.resize(largo, 0);
+            self.fecha.resize(largo, 0);
+            self.carpeta.resize(largo, false);
+            self.secundaria.resize(largo, false);
+        }
+    }
+
+    pub(crate) fn agregar_enlace(
+        &mut self,
+        registro: u32,
+        padre: u32,
+        nombre: &str,
+    ) -> Option<u32> {
+        let margen = nombre.len() * 4 + 8;
+        if self.detalles.len() + margen >= NOMBRE_ENTERO as usize
+            || self.pliegues.len() + margen >= u32::MAX as usize
+        {
+            return None;
+        }
+        self.crecer(registro);
+        reservar(&mut self.entradas, 1);
+        reservar(&mut self.detalles, margen);
+        reservar(&mut self.pliegues, margen);
+        let entrada = self.entradas.len() as u32;
+        self.entradas.push(Entrada {
+            registro,
+            padre,
+            detalle: codificar(nombre, &mut self.detalles),
+            pliegue: self.pliegues.len() as u32,
+        });
+        plegar(nombre, &mut self.pliegues);
+        self.pliegues.push(0);
+        if self.principal[registro as usize] == NINGUNA {
+            self.principal[registro as usize] = entrada;
+        } else {
+            self.extras_nuevas
+                .entry(registro)
+                .or_default()
+                .push(entrada);
+        }
+        Some(entrada)
+    }
+
+    pub(crate) fn quitar_enlace(&mut self, registro: u32, entrada: u32) {
+        self.entradas[entrada as usize].registro = NINGUNA;
+        self.muertas += 1;
+        if self.principal[registro as usize] == entrada {
+            let otra = self.enlaces(registro).first().copied();
+            self.principal[registro as usize] = otra.unwrap_or(NINGUNA);
+        }
+    }
+
+    pub(crate) fn quitar_registro(&mut self, registro: u32) {
+        for entrada in self.enlaces(registro) {
+            self.entradas[entrada as usize].registro = NINGUNA;
+            self.muertas += 1;
+        }
+        self.extras_nuevas.remove(&registro);
+        let i = registro as usize;
+        self.principal[i] = NINGUNA;
+        self.tamano.poner(i, 0);
+        self.asignado.poner(i, 0);
+        self.fecha[i] = 0;
+        self.carpeta[i] = false;
+        self.secundaria[i] = false;
+        self.acumulado.take();
+    }
+
+    pub(crate) fn poner_al_dia(&mut self, registro: u32, actual: &Actual) -> Vec<u32> {
+        self.crecer(registro);
+        let i = registro as usize;
+        self.secuencia[i] = actual.secuencia;
+        self.carpeta[i] = actual.carpeta;
+        self.fecha[i] = fecha_corta(actual.fecha);
+        self.tamano.poner(i, actual.tamano);
+        self.asignado.poner(i, actual.asignado);
+        let antes = self.enlaces(registro);
+        let mut nuevas = Vec::new();
+        for (padre, nombre) in &actual.nombres {
+            if self.enlace_con(registro, *padre, nombre).is_none() {
+                nuevas.extend(self.agregar_enlace(registro, *padre, nombre));
+            }
+        }
+        for entrada in antes {
+            let padre = self.entradas[entrada as usize].padre;
+            let sigue = actual
+                .nombres
+                .iter()
+                .any(|(p, n)| *p == padre && *n == self.nombre(entrada));
+            if !sigue {
+                self.quitar_enlace(registro, entrada);
+            }
+        }
+        self.acumulado.take();
+        nuevas
+    }
+
+    pub(crate) fn revisar_secundaria(&mut self, registro: u32) -> bool {
+        let i = registro as usize;
+        if !self.existe(registro) || !self.carpeta[i] {
+            return false;
+        }
+        let principal = self.principal[i];
+        let padre = self.entradas[principal as usize].padre as usize;
+        let nueva = self.secundaria.get(padre) == Some(&true) || self.es_secundaria(principal);
+        let cambio = self.secundaria[i] != nueva;
+        self.secundaria[i] = nueva;
+        cambio
+    }
+
+    pub(crate) fn rehacer_secundarias(&mut self) {
+        self.secundaria = self.marcar_secundarias();
     }
 
     fn acumulado(&self) -> &Vec<u64> {
         self.acumulado.get_or_init(|| {
             let mut suma = vec![0u64; self.principal.len()];
             for (registro, &principal) in self.principal.iter().enumerate() {
-                let propio = self.asignado[registro];
+                let propio = self.asignado.en(registro);
                 if principal == NINGUNA || propio == 0 {
                     continue;
                 }
@@ -482,6 +787,81 @@ impl Indice {
             }
             suma
         })
+    }
+}
+
+fn holgado(largo: usize) -> usize {
+    largo + largo / 64 + 1024
+}
+
+fn reservar<T>(lista: &mut Vec<T>, faltan: usize) {
+    if lista.capacity() - lista.len() < faltan {
+        lista.reserve_exact(faltan + lista.len() / 32 + 1024);
+    }
+}
+
+fn fecha_corta(segundos: i64) -> u32 {
+    segundos.clamp(0, u32::MAX as i64) as u32
+}
+
+pub(crate) fn es_temporal(nombre: &str) -> bool {
+    nombre.starts_with('~')
+        || [
+            ".tmp",
+            ".temp",
+            ".crdownload",
+            ".part",
+            ".lock",
+            "-wal",
+            "-shm",
+            "-journal",
+        ]
+        .iter()
+        .any(|e| nombre.ends_with(e))
+}
+
+pub(crate) fn es_ruido(ruta: &str) -> bool {
+    let partes: Vec<String> = ruta.split('\\').skip(1).map(str::to_lowercase).collect();
+    let Some((nombre, carpetas)) = partes.split_last() else {
+        return true;
+    };
+    let interna = carpetas
+        .iter()
+        .any(|c| c == "target" || SECUNDARIAS.contains(&c.as_str()));
+    let del_sistema = partes
+        .first()
+        .is_some_and(|p| SECUNDARIAS_EN_RAIZ.contains(&p.as_str()));
+    let de_programas = carpetas
+        .first()
+        .is_some_and(|c| c.starts_with("program files"));
+    let de_configuracion =
+        partes[0] == "users" && carpetas.get(2).is_some_and(|c| c.starts_with('.'));
+    es_temporal(nombre) || interna || del_sistema || de_programas || de_configuracion
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::es_ruido;
+
+    #[test]
+    fn separa_lo_del_usuario_de_lo_que_hacen_los_programas() {
+        for ruta in [
+            "C:\\Program Files (x86)\\Steam\\.writable",
+            "C:\\Users\\yo\\.codex\\estado.json",
+            "C:\\Users\\yo\\Desktop\\app\\datos.sqlite-journal",
+            "C:\\Users\\yo\\AppData\\Local\\algo.txt",
+            "C:\\Windows\\algo.dll",
+        ] {
+            assert!(es_ruido(ruta), "{ruta}");
+        }
+        for ruta in [
+            "C:\\Users\\yo\\Desktop\\tesis.docx",
+            "C:\\Users\\yo\\Desktop\\web\\.github\\ci.yml",
+            "C:\\Users\\yo\\.gitconfig",
+            "D:\\Fotos",
+        ] {
+            assert!(!es_ruido(ruta), "{ruta}");
+        }
     }
 }
 
