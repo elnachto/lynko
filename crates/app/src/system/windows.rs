@@ -44,6 +44,7 @@ fn text(buffer: &[u16]) -> String {
 
 pub fn drives() -> Vec<Drive> {
     let present = unsafe { GetLogicalDrives() };
+    let system_root = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
     ('A'..='Z')
         .enumerate()
         .filter(|(i, _)| present & (1 << i) != 0)
@@ -79,6 +80,7 @@ pub fn drives() -> Vec<Drive> {
                 label: format!("{label} ({letter}:)"),
                 path,
                 removable,
+                system: system_root.starts_with(letter),
                 format: text(&format),
                 total,
                 free,
@@ -269,22 +271,32 @@ pub fn spanish() -> bool {
     unsafe { GetUserDefaultUILanguage() & 0x3ff == SPANISH }
 }
 
-pub fn text_scale() -> f32 {
-    let mut percent = 100u32;
+fn setting(folder: PCWSTR, name: PCWSTR) -> Option<u32> {
+    let mut value = 0u32;
     let mut length = size_of::<u32>() as u32;
     let read = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Accessibility"),
-            w!("TextScaleFactor"),
+            folder,
+            name,
             RRF_RT_REG_DWORD,
             None,
-            Some(&mut percent as *mut u32 as *mut _),
+            Some(&mut value as *mut u32 as *mut _),
             Some(&mut length),
         )
     };
-    if read.is_err() {
-        percent = 100;
-    }
-    percent.clamp(100, 225) as f32 / 100.0
+    read.is_ok().then_some(value)
+}
+
+pub fn text_scale() -> f32 {
+    let percent = setting(w!("Software\\Microsoft\\Accessibility"), w!("TextScaleFactor"));
+    percent.unwrap_or(100).clamp(100, 225) as f32 / 100.0
+}
+
+pub fn dark() -> Option<bool> {
+    let light = setting(
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+        w!("AppsUseLightTheme"),
+    );
+    Some(light == Some(0))
 }

@@ -44,7 +44,7 @@ A theme is a single `.lynkotheme` file: icons plus an accent color. It is plain 
 
 - Folder: `folder`
 - Places of Windows: `computer`, `desktop`, `downloads`, `documents`, `pictures`, `music`, `videos`
-- Storage: `drive`, `usb`
+- Storage: `drive`, `drive-system` (where Windows is installed), `usb`
 - Files: `document`, `spreadsheet`, `presentation`, `pdf`, `text`, `archive`, `code`, `audio`, `video`, `image`, `application`, `theme`
 - Other places and groups: `home`, `deleted`, `space`, `games`, `apps`, `duplicates`, `ghost-folder`, `ghost-file`
 

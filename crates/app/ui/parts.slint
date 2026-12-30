@@ -1,4 +1,6 @@
-import { Look } from "look.slint";
+import { Look, Say, Shape } from "look.slint";
+
+export struct TabInfo { id: int, name: string, icon: image, active: bool, fresh: bool, closing: bool }
 
 export component Glyph inherits Path {
     in property <length> side: 20px;
@@ -144,4 +146,51 @@ export component Caption inherits Rectangle {
     accessible-action-default => { root.clicked(); }
     Glyph { side: 16px; stroke-width: 1.1px; stroke: root.danger && touch.has-hover ? white : Look.ink; commands: root.shape; }
     touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+export component TabView inherits Rectangle {
+    in property <TabInfo> info;
+    in property <length> full;
+    callback picked;
+    callback closed;
+    property <bool> closing: info.closing;
+    property <bool> moving;
+    property <duration> born;
+    property <float> part: moving ? clamp((animation-tick() - born) / 190ms, 0, 1) : 1;
+    property <float> rest: (1 - part) * (1 - part) * (1 - part);
+    property <float> shown: closing ? rest : 1 - rest;
+    function animate-now() {
+        root.born = animation-tick();
+        root.moving = Look.motion;
+    }
+    init => { if (root.info.fresh) { root.animate-now(); } }
+    changed closing => { if (root.closing) { root.animate-now(); } }
+    changed part => { if (root.part >= 1) { root.moving = false; } }
+    width: full * shown;
+    clip: true;
+    opacity: shown;
+    accessible-role: AccessibleRole.tab;
+    accessible-label: info.name;
+    accessible-item-selected: info.active;
+    accessible-action-default => { root.picked(); }
+    Rectangle {
+        x: 0px;
+        y: (1 - root.shown) * 12px;
+        width: root.full - 2px;
+        height: 100%;
+        border-top-left-radius: 10px;
+        border-top-right-radius: 10px;
+        background: root.info.active ? Look.pane : touch.has-hover ? Look.nav : transparent;
+        animate background { duration: Look.soft; }
+        touch := TouchArea {
+            enabled: !root.closing;
+            clicked => { root.picked(); }
+            pointer-event(event) => {
+                if (event.button == PointerEventButton.middle && event.kind == PointerEventKind.up) { root.closed(); }
+            }
+        }
+        Image { x: 12px; width: 17px; height: 17px; source: root.info.icon; }
+        Text { x: 38px; width: parent.width - 72px; text: root.info.name; color: Look.ink; font-weight: 600; overflow: elide; }
+        Tool { x: parent.width - 31px; width: 25px; height: 25px; side: 13px; shape: Shape.close; label: Say.t("Close tab", "Cerrar pestaña"); clicked => { root.closed(); } }
+    }
 }

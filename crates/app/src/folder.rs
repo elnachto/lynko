@@ -86,6 +86,21 @@ pub fn arrange(
     order.into_iter().map(|(i, _, _)| i).collect()
 }
 
+pub fn inside(x1: f32, y1: f32, x2: f32, y2: f32, columns: usize, count: usize) -> Vec<usize> {
+    let span = |a: f32, b: f32, limit: usize| {
+        let (low, high) = (a.min(b), a.max(b));
+        if high < 0.0 || low >= limit as f32 {
+            return 0..0;
+        }
+        low.max(0.0) as usize..(high as usize + 1).min(limit)
+    };
+    let across = span(x1, x2, columns);
+    span(y1, y2, count.div_ceil(columns))
+        .flat_map(|line| across.clone().map(move |column| line * columns + column))
+        .filter(|row| *row < count)
+        .collect()
+}
+
 fn natural(a: &str, b: &str) -> Ordering {
     let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
     loop {
@@ -203,6 +218,14 @@ mod tests {
         assert_eq!(names(&entries, order), ["zoo", "File1.txt", "file2.txt", "file10.txt"]);
         let order = arrange(&entries, "", Sort::Size, true, |_| String::new());
         assert_eq!(names(&entries, order), ["zoo", "file2.txt", "File1.txt", "file10.txt"]);
+    }
+
+    #[test]
+    fn finds_what_the_rectangle_touches() {
+        assert_eq!(inside(1.2, 0.5, 0.4, 2.2, 1, 9), [0, 1, 2]);
+        assert_eq!(inside(1.5, 3.0, 1.1, 0.0, 1, 9), Vec::<usize>::new());
+        assert_eq!(inside(0.5, 0.5, 1.5, 1.5, 3, 5), [0, 1, 3, 4]);
+        assert_eq!(inside(2.5, 1.5, 9.0, 9.0, 3, 5), Vec::<usize>::new());
     }
 
     #[test]

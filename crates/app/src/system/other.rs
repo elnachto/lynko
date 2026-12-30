@@ -6,6 +6,7 @@ pub fn drives() -> Vec<Drive> {
         label: label.to_string(),
         path: path.to_string(),
         removable,
+        system: path == "/",
         format: format.to_string(),
         total: total << 30,
         free: free << 30,
@@ -59,4 +60,8 @@ pub fn text_scale() -> f32 {
         .ok()
         .and_then(|scale| scale.parse().ok())
         .unwrap_or(1.0)
+}
+
+pub fn dark() -> Option<bool> {
+    None
 }

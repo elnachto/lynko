@@ -13,6 +13,7 @@ pub struct Drive {
     pub label: String,
     pub path: String,
     pub removable: bool,
+    pub system: bool,
     pub format: String,
     pub total: u64,
     pub free: u64,
