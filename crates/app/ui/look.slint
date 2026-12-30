@@ -1,0 +1,50 @@
+export global Look {
+    in-out property <bool> dark;
+    in-out property <color> window: #e4f0ea;
+    in-out property <color> pane: #ffffff;
+    in-out property <color> ink: #10291e;
+    in-out property <color> muted: #48635a;
+    in-out property <color> line: #d6e5dd;
+    in-out property <color> hover: #eff6f2;
+    in-out property <color> selected: #c9e9d9;
+    in-out property <color> nav: #d3e9de;
+    in-out property <color> accent: #0b7552;
+    in-out property <color> menu: #ffffff;
+    in-out property <color> bar: #1fa774;
+    in-out property <bool> motion: true;
+    out property <duration> quick: motion ? 90ms : 0ms;
+    out property <duration> soft: motion ? 200ms : 0ms;
+    out property <duration> glide: motion ? 260ms : 0ms;
+}
+
+export global Say {
+    in-out property <bool> spanish;
+    pure public function t(english: string, spanish_text: string) -> string {
+        return self.spanish ? spanish_text : english;
+    }
+}
+
+export global Shape {
+    out property <string> back: "M12.5 4.5L7 10l5.5 5.5";
+    out property <string> forward: "M7.5 4.5L13 10l-5.5 5.5";
+    out property <string> up: "M10 16V4.5M5 9l5-5 5 5";
+    out property <string> reload: "M16 10a6 6 0 1 1-1.8-4.3L16 7.5M16 3.5v4h-4";
+    out property <string> search: "M13 13l4 4M14.5 8.75a5.75 5.75 0 1 1-11.5 0 5.75 5.75 0 0 1 11.5 0z";
+    out property <string> plus: "M10 4v12M4 10h12";
+    out property <string> close: "M5 5l10 10M15 5L5 15";
+    out property <string> sort: "M6 4v12M3 13l3 3 3-3M12 5h5M12 9.5h4M12 14h3";
+    out property <string> grid: "M3.5 3.5h5.5V9H3.5zM11.5 3.5H17V9h-5.5zM3.5 11.5h5.5V17H3.5zM11.5 11.5H17V17h-5.5z";
+    out property <string> rows: "M3.5 5h.1M7 5h10M3.5 10h.1M7 10h10M3.5 15h.1M7 15h10";
+    out property <string> down: "M6 8l4 4 4-4";
+    out property <string> side: "M3 4h14v12H3zM12 4v12";
+    out property <string> open: "M8 4H4v12h12v-4M11 4h5v5M16 4l-7 7";
+    out property <string> tab: "M3 5h14v11H3zM3 8.5h14M8 5v3.5";
+    out property <string> terminal: "M3 4h14v12H3zM6 8l2.5 2L6 12M10.5 12.5H14";
+    out property <string> info: "M10 9v5M10 6h.1M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0z";
+    out property <string> link: "M8.5 11.5l3-3M9 6l2-2a3.5 3.5 0 0 1 5 5l-2 2M11 14l-2 2a3.5 3.5 0 0 1-5-5l2-2";
+    out property <string> check: "M4.5 10.5l3.5 3.5 7.5-8";
+    out property <string> palette: "M10 3a7 7 0 1 0 0 14c1.4 0 2-.9 2-1.8 0-1.2-.9-1.4-.9-2.3 0-.8.6-1.4 1.5-1.4H14a3 3 0 0 0 3-3C17 5.3 13.9 3 10 3zM6.5 10h.1M8 6.8h.1M12 6.3h.1";
+    out property <string> sun: "M13.5 10a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0zM10 2v1.5M10 16.5V18M2 10h1.5M16.5 10H18M4.4 4.4l1 1M14.6 14.6l1 1M15.6 4.4l-1 1M5.4 14.6l-1 1";
+    out property <string> moon: "M16.5 12A7 7 0 0 1 8 3.5a7 7 0 1 0 8.5 8.5z";
+    out property <string> computer: "M3 4h14v9.5H3zM7 17h6M10 13.5V17";
+}

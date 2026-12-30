@@ -1,0 +1,269 @@
+use super::{Drive, Picture};
+use std::fs::Metadata;
+use std::mem::{size_of, zeroed};
+use std::os::windows::fs::MetadataExt;
+use windows::core::{w, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{FILETIME, SIZE, SYSTEMTIME};
+use windows::Win32::Globalization::GetUserDefaultUILanguage;
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
+    BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP,
+};
+use windows::Win32::Storage::FileSystem::{
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Time::{
+    FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
+};
+use windows::Win32::UI::Shell::{
+    AssocQueryStringW, IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW,
+    ShellExecuteW, ASSOCF_NONE, ASSOCSTR_FRIENDLYAPPNAME, SHFILEINFOW, SHGFI_TYPENAME,
+    SHGFI_USEFILEATTRIBUTES, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+};
+
+const REMOVABLE: u32 = 2;
+const FIXED: u32 = 3;
+const HIDDEN: u32 = 0x2;
+const SYSTEM: u32 = 0x4;
+const OFFLINE: u32 = 0x1000;
+const RECALL: u32 = 0x0040_0000;
+const EPOCH_GAP: i64 = 11_644_473_600;
+const SPANISH: u16 = 0x0a;
+
+fn text(buffer: &[u16]) -> String {
+    let length = buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len());
+    String::from_utf16_lossy(&buffer[..length])
+}
+
+pub fn drives() -> Vec<Drive> {
+    let present = unsafe { GetLogicalDrives() };
+    ('A'..='Z')
+        .enumerate()
+        .filter(|(i, _)| present & (1 << i) != 0)
+        .filter_map(|(_, letter)| {
+            let path = format!("{letter}:\\");
+            let root = HSTRING::from(&path);
+            let kind = unsafe { GetDriveTypeW(&root) };
+            if kind != FIXED && kind != REMOVABLE {
+                return None;
+            }
+            let (mut label, mut format) = ([0u16; 261], [0u16; 64]);
+            unsafe {
+                GetVolumeInformationW(
+                    &root,
+                    Some(&mut label),
+                    None,
+                    None,
+                    None,
+                    Some(&mut format),
+                )
+            }
+            .ok()?;
+            let (mut total, mut free) = (0u64, 0u64);
+            let _ = unsafe { GetDiskFreeSpaceExW(&root, Some(&mut free), Some(&mut total), None) };
+            let removable = kind == REMOVABLE;
+            let label = match (text(&label), removable) {
+                (label, _) if !label.is_empty() => label,
+                (_, true) => "USB".to_string(),
+                (_, false) if spanish() => "Disco local".to_string(),
+                _ => "Local disk".to_string(),
+            };
+            Some(Drive {
+                label: format!("{label} ({letter}:)"),
+                path,
+                removable,
+                format: text(&format),
+                total,
+                free,
+            })
+        })
+        .collect()
+}
+
+pub fn hidden(data: &Metadata) -> bool {
+    data.file_attributes() & (HIDDEN | SYSTEM) != 0
+}
+
+pub fn online_only(data: &Metadata) -> bool {
+    data.file_attributes() & (OFFLINE | RECALL) != 0
+}
+
+pub fn local_time(seconds: i64) -> i64 {
+    let ticks = ((seconds + EPOCH_GAP) * 10_000_000) as u64;
+    let utc = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let (mut parts, mut local_parts) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    let mut local = FILETIME::default();
+    let converted = unsafe {
+        FileTimeToSystemTime(&utc, &mut parts)
+            .and_then(|_| SystemTimeToTzSpecificLocalTime(None, &parts, &mut local_parts))
+            .and_then(|_| SystemTimeToFileTime(&local_parts, &mut local))
+    };
+    if converted.is_err() {
+        return seconds;
+    }
+    let ticks = (local.dwHighDateTime as u64) << 32 | local.dwLowDateTime as u64;
+    (ticks / 10_000_000) as i64 - EPOCH_GAP
+}
+
+pub fn prepare_thread() {
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+}
+
+pub fn picture(path: &str, size: u32, thumbnail: bool) -> Option<Picture> {
+    let flags = if thumbnail {
+        SIIGBF_RESIZETOFIT
+    } else {
+        SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK
+    };
+    unsafe {
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
+        let side = size as i32;
+        let bitmap = factory.GetImage(SIZE { cx: side, cy: side }, flags).ok()?;
+        let picture = pixels(bitmap);
+        let _ = DeleteObject(bitmap.into());
+        picture
+    }
+}
+
+unsafe fn pixels(bitmap: HBITMAP) -> Option<Picture> {
+    let mut shape: BITMAP = zeroed();
+    let read = GetObjectW(
+        bitmap.into(),
+        size_of::<BITMAP>() as i32,
+        Some(&mut shape as *mut BITMAP as *mut _),
+    );
+    let (width, height) = (shape.bmWidth, shape.bmHeight.abs());
+    if read == 0 || width <= 0 || height <= 0 || width > 1024 || height > 1024 {
+        return None;
+    }
+    let mut header: BITMAPINFO = zeroed();
+    header.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    header.bmiHeader.biWidth = width;
+    header.bmiHeader.biHeight = -height;
+    header.bmiHeader.biPlanes = 1;
+    header.bmiHeader.biBitCount = 32;
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    let context = CreateCompatibleDC(None);
+    let lines = GetDIBits(
+        context,
+        bitmap,
+        0,
+        height as u32,
+        Some(rgba.as_mut_ptr() as *mut _),
+        &mut header,
+        DIB_RGB_COLORS,
+    );
+    let _ = DeleteDC(context);
+    if lines == 0 {
+        return None;
+    }
+    let opaque = rgba.chunks_exact(4).all(|pixel| pixel[3] == 0);
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+        if opaque {
+            pixel[3] = 255;
+        }
+        for i in 0..3 {
+            pixel[i] = pixel[i].min(pixel[3]);
+        }
+    }
+    Some(Picture {
+        width: width as u32,
+        height: height as u32,
+        rgba,
+    })
+}
+
+pub fn kind(extension: &str, folder: bool) -> Option<String> {
+    let sample = match extension {
+        "" => HSTRING::from("file"),
+        extension => HSTRING::from(format!("file.{extension}")),
+    };
+    let attributes = if folder {
+        FILE_ATTRIBUTE_DIRECTORY
+    } else {
+        FILE_ATTRIBUTE_NORMAL
+    };
+    unsafe {
+        let mut info: SHFILEINFOW = zeroed();
+        let found = SHGetFileInfoW(
+            &sample,
+            attributes,
+            Some(&mut info),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES,
+        );
+        let name = info.szTypeName;
+        (found != 0).then(|| text(&name)).filter(|name| !name.is_empty())
+    }
+}
+
+pub fn opens_with(extension: &str) -> Option<String> {
+    if extension.is_empty() {
+        return None;
+    }
+    let mut buffer = [0u16; 260];
+    let mut length = buffer.len() as u32;
+    let found = unsafe {
+        AssocQueryStringW(
+            ASSOCF_NONE,
+            ASSOCSTR_FRIENDLYAPPNAME,
+            &HSTRING::from(format!(".{extension}")),
+            PCWSTR::null(),
+            Some(PWSTR(buffer.as_mut_ptr())),
+            &mut length,
+        )
+    };
+    found.is_ok().then(|| text(&buffer)).filter(|name| !name.is_empty())
+}
+
+pub fn open(path: &str) {
+    let folder = crate::folder::parent(path).unwrap_or_default();
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &HSTRING::from(path),
+            None,
+            &HSTRING::from(folder),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+pub fn open_terminal(folder: &str) {
+    let folder = HSTRING::from(folder);
+    unsafe {
+        let started = ShellExecuteW(None, w!("open"), w!("wt.exe"), w!("-d ."), &folder, SW_SHOWNORMAL);
+        if started.0 as isize <= 32 {
+            ShellExecuteW(None, w!("open"), w!("cmd.exe"), None, &folder, SW_SHOWNORMAL);
+        }
+    }
+}
+
+pub fn animations() -> bool {
+    let mut enabled = 1i32;
+    let _ = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut enabled as *mut i32 as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    enabled != 0
+}
+
+pub fn spanish() -> bool {
+    unsafe { GetUserDefaultUILanguage() & 0x3ff == SPANISH }
+}

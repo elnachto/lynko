@@ -1,0 +1,132 @@
+import { Look } from "look.slint";
+
+export component Glyph inherits Path {
+    in property <length> side: 20px;
+    width: side;
+    height: side;
+    viewbox-width: 20;
+    viewbox-height: 20;
+    stroke: Look.ink;
+    stroke-width: 1.6px * (side / 20px);
+}
+
+export component Tool inherits Rectangle {
+    in property <string> shape;
+    in property <string> text;
+    in property <string> label: text;
+    in property <bool> enabled: true;
+    in property <bool> on;
+    in property <bool> menu;
+    in property <length> side: 20px;
+    callback clicked;
+    height: 38px;
+    width: text == "" ? 38px : row.preferred-width;
+    border-radius: 8px;
+    opacity: enabled ? 1 : 0.35;
+    background: on ? Look.selected : touch.has-hover && enabled ? Look.nav : transparent;
+    animate background { duration: Look.quick; }
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-action-default => { root.clicked(); }
+    row := HorizontalLayout {
+        padding-left: root.text == "" ? 0px : 11px;
+        padding-right: root.text == "" ? 0px : 11px;
+        spacing: 8px;
+        alignment: center;
+        VerticalLayout { alignment: center; Glyph { side: root.side; commands: root.shape; } }
+        if root.text != "": Text { text: root.text; color: Look.ink; font-weight: 600; vertical-alignment: center; }
+        if root.menu: VerticalLayout { alignment: center; Glyph { side: 13px; commands: "M6 8l4 4 4-4"; } }
+    }
+    touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+}
+
+export component Choice inherits Rectangle {
+    in property <string> text;
+    in property <string> shape;
+    in property <string> key;
+    in property <bool> checked;
+    in property <bool> checkable;
+    callback clicked;
+    height: 36px;
+    border-radius: 7px;
+    background: touch.has-hover ? Look.hover : transparent;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { root.clicked(); }
+    if checkable && checked: Glyph { x: 11px; side: 17px; commands: "M4.5 10.5l3.5 3.5 7.5-8"; }
+    if shape != "": Glyph { x: root.checkable ? 40px : 12px; side: 18px; commands: root.shape; }
+    Text { x: (root.checkable ? 40px : 12px) + (root.shape != "" ? 30px : 0px); text: root.text; color: Look.ink; }
+    Text { x: parent.width - self.width - 12px; text: root.key; color: Look.muted; font-size: 13px; }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+export component Swatch inherits Rectangle {
+    in property <color> tone;
+    in property <bool> on;
+    in property <string> label;
+    in property <length> side: 28px;
+    callback clicked;
+    width: side;
+    height: side;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-checked: on;
+    accessible-action-default => { root.clicked(); }
+    Rectangle {
+        width: root.on ? root.side : root.side - 4px;
+        height: self.width;
+        border-radius: self.width / 2;
+        border-width: root.on ? 2px : 0px;
+        border-color: Look.ink;
+        Rectangle {
+            width: root.on ? parent.width - 8px : parent.width;
+            height: self.width;
+            border-radius: self.width / 2;
+            background: root.tone;
+            animate width { duration: Look.quick; }
+        }
+    }
+    TouchArea { clicked => { root.clicked(); } }
+}
+
+export component Segment inherits Rectangle {
+    in property <[string]> texts;
+    in property <[string]> shapes;
+    in property <int> current;
+    callback picked(int);
+    height: 42px;
+    border-radius: 10px;
+    background: Look.window;
+    property <length> part: (self.width - 8px) / max(1, texts.length);
+    Rectangle {
+        x: 4px + root.current * root.part;
+        y: 4px;
+        width: root.part;
+        height: 34px;
+        border-radius: 7px;
+        background: Look.pane;
+        animate x { duration: Look.glide; easing: cubic-bezier(0.2, 0.9, 0.25, 1); }
+    }
+    for text[i] in root.texts: Rectangle {
+        x: 4px + i * root.part;
+        width: root.part;
+        accessible-role: button;
+        accessible-label: text;
+        accessible-checked: i == root.current;
+        accessible-action-default => { root.picked(i); }
+        HorizontalLayout {
+            alignment: center;
+            spacing: 6px;
+            if root.shapes.length > i: VerticalLayout { alignment: center; Glyph { side: 15px; commands: root.shapes[i]; } }
+            Text { text: text; color: Look.ink; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+        }
+        TouchArea { clicked => { root.picked(i); } }
+    }
+}
+
+export component Heading inherits Text {
+    color: Look.ink;
+    font-size: 14px;
+    font-weight: 700;
+}

@@ -1,0 +1,117 @@
+use crate::folder::Entry;
+use crate::system::{self, Picture};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
+
+const LIMIT: usize = 24 * 1024 * 1024;
+const OWN_ICON: [&str; 5] = ["exe", "lnk", "ico", "url", "scr"];
+const THUMBNAIL: [&str; 16] = [
+    "jpg", "jpeg", "png", "gif", "bmp", "webp", "heic", "avif", "tif", "tiff", "mp4", "mkv", "mov",
+    "avi", "webm", "wmv",
+];
+
+pub type Key = (String, u32);
+
+struct Job {
+    key: Key,
+    path: String,
+    thumbnail: bool,
+}
+
+#[derive(Default)]
+struct Queue {
+    jobs: Mutex<VecDeque<Job>>,
+    ready: Condvar,
+}
+
+pub struct Pictures {
+    kept: HashMap<Key, Option<slint::Image>>,
+    ages: VecDeque<(Key, usize)>,
+    bytes: usize,
+    waiting: HashSet<Key>,
+    queue: Arc<Queue>,
+}
+
+pub fn key(entry: &Entry, size: u32) -> (Key, bool) {
+    let extension = crate::folder::extension(&entry.name);
+    let picture = THUMBNAIL.contains(&extension.as_str()) && size > 32 && !entry.online;
+    let own = OWN_ICON.contains(&extension.as_str());
+    if picture || own {
+        ((format!("{}|{}", entry.path, entry.modified), size), picture)
+    } else {
+        ((format!("*{extension}"), size), false)
+    }
+}
+
+impl Pictures {
+    pub fn start(done: impl Fn(Key, Option<Picture>) + Send + 'static) -> Self {
+        let queue = Arc::new(Queue::default());
+        let work = queue.clone();
+        std::thread::spawn(move || {
+            system::prepare_thread();
+            loop {
+                let mut jobs = work.jobs.lock().unwrap();
+                let job = loop {
+                    match jobs.pop_front() {
+                        Some(job) => break job,
+                        None => jobs = work.ready.wait(jobs).unwrap(),
+                    }
+                };
+                drop(jobs);
+                let picture = system::picture(&job.path, job.key.1, job.thumbnail);
+                done(job.key, picture);
+            }
+        });
+        Self {
+            kept: HashMap::new(),
+            ages: VecDeque::new(),
+            bytes: 0,
+            waiting: HashSet::new(),
+            queue,
+        }
+    }
+
+    pub fn get(&mut self, entry: &Entry, size: u32) -> Option<slint::Image> {
+        let (key, thumbnail) = key(entry, size);
+        if let Some(image) = self.kept.get(&key) {
+            return image.clone();
+        }
+        if self.waiting.insert(key.clone()) {
+            self.queue.jobs.lock().unwrap().push_back(Job {
+                key,
+                path: entry.path.clone(),
+                thumbnail,
+            });
+            self.queue.ready.notify_one();
+        }
+        None
+    }
+
+    pub fn put(&mut self, key: Key, picture: Option<Picture>) {
+        self.waiting.remove(&key);
+        let size = picture.as_ref().map_or(64, |picture| picture.rgba.len());
+        let image = picture.map(|picture| {
+            slint::Image::from_rgba8_premultiplied(slint::SharedPixelBuffer::clone_from_slice(
+                &picture.rgba,
+                picture.width,
+                picture.height,
+            ))
+        });
+        if self.kept.insert(key.clone(), image).is_none() {
+            self.bytes += size;
+            self.ages.push_back((key, size));
+        }
+        while self.bytes > LIMIT {
+            let Some((old, size)) = self.ages.pop_front() else { break };
+            self.kept.remove(&old);
+            self.bytes -= size;
+        }
+    }
+
+    pub fn forget_waiting(&mut self) {
+        let mut jobs = self.queue.jobs.lock().unwrap();
+        for job in jobs.drain(..) {
+            self.waiting.remove(&job.key);
+        }
+    }
+}

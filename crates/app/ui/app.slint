@@ -1,0 +1,695 @@
+import { ListView, ScrollView, Slider, Palette } from "std-widgets.slint";
+import { Look, Say, Shape } from "look.slint";
+import { Glyph, Tool, Choice, Swatch, Segment, Heading } from "parts.slint";
+import "fonts/Figtree-400.ttf";
+import "fonts/Figtree-500.ttf";
+import "fonts/Figtree-600.ttf";
+import "fonts/Figtree-700.ttf";
+
+export { Look, Say }
+
+export struct Place { name: string, icon: image, gap: bool }
+export struct Item { name: string, icon: image, modified: string, kind: string, size: string }
+export struct TabInfo { name: string, icon: image }
+export struct DriveInfo { name: string, icon: image, format: string, free: string, used: float }
+export struct Fact { name: string, value: string }
+export struct ToneInfo { name: string, tone: color }
+export struct ThemeInfo { name: string, icon: image }
+
+export component AppWindow inherits Window {
+    in property <[TabInfo]> tabs;
+    in property <int> tab;
+    in property <[Place]> places;
+    in property <int> place: -1;
+    in property <[string]> crumbs;
+    in property <image> location-icon;
+    in property <[Item]> items;
+    in property <int> count;
+    in property <[Place]> quick;
+    in property <[DriveInfo]> drives;
+    in property <bool> at-home;
+    in property <string> status;
+    in property <string> message;
+    in property <bool> can-back;
+    in property <bool> can-forward;
+    in property <bool> can-up;
+    in-out property <int> selected: -1;
+    in property <int> view: 4;
+    in property <int> sort;
+    in property <bool> descending;
+    in property <bool> details: true;
+    in-out property <bool> painting;
+    in property <image> fact-icon;
+    in property <string> fact-name;
+    in property <[Fact]> facts;
+    in property <int> appearance;
+    in property <[ToneInfo]> tones;
+    in property <int> tone;
+    in property <float> hue;
+    in property <[ThemeInfo]> themes;
+    in property <int> theme;
+    in property <bool> program-icons;
+    in property <bool> folder-selected;
+    in property <int> folder-tone;
+    in property <image> logo;
+    out property <bool> system-dark: Palette.color-scheme == ColorScheme.dark;
+    in-out property <string> filter <=> filter-input.text;
+    in-out property <int> menu;
+    in-out property <length> offset;
+    out property <int> columns: view == 4 ? 1 : max(1, floor((content.width - 16px) / cell-width));
+
+    callback pick-tab(int);
+    callback close-tab(int);
+    callback new-tab;
+    callback visit(int);
+    callback visit-quick(int);
+    callback visit-drive(int);
+    callback crumb(int);
+    callback back;
+    callback forward;
+    callback up;
+    callback refresh;
+    callback open(int);
+    callback open-in-tab(int);
+    callback choose(int);
+    callback filtered(string);
+    callback set-view(int);
+    callback set-sort(int);
+    callback set-descending(bool);
+    callback toggle-details;
+    callback set-appearance(int);
+    callback set-tone(int);
+    callback set-hue(float);
+    callback set-theme(int);
+    callback set-program-icons(bool);
+    callback set-folder-tone(int);
+    callback copy-path;
+    callback terminal;
+    callback system-changed;
+
+    property <length> cell-width: view == 0 ? 196px : view == 1 ? 152px : view == 2 ? 118px : 236px;
+    property <length> cell-height: view == 0 ? 188px : view == 1 ? 146px : view == 2 ? 104px : view == 3 ? 36px : 38px;
+    property <length> icon-side: view == 0 ? 128px : view == 1 ? 88px : view == 2 ? 52px : 22px;
+    property <length> menu-x;
+    property <length> menu-y;
+    property <duration> started;
+    property <bool> moving;
+    property <length> from-x;
+    property <length> from-y;
+    property <duration> clock: moving ? animation-tick() - started : 1s;
+
+    changed system-dark => { root.system-changed(); }
+
+    title: "Lynko";
+    preferred-width: 1240px;
+    preferred-height: 800px;
+    min-width: 820px;
+    min-height: 480px;
+    background: Look.window;
+    default-font-family: "Figtree";
+    default-font-size: 14px;
+    forward-focus: keys;
+
+    public function enter(x: length, y: length) {
+        root.offset = 0;
+        if (Look.motion) {
+            root.from-x = x;
+            root.from-y = y;
+            root.started = animation-tick();
+            root.moving = true;
+            settle.running = false;
+            settle.running = true;
+        }
+    }
+
+    pure function arrival(index: int) -> float {
+        return root.moving ? clamp((root.clock - min(index, 24) * 9ms) / 220ms, 0, 1) : 1;
+    }
+
+    function pick(index: int) {
+        root.choose(index);
+        keys.focus();
+    }
+
+    function step(by: int) {
+        if (root.count > 0) {
+            root.choose(root.selected < 0 ? 0 : clamp(root.selected + by, 0, root.count - 1));
+            root.reveal();
+        }
+    }
+
+    function reveal() {
+        root.reveal-at(floor(root.selected / root.columns) * root.cell-height);
+    }
+
+    function reveal-at(top: length) {
+        if (top + root.offset < 0px) {
+            root.offset = -top;
+        } else if (top + root.cell-height + root.offset > content.space) {
+            root.offset = content.space - top - root.cell-height;
+        }
+    }
+
+    function context(index: int, x: length, y: length) {
+        root.pick(index);
+        root.menu-x = min(x, root.width - 290px);
+        root.menu-y = min(y, root.height - 300px);
+        root.menu = 3;
+    }
+
+    settle := Timer {
+        interval: 480ms;
+        running: false;
+        triggered => { root.moving = false; self.running = false; }
+    }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape && root.menu != 0) { root.menu = 0; return accept; }
+            if (event.modifiers.control) {
+                if (event.text == "t") { root.new-tab(); return accept; }
+                if (event.text == "w") { root.close-tab(root.tab); return accept; }
+                if (event.text == "f") { filter-input.focus(); return accept; }
+                if (event.text == Key.Tab) { root.pick-tab(mod(root.tab + 1, root.tabs.length)); return accept; }
+                return reject;
+            }
+            if (event.modifiers.alt) {
+                if (event.text == Key.LeftArrow) { root.back(); return accept; }
+                if (event.text == Key.RightArrow) { root.forward(); return accept; }
+                if (event.text == Key.UpArrow) { root.up(); return accept; }
+                return reject;
+            }
+            if (event.text == Key.F5) { root.refresh(); return accept; }
+            if (event.text == Key.Backspace) { root.back(); return accept; }
+            if (event.text == Key.DownArrow) { root.step(root.columns); return accept; }
+            if (event.text == Key.UpArrow) { root.step(-root.columns); return accept; }
+            if (event.text == Key.RightArrow && root.columns > 1) { root.step(1); return accept; }
+            if (event.text == Key.LeftArrow && root.columns > 1) { root.step(-1); return accept; }
+            if (event.text == Key.Home && root.count > 0) { root.choose(0); root.reveal(); return accept; }
+            if (event.text == Key.End && root.count > 0) { root.choose(root.count - 1); root.reveal(); return accept; }
+            if (event.text == Key.Return && root.selected >= 0) { root.open(root.selected); return accept; }
+            if (event.text == Key.Escape && root.filter != "") { root.filter = ""; root.filtered(""); return accept; }
+            return reject;
+        }
+
+        VerticalLayout {
+            header := Rectangle {
+                height: 44px;
+                Image { x: 14px; y: 11px; width: 28px; height: 22px; source: root.logo; }
+                for info[i] in root.tabs: Rectangle {
+                    x: 54px + i * (self.width + 2px);
+                    y: 6px;
+                    width: min(210px, (header.width - 110px) / max(1, root.tabs.length) - 2px);
+                    height: 38px;
+                    border-top-left-radius: 10px;
+                    border-top-right-radius: 10px;
+                    background: i == root.tab ? Look.pane : tab-touch.has-hover ? Look.nav : transparent;
+                    animate background { duration: Look.quick; }
+                    accessible-role: AccessibleRole.tab;
+                    accessible-label: info.name;
+                    accessible-action-default => { root.pick-tab(i); }
+                    tab-touch := TouchArea {
+                        clicked => { root.pick-tab(i); }
+                        pointer-event(event) => {
+                            if (event.button == PointerEventButton.middle && event.kind == PointerEventKind.up) { root.close-tab(i); }
+                        }
+                    }
+                    Image { x: 12px; width: 18px; height: 18px; source: info.icon; }
+                    Text { x: 39px; width: parent.width - 74px; text: info.name; color: Look.ink; font-weight: 600; overflow: elide; }
+                    Tool { x: parent.width - 32px; width: 26px; height: 26px; side: 13px; shape: Shape.close; label: Say.t("Close tab", "Cerrar pestaña"); clicked => { root.close-tab(i); } }
+                }
+                Tool {
+                    x: 58px + root.tabs.length * (min(210px, (header.width - 110px) / max(1, root.tabs.length) - 2px) + 2px);
+                    y: 8px;
+                    width: 32px;
+                    height: 32px;
+                    side: 18px;
+                    shape: Shape.plus;
+                    label: Say.t("New tab", "Pestaña nueva");
+                    clicked => { root.new-tab(); }
+                }
+            }
+            Rectangle {
+                height: 54px;
+                background: Look.pane;
+                HorizontalLayout {
+                    padding: 8px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 4px;
+                    Tool { shape: Shape.back; label: Say.t("Back", "Atrás"); enabled: root.can-back; clicked => { root.back(); } }
+                    Tool { shape: Shape.forward; label: Say.t("Forward", "Adelante"); enabled: root.can-forward; clicked => { root.forward(); } }
+                    Tool { shape: Shape.up; label: Say.t("Up", "Subir un nivel"); enabled: root.can-up; clicked => { root.up(); } }
+                    Tool { shape: Shape.reload; side: 18px; label: Say.t("Refresh", "Actualizar"); clicked => { root.refresh(); } }
+                    Rectangle {
+                        border-radius: 9px;
+                        background: Look.window;
+                        clip: true;
+                        HorizontalLayout {
+                            alignment: start;
+                            padding-left: 12px;
+                            spacing: 2px;
+                            VerticalLayout { alignment: center; Image { width: 20px; height: 20px; source: root.location-icon; } }
+                            Rectangle { width: 4px; }
+                            for name[i] in root.crumbs: HorizontalLayout {
+                                if i > 0: VerticalLayout { alignment: center; Glyph { side: 12px; stroke: Look.muted; commands: Shape.forward; } }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        height: 30px;
+                                        border-radius: 7px;
+                                        background: crumb-touch.has-hover ? Look.nav : transparent;
+                                        accessible-role: button;
+                                        accessible-label: name;
+                                        accessible-action-default => { root.crumb(i); }
+                                        HorizontalLayout { padding-left: 8px; padding-right: 8px; Text { text: name; color: Look.ink; font-weight: i == root.crumbs.length - 1 ? 700 : 500; vertical-alignment: center; } }
+                                        crumb-touch := TouchArea { clicked => { root.crumb(i); } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Rectangle { width: 4px; }
+                    Rectangle {
+                        width: 270px;
+                        border-radius: 9px;
+                        background: Look.window;
+                        border-width: filter-input.has-focus ? 2px : 0px;
+                        border-color: Look.accent;
+                        Glyph { x: 12px; side: 17px; commands: Shape.search; }
+                        if root.filter == "": Text { x: 40px; text: Say.t("Filter this folder", "Filtrar esta carpeta"); color: Look.muted; }
+                        filter-input := TextInput {
+                            x: 40px;
+                            width: parent.width - 76px;
+                            height: 100%;
+                            vertical-alignment: center;
+                            single-line: true;
+                            color: Look.ink;
+                            selection-background-color: Look.accent;
+                            accessible-label: Say.t("Filter this folder", "Filtrar esta carpeta");
+                            edited => { root.filtered(self.text); }
+                            accepted => { keys.focus(); root.step(0); }
+                        }
+                        if root.filter != "": Tool { x: parent.width - 33px; width: 28px; height: 28px; side: 14px; shape: Shape.close; label: Say.t("Clear", "Limpiar"); clicked => { root.filter = ""; root.filtered(""); keys.focus(); } }
+                    }
+                }
+            }
+            Rectangle {
+                height: 47px;
+                background: Look.pane;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-bottom: 9px;
+                    spacing: 4px;
+                    sort-tool := Tool { shape: Shape.sort; text: Say.t("Sort", "Ordenar"); menu: true; enabled: !root.at-home; on: root.menu == 1; clicked => { root.menu = 1; } }
+                    view-tool := Tool { shape: Shape.grid; text: Say.t("View", "Ver"); menu: true; enabled: !root.at-home; on: root.menu == 2; clicked => { root.menu = 2; } }
+                    Rectangle { horizontal-stretch: 1; }
+                    Tool { shape: Shape.palette; text: Say.t("Customize", "Personalizar"); on: root.painting; clicked => { root.painting = !root.painting; } }
+                    Tool { shape: Shape.side; text: Say.t("Details", "Detalles"); enabled: !root.at-home; on: root.details && !root.painting && !root.at-home; clicked => { if (root.painting) { root.painting = false; } else { root.toggle-details(); } } }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; background: Look.line; }
+            }
+            HorizontalLayout {
+                Rectangle {
+                    width: 226px;
+                    ScrollView {
+                        content-height: 24px + root.places.length * 37px + 20px;
+                        content-width: 226px;
+                        if root.place >= 0: Rectangle {
+                            x: 8px;
+                            y: 10px + root.place * 37px + (root.place > 0 ? 10px : 0px) + (root.places[root.place].gap ? 10px : 0px);
+                            width: 210px;
+                            height: 36px;
+                            border-radius: 8px;
+                            background: Look.pane;
+                            animate y { duration: Look.glide; easing: cubic-bezier(0.2, 0.9, 0.25, 1.08); }
+                        }
+                        for info[i] in root.places: Rectangle {
+                            x: 8px;
+                            y: 10px + i * 37px + (i > 0 ? 10px : 0px) + (info.gap ? 10px : 0px);
+                            width: 210px;
+                            height: 36px;
+                            border-radius: 8px;
+                            background: place-touch.has-hover && i != root.place ? Look.nav : transparent;
+                            animate background { duration: Look.quick; }
+                            accessible-role: button;
+                            accessible-label: info.name;
+                            accessible-action-default => { root.visit(i); }
+                            Image { x: 10px; width: 22px; height: 22px; source: info.icon; }
+                            Text { x: 43px; width: parent.width - 50px; text: info.name; color: Look.ink; font-weight: i == root.place ? 700 : 500; overflow: elide; }
+                            place-touch := TouchArea { clicked => { root.visit(i); } }
+                        }
+                    }
+                }
+                content := Rectangle {
+                    out property <length> space: self.height - (root.view == 4 ? 50px : 16px);
+                    horizontal-stretch: 1;
+                    background: Look.pane;
+                    clip: true;
+                    TouchArea { clicked => { root.pick(-1); } }
+
+                    if root.at-home: ScrollView {
+                        content-width: self.width;
+                        content-height: home.preferred-height;
+                        home := VerticalLayout {
+                            width: 100%;
+                            padding: 20px;
+                            spacing: 12px;
+                            alignment: start;
+                            Text { text: Say.t("Quick access", "Acceso rápido"); color: Look.ink; font-size: 16px; font-weight: 700; }
+                            quick-area := Rectangle {
+                                property <int> across: max(1, floor(self.width / 150px));
+                                property <length> part: self.width / across;
+                                height: ceil(root.quick.length / across) * 128px;
+                                for info[i] in root.quick: Rectangle {
+                                    property <float> rest: (1 - root.arrival(i)) * (1 - root.arrival(i)) * (1 - root.arrival(i));
+                                    x: mod(i, quick-area.across) * quick-area.part + root.from-x * rest;
+                                    y: floor(i / quick-area.across) * 128px + root.from-y * rest;
+                                    width: quick-area.part - 8px;
+                                    height: 120px;
+                                    opacity: 1 - rest;
+                                    border-radius: 12px;
+                                    background: quick-touch.has-hover ? Look.hover : transparent;
+                                    accessible-role: button;
+                                    accessible-label: info.name;
+                                    accessible-action-default => { root.visit-quick(i); }
+                                    Image { y: 14px; width: 64px; height: 64px; source: info.icon; }
+                                    Text { y: 88px; width: parent.width - 12px; text: info.name; color: Look.ink; font-weight: 600; horizontal-alignment: center; overflow: elide; }
+                                    quick-touch := TouchArea { clicked => { root.visit-quick(i); } }
+                                }
+                            }
+                            Text { text: Say.t("Drives", "Discos y memorias"); color: Look.ink; font-size: 16px; font-weight: 700; }
+                            drive-area := Rectangle {
+                                property <int> across: max(1, floor(self.width / 260px));
+                                property <length> part: self.width / across;
+                                height: ceil(root.drives.length / across) * 98px;
+                                for info[i] in root.drives: Rectangle {
+                                    property <float> late: root.arrival(i + root.quick.length);
+                                    property <float> rest: (1 - late) * (1 - late) * (1 - late);
+                                    x: mod(i, drive-area.across) * drive-area.part + root.from-x * rest;
+                                    y: floor(i / drive-area.across) * 98px + root.from-y * rest;
+                                    width: drive-area.part - 10px;
+                                    height: 88px;
+                                    opacity: 1 - rest;
+                                    border-radius: 12px;
+                                    border-width: 1px;
+                                    border-color: Look.line;
+                                    background: drive-touch.has-hover ? Look.hover : transparent;
+                                    accessible-role: button;
+                                    accessible-label: info.name;
+                                    accessible-action-default => { root.visit-drive(i); }
+                                    Image { x: 14px; width: 48px; height: 48px; source: info.icon; }
+                                    Text { x: 76px; y: 14px; width: parent.width - 140px; text: info.name; color: Look.ink; font-weight: 600; overflow: elide; }
+                                    Text { x: parent.width - self.width - 14px; y: 14px; text: info.format; color: Look.muted; }
+                                    Rectangle {
+                                        x: 76px;
+                                        y: 39px;
+                                        width: parent.width - 90px;
+                                        height: 7px;
+                                        border-radius: 3.5px;
+                                        background: Look.line;
+                                        Rectangle { x: 0px; width: parent.width * info.used; border-radius: 3.5px; background: Look.bar; }
+                                    }
+                                    Text { x: 76px; y: 55px; text: info.free; color: Look.muted; font-size: 13px; }
+                                    drive-touch := TouchArea { clicked => { root.visit-drive(i); } }
+                                }
+                            }
+                        }
+                    }
+
+                    if !root.at-home && root.view == 4: VerticalLayout {
+                        padding: 8px;
+                        Rectangle {
+                            height: 34px;
+                            property <length> tail: 438px;
+                            for title[i] in [Say.t("Name", "Nombre"), Say.t("Modified", "Modificado"), Say.t("Type", "Tipo"), Say.t("Size", "Tamaño")]: Rectangle {
+                                x: i == 0 ? 0px : i == 1 ? parent.width - 428px : i == 2 ? parent.width - 278px : parent.width - 118px;
+                                width: i == 0 ? parent.width - 440px : i == 1 ? 146px : i == 2 ? 156px : 110px;
+                                border-radius: 7px;
+                                background: title-touch.has-hover ? Look.hover : transparent;
+                                accessible-role: button;
+                                accessible-label: title;
+                                accessible-action-default => { root.set-sort(i); }
+                                Text { x: 12px; text: title + (root.sort == i ? (root.descending ? " ↓" : " ↑") : ""); color: Look.muted; font-size: 13px; font-weight: 600; }
+                                title-touch := TouchArea { clicked => { if (root.sort == i) { root.set-descending(!root.descending); } else { root.set-sort(i); } } }
+                            }
+                        }
+                        ListView {
+                            content-y <=> root.offset;
+                            for item[i] in root.items: Rectangle {
+                                height: 38px;
+                                property <float> rest: (1 - root.arrival(i)) * (1 - root.arrival(i)) * (1 - root.arrival(i));
+                                Rectangle {
+                                    x: root.from-x * rest;
+                                    y: root.from-y * rest;
+                                    width: parent.width - 10px;
+                                    height: 37px;
+                                    border-radius: 8px;
+                                    opacity: 1 - rest;
+                                    background: root.selected == i ? Look.selected : row-touch.has-hover ? Look.hover : transparent;
+                                    accessible-role: list-item;
+                                    accessible-label: item.name;
+                                    accessible-item-selected: root.selected == i;
+                                    accessible-action-default => { root.open(i); }
+                                    Image { x: 12px; width: 24px; height: 24px; source: item.icon; }
+                                    Text { x: 46px; width: parent.width - 478px; text: item.name; color: Look.ink; font-size: 14.5px; font-weight: 500; overflow: elide; }
+                                    Text { x: parent.width - 406px; text: item.modified; color: Look.muted; }
+                                    Text { x: parent.width - 256px; width: 144px; text: item.kind; color: Look.muted; overflow: elide; }
+                                    Text { x: parent.width - 96px; text: item.size; color: Look.muted; }
+                                    row-touch := TouchArea {
+                                        double-clicked => { root.open(i); }
+                                        pointer-event(event) => {
+                                            if (event.kind == PointerEventKind.down) {
+                                                if (event.button == PointerEventButton.right) {
+                                                    root.context(i, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                                } else if (event.button == PointerEventButton.left) {
+                                                    root.pick(i);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !root.at-home && root.view != 4: VerticalLayout {
+                        padding: 8px;
+                        ListView {
+                            content-y <=> root.offset;
+                            for line in ceil(root.count / root.columns): Rectangle {
+                                height: root.cell-height;
+                                property <length> part: (self.width - 10px) / root.columns;
+                                for column in root.columns: Rectangle {
+                                    property <int> i: line * root.columns + column;
+                                    property <bool> real: i < root.count;
+                                    property <Item> item: root.items[i];
+                                    property <float> rest: (1 - root.arrival(i)) * (1 - root.arrival(i)) * (1 - root.arrival(i));
+                                    x: column * parent.part + root.from-x * rest;
+                                    y: root.from-y * rest;
+                                    width: parent.part - 4px;
+                                    height: root.cell-height - 4px;
+                                    visible: real;
+                                    opacity: 1 - rest;
+                                    border-radius: 10px;
+                                    background: root.selected == i ? Look.selected : cell-touch.has-hover ? Look.hover : transparent;
+                                    accessible-role: list-item;
+                                    accessible-label: item.name;
+                                    accessible-item-selected: root.selected == i;
+                                    accessible-action-default => { root.open(i); }
+                                    Image {
+                                        x: root.view == 3 ? 8px : (parent.width - self.width) / 2;
+                                        y: root.view == 3 ? (parent.height - self.height) / 2 : 8px;
+                                        width: root.icon-side;
+                                        height: root.icon-side;
+                                        source: item.icon;
+                                        image-fit: contain;
+                                    }
+                                    Text {
+                                        x: root.view == 3 ? 38px : 6px;
+                                        y: root.view == 3 ? 0px : root.icon-side + 12px;
+                                        width: parent.width - (root.view == 3 ? 44px : 12px);
+                                        height: root.view == 3 ? parent.height : 36px;
+                                        text: item.name;
+                                        color: Look.ink;
+                                        font-weight: 500;
+                                        wrap: root.view == 3 ? no-wrap : word-wrap;
+                                        overflow: elide;
+                                        horizontal-alignment: root.view == 3 ? TextHorizontalAlignment.left : TextHorizontalAlignment.center;
+                                        vertical-alignment: root.view == 3 ? center : top;
+                                    }
+                                    cell-touch := TouchArea {
+                                        double-clicked => { root.open(i); }
+                                        pointer-event(event) => {
+                                            if (event.kind == PointerEventKind.down) {
+                                                if (event.button == PointerEventButton.right) {
+                                                    root.context(i, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                                } else if (event.button == PointerEventButton.left) {
+                                                    root.pick(i);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !root.at-home && root.message != "": Text { y: 70px; width: parent.width - 40px; text: root.message; color: Look.muted; font-size: 16px; horizontal-alignment: center; wrap: word-wrap; }
+                }
+                Rectangle {
+                    property <bool> shown: root.painting || (root.details && !root.at-home);
+                    width: shown ? (root.painting ? 304px : 262px) : 0px;
+                    background: Look.pane;
+                    clip: true;
+                    animate width { duration: Look.soft; easing: ease-out; }
+                    Rectangle { x: 0px; width: 1px; background: Look.line; }
+                    if root.details && !root.painting && !root.at-home: VerticalLayout {
+                        x: 0px;
+                        width: 262px;
+                        padding: 18px;
+                        spacing: 14px;
+                        alignment: start;
+                        Rectangle { height: 150px; Image { width: 128px; height: 128px; source: root.fact-icon; image-fit: contain; } }
+                        Text { text: root.fact-name; color: Look.ink; font-size: 16px; font-weight: 700; wrap: word-wrap; }
+                        for fact in root.facts: HorizontalLayout {
+                            spacing: 8px;
+                            Text { width: 84px; text: fact.name; color: Look.muted; }
+                            Text { text: fact.value; color: Look.ink; wrap: char-wrap; horizontal-stretch: 1; }
+                        }
+                    }
+                    if root.painting: ScrollView {
+                        x: 1px;
+                        width: 303px;
+                        content-width: 303px;
+                        content-height: paint.preferred-height;
+                        paint := VerticalLayout {
+                            width: 303px;
+                            padding: 16px;
+                            padding-top: 12px;
+                            spacing: 9px;
+                            alignment: start;
+                            HorizontalLayout {
+                                Text { text: Say.t("Customize", "Personalizar"); color: Look.ink; font-size: 17px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                                Tool { width: 32px; height: 32px; side: 15px; shape: Shape.close; label: Say.t("Close", "Cerrar"); clicked => { root.painting = false; } }
+                            }
+                            Heading { text: Say.t("Appearance", "Apariencia"); }
+                            Segment { texts: [Say.t("Light", "Claro"), Say.t("Dark", "Oscuro"), "Windows"]; shapes: [Shape.sun, Shape.moon, Shape.computer]; current: root.appearance; picked(i) => { root.set-appearance(i); } }
+                            Rectangle { height: 6px; }
+                            Heading { text: "Color"; }
+                            HorizontalLayout {
+                                alignment: space-between;
+                                for info[i] in root.tones: Swatch { tone: info.tone; label: info.name; on: i == root.tone; clicked => { root.set-tone(i); } }
+                            }
+                            Rectangle {
+                                height: 26px;
+                                accessible-role: slider;
+                                accessible-label: Say.t("Other color", "Otro color");
+                                accessible-value: root.hue;
+                                Rectangle {
+                                    height: 12px;
+                                    border-radius: 6px;
+                                    background: @linear-gradient(90deg, #f07a86 0%, #f09a4a 14%, #d3b13c 26%, #6fc06a 40%, #35c2a2 52%, #4fb1e6 66%, #9b96f3 80%, #e07fc3 92%, #f07a86 100%);
+                                }
+                                Rectangle {
+                                    x: (parent.width - 20px) * root.hue / 360;
+                                    width: 20px;
+                                    height: 20px;
+                                    border-radius: 10px;
+                                    border-width: 3px;
+                                    border-color: Look.ink;
+                                    background: Look.pane;
+                                    visible: root.tone < 0;
+                                }
+                                TouchArea {
+                                    function move() { root.set-hue(clamp((self.mouse-x - 10px) / (self.width - 20px), 0, 1) * 360); }
+                                    pointer-event(event) => { if (event.kind == PointerEventKind.down) { self.move(); } }
+                                    moved => { self.move(); }
+                                }
+                            }
+                            Rectangle { height: 4px; }
+                            Heading { text: Say.t("Themes", "Temas"); }
+                            theme-area := Rectangle {
+                                height: ceil(root.themes.length / 3) * 88px;
+                                for info[i] in root.themes: Rectangle {
+                                    x: mod(i, 3) * (theme-area.width / 3);
+                                    y: floor(i / 3) * 88px;
+                                    width: theme-area.width / 3 - 4px;
+                                    height: 84px;
+                                    border-radius: 10px;
+                                    background: i == root.theme ? Look.selected : theme-touch.has-hover ? Look.hover : transparent;
+                                    animate background { duration: Look.quick; }
+                                    accessible-role: button;
+                                    accessible-label: info.name;
+                                    accessible-checked: i == root.theme;
+                                    accessible-action-default => { root.set-theme(i); }
+                                    Image { y: 9px; width: 48px; height: 48px; source: info.icon; }
+                                    Text { y: 61px; width: parent.width - 6px; text: info.name; color: Look.ink; font-size: 13px; font-weight: 600; horizontal-alignment: center; overflow: elide; }
+                                    theme-touch := TouchArea { clicked => { root.set-theme(i); } }
+                                }
+                            }
+                            Heading { text: Say.t("File icons", "Iconos de archivos"); }
+                            Segment { texts: [Say.t("From your programs", "De tus programas"), Say.t("From Lynko", "De Lynko")]; current: root.program-icons ? 0 : 1; picked(i) => { root.set-program-icons(i == 0); } }
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                height: 32px;
+                Text { x: 18px; text: root.status; color: Look.muted; font-size: 13px; }
+            }
+        }
+
+        if root.menu != 0: Rectangle {
+            TouchArea {
+                clicked => { root.menu = 0; }
+                pointer-event(event) => { if (event.kind == PointerEventKind.down) { root.menu = 0; } }
+            }
+            Rectangle {
+                x: root.menu == 1 ? sort-tool.absolute-position.x : root.menu == 2 ? view-tool.absolute-position.x : root.menu-x;
+                y: root.menu == 3 ? root.menu-y : sort-tool.absolute-position.y + 42px;
+                width: root.menu == 3 ? 280px : 226px;
+                height: menu-rows.preferred-height;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: Look.line;
+                background: Look.menu;
+                drop-shadow-blur: 24px;
+                drop-shadow-offset-y: 8px;
+                drop-shadow-color: #00000040;
+                TouchArea { }
+                menu-rows := VerticalLayout {
+                    padding: 6px;
+                    if root.menu == 1: VerticalLayout {
+                        for text[i] in [Say.t("Name", "Nombre"), Say.t("Modified", "Modificado"), Say.t("Type", "Tipo"), Say.t("Size", "Tamaño")]: Choice { text: text; checkable: true; checked: root.sort == i; clicked => { root.menu = 0; root.set-sort(i); } }
+                        Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
+                        Choice { text: Say.t("Ascending", "Ascendente"); checkable: true; checked: !root.descending; clicked => { root.menu = 0; root.set-descending(false); } }
+                        Choice { text: Say.t("Descending", "Descendente"); checkable: true; checked: root.descending; clicked => { root.menu = 0; root.set-descending(true); } }
+                    }
+                    if root.menu == 2: VerticalLayout {
+                        for text[i] in [Say.t("Extra large icons", "Iconos muy grandes"), Say.t("Large icons", "Iconos grandes"), Say.t("Medium icons", "Iconos medianos"), Say.t("Small icons", "Iconos pequeños"), Say.t("Details", "Detalles")]: Choice { text: text; shape: i < 3 ? Shape.grid : Shape.rows; checkable: true; checked: root.view == i; clicked => { root.menu = 0; root.set-view(i); } }
+                    }
+                    if root.menu == 3: VerticalLayout {
+                        Choice { text: Say.t("Open", "Abrir"); shape: Shape.open; key: "Enter"; clicked => { root.menu = 0; root.open(root.selected); } }
+                        if root.folder-selected: Choice { text: Say.t("Open in new tab", "Abrir en otra pestaña"); shape: Shape.tab; clicked => { root.menu = 0; root.open-in-tab(root.selected); } }
+                        if root.folder-selected: Rectangle {
+                            height: 40px;
+                            Glyph { x: 12px; side: 18px; commands: Shape.palette; }
+                            HorizontalLayout {
+                                x: 40px;
+                                width: 224px;
+                                padding-top: 8px;
+                                padding-bottom: 8px;
+                                spacing: 6px;
+                                alignment: start;
+                                for info[i] in root.tones: Swatch { side: 24px; tone: info.tone; label: info.name; on: i == root.folder-tone; clicked => { root.menu = 0; root.set-folder-tone(i == root.folder-tone ? -1 : i); } }
+                            }
+                        }
+                        Choice { text: Say.t("Copy path", "Copiar ruta"); shape: Shape.link; clicked => { root.menu = 0; root.copy-path(); } }
+                        Choice { text: Say.t("Open in Terminal", "Abrir en Terminal"); shape: Shape.terminal; clicked => { root.menu = 0; root.terminal(); } }
+                    }
+                }
+            }
+        }
+    }
+}
