@@ -1,0 +1,20 @@
+[package]
+name = "lab-native"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[dependencies]
+lab-shared = { path = "../shared" }
+slint = { version = "1", default-features = false, features = [
+    "std",
+    "compat-1-2",
+    "backend-winit",
+    "renderer-software",
+    "renderer-femtovg",
+    "accessibility",
+    "unstable-winit-030",
+] }
+
+[build-dependencies]
+slint-build = "1"

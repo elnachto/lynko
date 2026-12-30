@@ -1,0 +1,14 @@
+[package]
+name = "lab-tauri"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[dependencies]
+lab-shared = { path = "../shared" }
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2", features = ["custom-protocol"] }
+
+[build-dependencies]
+tauri-build = "2"

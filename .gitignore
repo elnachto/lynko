@@ -1,2 +1,4 @@
 /target
+/labs/target
+/labs/tauri/gen
 *.img

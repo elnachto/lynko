@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = ["shared", "native", "tauri", "compare"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+panic = "abort"
+strip = true
