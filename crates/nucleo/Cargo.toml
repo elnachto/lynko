@@ -1,0 +1,8 @@
+[package]
+name = "lynko-nucleo"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+memchr = "2"
+rayon = "1"
