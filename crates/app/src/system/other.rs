@@ -41,7 +41,49 @@ pub fn online_only(_data: &Metadata) -> bool {
     false
 }
 
+pub fn is_reparse_point(data: &Metadata) -> bool {
+    data.file_type().is_symlink()
+}
+
 pub fn set_hidden(_path: &std::path::Path, _hidden: bool) {}
+
+pub fn free_space(_folder: &str) -> Option<u64> {
+    None
+}
+
+pub fn decode_oem_bytes(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    const CP437: [char; 128] = [
+        'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å',
+        'É', 'æ', 'Æ', 'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ',
+        'á', 'í', 'ó', 'ú', 'ñ', 'Ñ', 'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»',
+        '░', '▒', '▓', '│', '┤', '╡', '╢', '╖', '╕', '╣', '║', '╗', '╝', '╜', '╛', '┐',
+        '└', '┴', '┬', '├', '─', '┼', '╞', '╟', '╚', '╔', '╩', '╦', '╠', '═', '╬', '╧',
+        '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘', '┌', '█', '▄', '▌', '▐', '▀',
+        'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ', '∞', 'φ', 'ε', '∩',
+        '≡', '±', '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²', '■', '\u{00A0}',
+    ];
+    bytes
+        .iter()
+        .map(|&b| if b < 0x80 { b as char } else { CP437[(b - 0x80) as usize] })
+        .collect()
+}
+
+pub fn set_modified_time(path: &std::path::Path, unix_seconds: i64) {
+    if unix_seconds <= 0 {
+        return;
+    }
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(unix_seconds as u64);
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(time);
+    }
+}
+
+pub fn local_to_utc(local_seconds: i64) -> i64 {
+    local_seconds
+}
 
 pub fn local_time(seconds: i64) -> i64 {
     seconds

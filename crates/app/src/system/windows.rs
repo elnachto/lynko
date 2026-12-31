@@ -6,16 +6,18 @@ use std::os::windows::fs::MetadataExt;
 use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock};
-use windows::Win32::Foundation::{FILETIME, HANDLE, HWND, LPARAM, SIZE, SYSTEMTIME, WPARAM};
-use windows::Win32::Globalization::GetUserDefaultUILanguage;
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, SIZE, SYSTEMTIME, WPARAM};
+use windows::Win32::Globalization::{GetUserDefaultUILanguage, MultiByteToWideChar, CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetDIBits, GetDeviceCaps,
     GetObjectW, ReleaseDC, SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
     HBITMAP, LOGPIXELSX,
 };
 use windows::Win32::Storage::FileSystem::{
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
-    SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+    CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetLogicalDrives,
+    GetVolumeInformationW, SetFileAttributesW, SetFileTime, FILE_ATTRIBUTE_HIDDEN,
+    FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IDataObject, IPersistFile,
@@ -29,6 +31,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Time::{
     FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
+    TzSpecificLocalTimeToSystemTime,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetDoubleClickTime};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -56,6 +59,7 @@ const HIDDEN: u32 = 0x2;
 const SYSTEM: u32 = 0x4;
 const OFFLINE: u32 = 0x1000;
 const RECALL: u32 = 0x0040_0000;
+const REPARSE: u32 = 0x0400;
 const EPOCH_GAP: i64 = 11_644_473_600;
 const SPANISH: u16 = 0x0a;
 
@@ -123,9 +127,128 @@ pub fn online_only(data: &Metadata) -> bool {
     data.file_attributes() & (OFFLINE | RECALL) != 0
 }
 
+pub fn is_reparse_point(data: &Metadata) -> bool {
+    data.file_type().is_symlink() || (data.file_attributes() & REPARSE != 0)
+}
+
 pub fn set_hidden(path: &std::path::Path, hidden: bool) {
-    let flags = if hidden { FILE_ATTRIBUTE_HIDDEN } else { FILE_ATTRIBUTE_NORMAL };
-    let _ = unsafe { SetFileAttributesW(&HSTRING::from(path.as_os_str()), flags) };
+    let wide = HSTRING::from(path.as_os_str());
+    let current = unsafe { GetFileAttributesW(&wide) };
+    let flags = if current == u32::MAX {
+        if hidden { FILE_ATTRIBUTE_HIDDEN } else { FILE_ATTRIBUTE_NORMAL }
+    } else if hidden {
+        FILE_FLAGS_AND_ATTRIBUTES(current | FILE_ATTRIBUTE_HIDDEN.0)
+    } else {
+        let cleared = current & !FILE_ATTRIBUTE_HIDDEN.0;
+        if cleared == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            FILE_FLAGS_AND_ATTRIBUTES(cleared)
+        }
+    };
+    let _ = unsafe { SetFileAttributesW(&wide, flags) };
+}
+
+pub fn free_space(folder: &str) -> Option<u64> {
+    let mut probe = std::path::PathBuf::from(folder);
+    while !probe.exists() {
+        if !probe.pop() {
+            return None;
+        }
+    }
+    let wide = HSTRING::from(probe.as_os_str());
+    let mut free = 0u64;
+    unsafe { GetDiskFreeSpaceExW(&wide, Some(&mut free), None, None) }
+        .ok()
+        .map(|_| free)
+}
+
+pub fn decode_oem_bytes(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let len = unsafe {
+        MultiByteToWideChar(CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None)
+    };
+    if len > 0 {
+        let mut wide = vec![0u16; len as usize];
+        let written = unsafe {
+            MultiByteToWideChar(
+                CP_OEMCP,
+                MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+                bytes,
+                Some(&mut wide),
+            )
+        };
+        if written > 0 {
+            return String::from_utf16_lossy(&wide[..written as usize]);
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+pub fn set_modified_time(path: &std::path::Path, unix_seconds: i64) {
+    if unix_seconds <= 0 {
+        return;
+    }
+    let Some(ticks) = unix_seconds
+        .checked_add(EPOCH_GAP)
+        .filter(|secs| *secs >= 0)
+        .map(|secs| (secs as u64).saturating_mul(10_000_000))
+    else {
+        return;
+    };
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let wide = HSTRING::from(path.as_os_str());
+    let Ok(handle) = (unsafe {
+        CreateFileW(
+            &wide,
+            FILE_WRITE_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }) else {
+        return;
+    };
+    unsafe {
+        let _ = SetFileTime(handle, None, None, Some(&ft));
+        let _ = CloseHandle(handle);
+    }
+}
+
+pub fn local_to_utc(local_seconds: i64) -> i64 {
+    let Some(ticks) = local_seconds
+        .checked_add(EPOCH_GAP)
+        .filter(|secs| *secs >= 0)
+        .map(|secs| (secs as u64).saturating_mul(10_000_000))
+    else {
+        return local_seconds;
+    };
+    let local = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let (mut local_parts, mut utc_parts) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    let mut utc = FILETIME::default();
+    let converted = unsafe {
+        FileTimeToSystemTime(&local, &mut local_parts)
+            .and_then(|_| TzSpecificLocalTimeToSystemTime(None, &local_parts, &mut utc_parts))
+            .and_then(|_| SystemTimeToFileTime(&utc_parts, &mut utc))
+    };
+    if converted.is_err() {
+        return local_seconds;
+    }
+    let ticks = (utc.dwHighDateTime as u64) << 32 | utc.dwLowDateTime as u64;
+    (ticks / 10_000_000) as i64 - EPOCH_GAP
 }
 
 pub fn local_time(seconds: i64) -> i64 {

@@ -105,6 +105,8 @@ export component AppWindow inherits Window {
     in property <bool> shortcut-selected;
     in property <bool> can-open-with;
     in property <bool> can-choose-app;
+    in property <bool> can-extract;
+    in property <string> extract-to-label;
     in property <[AppEntry]> open-with-apps;
     in property <[ShellEntry]> shell-items;
     in property <[ShellEntry]> more-items;
@@ -202,6 +204,8 @@ export component AppWindow inherits Window {
     callback prepare-open-with;
     callback open-with(int);
     callback choose-app;
+    callback extract-quick(int);
+    callback extract-to-picker;
     callback compress-quick(int);
     callback open-compress-options;
     callback request-context-menu(float, float, bool);
@@ -229,6 +233,9 @@ export component AppWindow inherits Window {
     property <bool> open-with-shown;
     property <bool> open-with-by-key;
     property <length> open-with-y;
+    property <bool> extract-shown;
+    property <bool> extract-by-key;
+    property <length> extract-y;
     property <bool> compress-shown;
     property <bool> compress-by-key;
     property <length> compress-y;
@@ -313,6 +320,8 @@ export component AppWindow inherits Window {
         Tip.hide();
         root.open-with-shown = false;
         root.open-with-by-key = false;
+        root.extract-shown = false;
+        root.extract-by-key = false;
         root.compress-shown = false;
         root.compress-by-key = false;
         root.more-shown = false;
@@ -336,6 +345,8 @@ export component AppWindow inherits Window {
         root.closing = false;
         root.open-with-shown = false;
         root.open-with-by-key = false;
+        root.extract-shown = false;
+        root.extract-by-key = false;
         root.compress-shown = false;
         root.compress-by-key = false;
         root.more-shown = false;
@@ -1468,18 +1479,26 @@ export component AppWindow inherits Window {
                             Tool { shape: Shape.trash; stops: false; label: Say.t("Delete (Del)", "Eliminar (Supr)"); clicked => { root.close-menu(); root.delete(false); } }
                         }
                         Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
-                        Choice { text: Say.t("Open", "Abrir"); shape: Shape.open; key: "Enter"; first: true; by-key: root.menu-by-key; hovered => { root.open-with-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.open(root.selected); } }
+                        Choice { text: Say.t("Open", "Abrir"); shape: Shape.open; key: "Enter"; first: true; by-key: root.menu-by-key; hovered => { root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.open(root.selected); } }
                         if root.can-open-with: Choice {
                             text: Say.t("Open with", "Abrir con");
                             shape: Shape.open;
                             submenu: true;
-                            hovered => { root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; root.open-with-y = self.absolute-position.y; root.open-with-by-key = false; root.open-with-shown = true; }
-                            clicked => { root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; root.open-with-y = self.absolute-position.y; root.open-with-by-key = true; root.open-with-shown = true; }
-                            right-key => { root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; root.open-with-y = self.absolute-position.y; root.open-with-by-key = true; root.open-with-shown = true; }
+                            hovered => { root.extract-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; root.open-with-y = self.absolute-position.y; root.open-with-by-key = false; root.open-with-shown = true; }
+                            clicked => { root.extract-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; root.open-with-y = self.absolute-position.y; root.open-with-by-key = true; root.open-with-shown = true; }
+                            right-key => { root.extract-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; root.open-with-y = self.absolute-position.y; root.open-with-by-key = true; root.open-with-shown = true; }
                         }
-                        if root.mode >= 2: Choice { text: Say.t("Open file location", "Abrir ubicación"); shape: Shape.up; hovered => { root.open-with-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.locate(); } }
-                        if root.shortcut-selected: Choice { text: Say.t("Open target location", "Abrir ubicación del destino"); shape: Shape.shortcut; hovered => { root.open-with-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.open-target(); } }
-                        if root.folder-selected: Choice { text: Say.t("Open in new tab", "Abrir en otra pestaña"); shape: Shape.tab; key: "Ctrl+Enter"; hovered => { root.open-with-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.open-in-tab(root.selected); } }
+                        if root.can-extract: Choice {
+                            text: Say.t("Extract", "Extraer");
+                            shape: Shape.extract;
+                            submenu: true;
+                            hovered => { root.open-with-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; root.extract-y = self.absolute-position.y; root.extract-by-key = false; root.extract-shown = true; }
+                            clicked => { root.open-with-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; root.extract-y = self.absolute-position.y; root.extract-by-key = true; root.extract-shown = true; }
+                            right-key => { root.open-with-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; root.extract-y = self.absolute-position.y; root.extract-by-key = true; root.extract-shown = true; }
+                        }
+                        if root.mode >= 2: Choice { text: Say.t("Open file location", "Abrir ubicación"); shape: Shape.up; hovered => { root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.locate(); } }
+                        if root.shortcut-selected: Choice { text: Say.t("Open target location", "Abrir ubicación del destino"); shape: Shape.shortcut; hovered => { root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.open-target(); } }
+                        if root.folder-selected: Choice { text: Say.t("Open in new tab", "Abrir en otra pestaña"); shape: Shape.tab; key: "Ctrl+Enter"; hovered => { root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.open-in-tab(root.selected); } }
                         if root.folder-selected: Rectangle {
                             height: 38px;
                             Glyph { x: 12px; side: 18px; commands: Shape.palette; }
@@ -1493,19 +1512,19 @@ export component AppWindow inherits Window {
                                 for info[i] in root.tones: Swatch { side: 24px; tone: info.tone; label: info.name; on: i == root.folder-tone; clicked => { root.close-menu(); root.set-folder-tone(i == root.folder-tone ? -1 : i); } }
                             }
                         }
-                        if root.folder-selected: Choice { text: root.selected-pinned ? Say.t("Unpin from sidebar", "Quitar de la barra lateral") : Say.t("Pin to sidebar", "Fijar en la barra lateral"); shape: root.selected-pinned ? Shape.unpin : Shape.pin; hovered => { root.open-with-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.pin(); } }
+                        if root.folder-selected: Choice { text: root.selected-pinned ? Say.t("Unpin from sidebar", "Quitar de la barra lateral") : Say.t("Pin to sidebar", "Fijar en la barra lateral"); shape: root.selected-pinned ? Shape.unpin : Shape.pin; hovered => { root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.pin(); } }
                         Choice {
                             text: Say.t("Compress to", "Comprimir en");
                             shape: Shape.zip;
                             submenu: true;
-                            hovered => { root.open-with-shown = false; root.more-shown = false; root.shell-sub-index = -1; root.compress-y = self.absolute-position.y; root.compress-by-key = false; root.compress-shown = true; }
-                            clicked => { root.open-with-shown = false; root.more-shown = false; root.shell-sub-index = -1; root.compress-y = self.absolute-position.y; root.compress-by-key = true; root.compress-shown = true; }
-                            right-key => { root.open-with-shown = false; root.more-shown = false; root.shell-sub-index = -1; root.compress-y = self.absolute-position.y; root.compress-by-key = true; root.compress-shown = true; }
+                            hovered => { root.open-with-shown = false; root.extract-shown = false; root.more-shown = false; root.shell-sub-index = -1; root.compress-y = self.absolute-position.y; root.compress-by-key = false; root.compress-shown = true; }
+                            clicked => { root.open-with-shown = false; root.extract-shown = false; root.more-shown = false; root.shell-sub-index = -1; root.compress-y = self.absolute-position.y; root.compress-by-key = true; root.compress-shown = true; }
+                            right-key => { root.open-with-shown = false; root.extract-shown = false; root.more-shown = false; root.shell-sub-index = -1; root.compress-y = self.absolute-position.y; root.compress-by-key = true; root.compress-shown = true; }
                         }
-                        Choice { text: Say.t("Copy path", "Copiar ruta"); shape: Shape.link; key: Say.t("Ctrl+Shift+C", "Ctrl+Mayús+C"); hovered => { root.open-with-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.copy-path(); } }
-                        Choice { text: Say.t("Open in Terminal", "Abrir en Terminal"); shape: Shape.terminal; hovered => { root.open-with-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.terminal(); } }
+                        Choice { text: Say.t("Copy path", "Copiar ruta"); shape: Shape.link; key: Say.t("Ctrl+Shift+C", "Ctrl+Mayús+C"); hovered => { root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.copy-path(); } }
+                        Choice { text: Say.t("Open in Terminal", "Abrir en Terminal"); shape: Shape.terminal; hovered => { root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.terminal(); } }
                         Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
-                        Choice { text: Say.t("Properties", "Propiedades"); shape: Shape.info; key: "Alt+Enter"; hovered => { root.open-with-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.properties(); } }
+                        Choice { text: Say.t("Properties", "Propiedades"); shape: Shape.info; key: "Alt+Enter"; hovered => { root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.properties(); } }
                         if root.shell-items.length > 0: Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
                         for entry in root.shell-items: Rectangle {
                             height: entry.separator ? 9px : 33px * Look.scale;
@@ -1525,6 +1544,7 @@ export component AppWindow inherits Window {
                                 toggle-pin => { root.toggle-pin(entry.pin-id); }
                                 hovered => {
                                     root.open-with-shown = false;
+                                    root.extract-shown = false;
                                     root.compress-shown = false;
                                     root.more-shown = false;
                                     if (entry.submenu) {
@@ -1542,6 +1562,7 @@ export component AppWindow inherits Window {
                                 clicked => {
                                     if (entry.submenu) {
                                         root.open-with-shown = false;
+                                        root.extract-shown = false;
                                         root.more-shown = false;
                                         root.shell-sub-y = self.absolute-position.y;
                                         root.shell-sub-by-key = true;
@@ -1556,6 +1577,7 @@ export component AppWindow inherits Window {
                                 right-key => {
                                     if (entry.submenu) {
                                         root.open-with-shown = false;
+                                        root.extract-shown = false;
                                         root.more-shown = false;
                                         root.shell-sub-y = self.absolute-position.y;
                                         root.shell-sub-by-key = true;
@@ -1571,9 +1593,9 @@ export component AppWindow inherits Window {
                             text: Say.t("More options", "Más opciones");
                             shape: Shape.more;
                             submenu: true;
-                            hovered => { root.open-with-shown = false; root.compress-shown = false; root.shell-sub-index = -1; root.more-y = self.absolute-position.y; root.more-by-key = false; root.more-shown = true; }
-                            clicked => { root.open-with-shown = false; root.compress-shown = false; root.shell-sub-index = -1; root.more-y = self.absolute-position.y; root.more-by-key = true; root.more-shown = true; }
-                            right-key => { root.open-with-shown = false; root.compress-shown = false; root.shell-sub-index = -1; root.more-y = self.absolute-position.y; root.more-by-key = true; root.more-shown = true; }
+                            hovered => { root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.shell-sub-index = -1; root.more-y = self.absolute-position.y; root.more-by-key = false; root.more-shown = true; }
+                            clicked => { root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.shell-sub-index = -1; root.more-y = self.absolute-position.y; root.more-by-key = true; root.more-shown = true; }
+                            right-key => { root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.shell-sub-index = -1; root.more-y = self.absolute-position.y; root.more-by-key = true; root.more-shown = true; }
                         }
                     }
                     if root.menu == 3 && root.selected < 0: VerticalLayout {
@@ -1662,6 +1684,48 @@ export component AppWindow inherits Window {
                     }
                     if root.menu == 4: VerticalLayout {
                         Choice { text: Say.t("Unpin from sidebar", "Quitar de la barra lateral"); shape: Shape.unpin; first: true; by-key: root.menu-by-key; clicked => { root.close-menu(); root.unpin(root.menu-place); } }
+                    }
+                }
+            }
+            if root.menu == 3 && root.extract-shown && !root.closing: Rectangle {
+                property <length> sub-width: 268px * Look.scale;
+                x: main-menu.x + main-menu.width + sub-width <= root.width - 8px ? main-menu.x + main-menu.width - 4px : max(8px, main-menu.x - sub-width + 4px);
+                y: clamp(root.extract-y - 6px, 8px, max(8px, root.height - extract-rows.preferred-height - 8px));
+                width: sub-width;
+                height: extract-rows.preferred-height;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: Look.line;
+                background: Look.menu;
+                drop-shadow-blur: 24px;
+                drop-shadow-offset-y: 8px;
+                drop-shadow-color: #000000.with-alpha(0.25);
+                clip: true;
+                TouchArea { }
+                extract-rows := VerticalLayout {
+                    padding: 6px;
+                    Choice {
+                        text: Say.t("Extract here", "Extraer aquí");
+                        shape: Shape.extract;
+                        first: true;
+                        by-key: root.extract-by-key;
+                        left-key => { root.extract-shown = false; root.extract-by-key = false; }
+                        clicked => { root.close-menu(); root.extract-quick(0); }
+                    }
+                    Choice {
+                        text: root.extract-to-label;
+                        shape: Shape.new-folder;
+                        by-key: root.extract-by-key;
+                        left-key => { root.extract-shown = false; root.extract-by-key = false; }
+                        clicked => { root.close-menu(); root.extract-quick(1); }
+                    }
+                    Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
+                    Choice {
+                        text: Say.t("Extract to...", "Extraer en...");
+                        shape: Shape.more;
+                        by-key: root.extract-by-key;
+                        left-key => { root.extract-shown = false; root.extract-by-key = false; }
+                        clicked => { root.close-menu(); root.extract-to-picker(); }
                     }
                 }
             }
@@ -2086,6 +2150,7 @@ export component CompressOptionsWindow inherits Window {
 
 export component CompressProgressWindow inherits Window {
     in property <string> heading;
+    in property <bool> extracting;
     in property <bool> calculating: true;
     in property <bool> failed;
     in property <bool> cancelling;
@@ -2101,7 +2166,7 @@ export component CompressProgressWindow inherits Window {
 
     property <int> pulse-step;
 
-    title: root.heading != "" ? root.heading : Say.t("Compressing", "Comprimiendo");
+    title: root.heading != "" ? root.heading : root.extracting ? Say.t("Extracting", "Extrayendo") : Say.t("Compressing", "Comprimiendo");
     no-frame: true;
     default-font-family: "Figtree";
     default-font-size: Look.body;
@@ -2140,7 +2205,7 @@ export component CompressProgressWindow inherits Window {
                             padding-right: 52px;
                             spacing: 8px;
                             alignment: start;
-                            VerticalLayout { alignment: center; Glyph { side: 16px; commands: Shape.zip; } }
+                            VerticalLayout { alignment: center; Glyph { side: 16px; commands: root.extracting ? Shape.extract : Shape.zip; } }
                             Text {
                                 text: root.heading;
                                 color: Look.ink;
@@ -2183,7 +2248,7 @@ export component CompressProgressWindow inherits Window {
                                     spacing: 10px;
                                     Text {
                                         text: root.failed
-                                            ? Say.t("Compression failed", "Error al comprimir")
+                                            ? (root.extracting ? Say.t("Extraction failed", "Error al extraer") : Say.t("Compression failed", "Error al comprimir"))
                                             : root.cancelling
                                                 ? Say.t("Cancelling...", "Cancelando...")
                                                 : root.calculating
@@ -2281,7 +2346,7 @@ export component CompressProgressWindow inherits Window {
                                     alignment: end;
                                     if !root.failed: Plain {
                                         text: Say.t("Cancel", "Cancelar");
-                                        label: Say.t("Cancel compression (Esc)", "Cancelar compresión (Esc)");
+                                        label: root.extracting ? Say.t("Cancel extraction (Esc)", "Cancelar extracción (Esc)") : Say.t("Cancel compression (Esc)", "Cancelar compresión (Esc)");
                                         enabled: !root.cancelling;
                                         clicked => { root.cancel(); }
                                     }
@@ -2291,6 +2356,226 @@ export component CompressProgressWindow inherits Window {
                                         strong: true;
                                         clicked => { root.dismiss(); }
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component ExtractConflictWindow inherits Window {
+    in property <string> item-name;
+    in property <bool> is-folder;
+    in-out property <bool> apply-all;
+    callback decide(int);
+
+    title: Say.t("Replace or skip files", "Reemplazar u omitir archivos");
+    no-frame: true;
+    default-font-family: "Figtree";
+    default-font-size: Look.body;
+    background: Look.window;
+    width: 472px * Look.scale;
+    height: 224px * Look.scale;
+
+    FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) { root.decide(3); return accept; }
+            return reject;
+        }
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Look.window;
+            border-width: 1px;
+            border-color: Look.line;
+            VerticalLayout {
+                Rectangle {
+                    height: 36px;
+                    WindowMoveArea {
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 52px;
+                            spacing: 8px;
+                            alignment: start;
+                            VerticalLayout { alignment: center; Glyph { side: 16px; commands: Shape.extract; } }
+                            Text { text: Say.t("Already exists", "Ya existe"); color: Look.ink; font-weight: 600; vertical-alignment: center; }
+                        }
+                    }
+                    Caption { x: parent.width - 46px; y: 0px; height: 34px; shape: Shape.close; danger: true; label: Say.t("Cancel", "Cancelar"); clicked => { root.decide(3); } }
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        padding-bottom: 14px;
+                        Rectangle {
+                            vertical-stretch: 1;
+                            border-radius: 12px;
+                            border-width: 1px;
+                            border-color: Look.line;
+                            background: Look.pane;
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 12px;
+                                Text {
+                                    text: root.is-folder
+                                        ? Say.t("A folder with this name already exists at the destination:", "Ya existe una carpeta con este nombre en el destino:")
+                                        : Say.t("A file with this name already exists at the destination:", "Ya existe un archivo con este nombre en el destino:");
+                                    color: Look.muted;
+                                    font-size: Look.small;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: root.item-name;
+                                    color: Look.ink;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                                Rectangle {
+                                    height: 24px * Look.scale;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        Rectangle {
+                                            width: 18px;
+                                            height: 18px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: 5px;
+                                            border-width: 1px;
+                                            border-color: root.apply-all ? Look.accent : Look.line;
+                                            background: root.apply-all ? Look.accent : Look.window;
+                                            if root.apply-all: Glyph { side: 13px; stroke: Look.pane; commands: Shape.check; }
+                                        }
+                                        Text { text: Say.t("Apply to all", "Aplicar a todos"); color: Look.ink; vertical-alignment: center; }
+                                    }
+                                    TouchArea {
+                                        clicked => { root.apply-all = !root.apply-all; }
+                                    }
+                                    accessible-role: checkbox;
+                                    accessible-label: Say.t("Apply to all", "Aplicar a todos");
+                                    accessible-checked: root.apply-all;
+                                    accessible-action-default => { root.apply-all = !root.apply-all; }
+                                }
+                                HorizontalLayout {
+                                    alignment: end;
+                                    spacing: 8px;
+                                    Plain { text: Say.t("Skip", "Omitir"); clicked => { root.decide(2); } }
+                                    Plain { text: Say.t("Keep both", "Conservar ambos"); clicked => { root.decide(1); } }
+                                    Plain { text: Say.t("Replace", "Reemplazar"); strong: true; clicked => { root.decide(0); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component ExtractPasswordWindow inherits Window {
+    in property <string> archive-name;
+    in-out property <string> password;
+    in-out property <string> error;
+    callback confirm;
+    callback cancel;
+
+    title: Say.t("Password required", "Se requiere contraseña");
+    no-frame: true;
+    default-font-family: "Figtree";
+    default-font-size: Look.body;
+    background: Look.window;
+    width: 430px * Look.scale;
+    height: 218px * Look.scale;
+
+    FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) { root.cancel(); return accept; }
+            if (event.text == Key.Return) { root.confirm(); return accept; }
+            return reject;
+        }
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Look.window;
+            border-width: 1px;
+            border-color: Look.line;
+            VerticalLayout {
+                Rectangle {
+                    height: 36px;
+                    WindowMoveArea {
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 52px;
+                            spacing: 8px;
+                            alignment: start;
+                            VerticalLayout { alignment: center; Glyph { side: 16px; commands: Shape.extract; } }
+                            Text { text: Say.t("Password required", "Se requiere contraseña"); color: Look.ink; font-weight: 600; vertical-alignment: center; }
+                        }
+                    }
+                    Caption { x: parent.width - 46px; y: 0px; height: 34px; shape: Shape.close; danger: true; label: Say.t("Cancel", "Cancelar"); clicked => { root.cancel(); } }
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        padding-bottom: 14px;
+                        Rectangle {
+                            vertical-stretch: 1;
+                            border-radius: 12px;
+                            border-width: 1px;
+                            border-color: Look.line;
+                            background: Look.pane;
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 10px;
+                                Text {
+                                    text: root.archive-name;
+                                    color: Look.ink;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                                Rectangle {
+                                    height: 34px * Look.scale;
+                                    border-radius: 8px;
+                                    border-width: pw-input.has-focus ? 2px : 1px;
+                                    border-color: root.error != "" ? #d13b3b : pw-input.has-focus ? Look.accent : Look.line;
+                                    background: Look.window;
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        pw-input := TextInput {
+                                            text <=> root.password;
+                                            input-type: InputType.password;
+                                            vertical-alignment: center;
+                                            single-line: true;
+                                            color: Look.ink;
+                                            selection-background-color: Look.accent;
+                                            selection-foreground-color: Look.pane;
+                                            accessible-label: Say.t("Archive password", "Contraseña del archivo");
+                                            edited => { root.error = ""; }
+                                            accepted => { root.confirm(); }
+                                            key-pressed(event) => {
+                                                if (event.text == Key.Escape) { root.cancel(); return accept; }
+                                                return reject;
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.error != "": Text { text: root.error; color: #d13b3b; font-size: Look.small; overflow: elide; }
+                                HorizontalLayout {
+                                    alignment: end;
+                                    spacing: 8px;
+                                    Plain { text: Say.t("Cancel", "Cancelar"); clicked => { root.cancel(); } }
+                                    Plain { text: Say.t("Extract", "Extraer"); strong: true; clicked => { root.confirm(); } }
                                 }
                             }
                         }

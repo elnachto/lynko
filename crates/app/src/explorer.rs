@@ -4,6 +4,7 @@ mod views;
 use crate::address;
 use crate::archive::{self, ArchiveFormat, CompressLevel, ZipOutcome, ZipProgress};
 use crate::engine::{Ask, Engine};
+use crate::extract::{self, ConflictChoice, ExtractMode, ExtractOutcome, ExtractProgress};
 use crate::folder::{self, Entry, Sort, State};
 use crate::guard;
 use crate::layout::{self, Group};
@@ -13,7 +14,7 @@ use crate::settings::{self, Settings};
 use crate::system::{self, Drive, Picture};
 use crate::theme::{self, Themes, Tone};
 use crate::work::{self, Change, Job, Outcome};
-use crate::{AppEntry, AppWindow, CompressOptionsWindow, CompressProgressWindow, DriveInfo, Fact, Item, Line, Look, Nav, Place, Say, ShellEntry, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
+use crate::{AppEntry, AppWindow, CompressOptionsWindow, CompressProgressWindow, DriveInfo, ExtractConflictWindow, ExtractPasswordWindow, Fact, Item, Line, Look, Nav, Place, Say, ShellEntry, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
 use slint::platform::{Key as Pressed, WindowEvent};
 use slint::{Color, ComponentHandle, Image, Model, ModelNotify, ModelRc, ModelTracker, VecModel};
 use std::cell::{Cell, RefCell};
@@ -134,6 +135,17 @@ struct CompressJobState {
     failed: bool,
 }
 
+enum ExtractDialogState {
+    Conflict {
+        window: ExtractConflictWindow,
+        reply: Option<std::sync::mpsc::Sender<(ConflictChoice, bool)>>,
+    },
+    Password {
+        window: ExtractPasswordWindow,
+        reply: Option<std::sync::mpsc::Sender<Option<String>>>,
+    },
+}
+
 struct PendingMenuOpen {
     turn: u64,
     x: f32,
@@ -192,6 +204,8 @@ struct Explorer {
     compress_next_id: Cell<u64>,
     compress_jobs: RefCell<HashMap<u64, CompressJobState>>,
     compress_options: RefCell<Option<CompressOptionsState>>,
+    archive_cache: RefCell<HashMap<(String, u64, i64), Option<ArchiveFormat>>>,
+    extract_dialog: RefCell<Option<ExtractDialogState>>,
     shell_session: RefCell<Option<system::ShellMenuSession>>,
     shell_turn: Cell<u64>,
     shell_raw_items: RefCell<Vec<system::ShellItem>>,
@@ -812,6 +826,394 @@ impl Explorer {
         }
         self.refresh_on_focus.set(true);
         system::choose_app(&entry.path, self.owner());
+    }
+
+    fn is_archive(&self, entry: &Entry) -> Option<ArchiveFormat> {
+        if entry.folder || entry.state != State::Here || entry.online {
+            return None;
+        }
+        let key = (entry.path.to_lowercase(), entry.size, entry.modified);
+        if let Some(&cached) = self.archive_cache.borrow().get(&key) {
+            return cached;
+        }
+        let detected = extract::detect_archive(std::path::Path::new(&entry.path));
+        let mut cache = self.archive_cache.borrow_mut();
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(key, detected);
+        detected
+    }
+
+    fn extract_selection(&self) -> Option<(Vec<String>, String)> {
+        if self.mode() == 1 {
+            return None;
+        }
+        let marked = self.items.marked_entries();
+        if marked.is_empty() {
+            return None;
+        }
+        for entry in &marked {
+            self.is_archive(entry)?;
+        }
+        let first = marked.first()?;
+        let paths: Vec<String> = marked.iter().map(|entry| entry.path.clone()).collect();
+        let location = self.location();
+        let dest = work::zip_destination(&paths, Some(&first.path), &location, virtual_place(&location))?;
+        Some((paths, dest))
+    }
+
+    fn extract_quick(&self, kind: i32) {
+        let Some((paths, dest)) = self.extract_selection() else { return };
+        let mode = if kind == 1 { ExtractMode::Subfolder } else { ExtractMode::Here };
+        self.start_extract(paths, dest, mode);
+    }
+
+    fn extract_to_picker(&self) {
+        let Some((paths, initial)) = self.extract_selection() else { return };
+        system::pick_folder(&initial, self.owner(), move |picked| {
+            let Some(folder) = picked else { return };
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| explorer.start_extract(paths, folder, ExtractMode::IntoChosen));
+            });
+        });
+    }
+
+    fn start_extract(&self, paths: Vec<String>, dest: String, mode: ExtractMode) {
+        let Some(main_window) = self.window.upgrade() else { return };
+        let Ok(progress_win) = CompressProgressWindow::new() else { return };
+        sync_child_look(&main_window, &progress_win.global::<Look>(), &progress_win.global::<Say>());
+        let id = self.compress_next_id.get() + 1;
+        self.compress_next_id.set(id);
+        let first_name = paths.first().map(|p| work::name_of(p)).unwrap_or_default();
+        let heading = extract_heading(0, &first_name, self.spanish);
+        progress_win.set_extracting(true);
+        progress_win.set_heading(heading.into());
+        progress_win.set_calculating(true);
+        progress_win.set_failed(false);
+        progress_win.set_cancelling(false);
+        progress_win.set_progress(0.0);
+        progress_win.set_percent_text(Default::default());
+        progress_win.set_bytes_text(Default::default());
+        progress_win.set_speed_text(Default::default());
+        progress_win.set_eta_text(Default::default());
+        progress_win.set_current_file(Default::default());
+        progress_win.set_error_text(Default::default());
+        progress_win.on_cancel(move || {
+            current(|explorer| explorer.cancel_compress(id));
+        });
+        progress_win.on_dismiss(move || {
+            current(|explorer| explorer.dismiss_compress(id));
+        });
+        progress_win.window().on_close_requested(move || {
+            current(|explorer| explorer.close_compress_requested(id));
+            slint::CloseRequestResponse::KeepWindowShown
+        });
+        if progress_win.show().is_err() {
+            return;
+        }
+        let child_hwnd = window_hwnd(progress_win.window());
+        system::set_window_owner(child_hwnd, self.owner());
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.compress_jobs.borrow_mut().insert(
+            id,
+            CompressJobState {
+                window: progress_win,
+                cancel: Arc::clone(&cancel),
+                started_at: None,
+                samples: VecDeque::new(),
+                eta_ema: None,
+                failed: false,
+            },
+        );
+        let spanish = self.spanish;
+        let folder = dest.clone();
+        std::thread::spawn(move || {
+            let outcome = extract::extract_archives(
+                &paths,
+                &folder,
+                mode,
+                cancel,
+                move |progress| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        current(|explorer| explorer.extract_progress(id, progress, spanish));
+                    });
+                },
+                move |item_name, is_dir| {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let name = item_name.to_string();
+                    if slint::invoke_from_event_loop(move || {
+                        current(|explorer| explorer.show_extract_conflict(id, name, is_dir, tx));
+                    })
+                    .is_err()
+                    {
+                        return (ConflictChoice::Cancel, false);
+                    }
+                    rx.recv().unwrap_or((ConflictChoice::Cancel, false))
+                },
+                move |archive_name, wrong| {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let name = archive_name.to_string();
+                    if slint::invoke_from_event_loop(move || {
+                        current(|explorer| explorer.show_extract_password(id, name, wrong, tx));
+                    })
+                    .is_err()
+                    {
+                        return None;
+                    }
+                    rx.recv().unwrap_or(None)
+                },
+            );
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| explorer.extract_done(id, dest, outcome));
+            });
+        });
+    }
+
+    fn extract_progress(&self, id: u64, progress: ExtractProgress, spanish: bool) {
+        {
+            let jobs = self.compress_jobs.borrow();
+            if let Some(job) = jobs.get(&id) {
+                if !job.failed {
+                    let heading = extract_heading(progress.items, &progress.archive_name, spanish);
+                    job.window.set_heading(heading.into());
+                }
+            }
+        }
+        self.compress_progress(
+            id,
+            ZipProgress {
+                done: progress.done,
+                total: progress.total,
+                current: progress.current,
+                calculating: progress.calculating,
+            },
+            spanish,
+        );
+    }
+
+    fn show_extract_conflict(
+        &self,
+        job_id: u64,
+        item_name: String,
+        is_folder: bool,
+        tx: std::sync::mpsc::Sender<(ConflictChoice, bool)>,
+    ) {
+        let Some(main_window) = self.window.upgrade() else {
+            let _ = tx.send((ConflictChoice::Cancel, false));
+            return;
+        };
+        self.close_extract_dialog();
+        let Ok(dialog) = ExtractConflictWindow::new() else {
+            let _ = tx.send((ConflictChoice::Cancel, false));
+            return;
+        };
+        sync_child_look(&main_window, &dialog.global::<Look>(), &dialog.global::<Say>());
+        dialog.set_item_name(item_name.into());
+        dialog.set_is_folder(is_folder);
+        dialog.set_apply_all(false);
+        dialog.on_decide(|code| {
+            current(|explorer| explorer.answer_extract_conflict(code));
+        });
+        dialog.window().on_close_requested(|| {
+            current(|explorer| explorer.answer_extract_conflict(3));
+            slint::CloseRequestResponse::HideWindow
+        });
+        if dialog.show().is_err() {
+            let _ = tx.send((ConflictChoice::Cancel, false));
+            return;
+        }
+        let owner = self
+            .compress_jobs
+            .borrow()
+            .get(&job_id)
+            .map(|j| window_hwnd(j.window.window()))
+            .filter(|&h| h != 0)
+            .unwrap_or_else(|| self.owner());
+        system::set_window_owner(window_hwnd(dialog.window()), owner);
+        *self.extract_dialog.borrow_mut() = Some(ExtractDialogState::Conflict {
+            window: dialog,
+            reply: Some(tx),
+        });
+    }
+
+    fn answer_extract_conflict(&self, code: i32) {
+        let choice = match code {
+            0 => ConflictChoice::Replace,
+            1 => ConflictChoice::KeepBoth,
+            2 => ConflictChoice::Skip,
+            _ => ConflictChoice::Cancel,
+        };
+        if let Some(ExtractDialogState::Conflict { window, mut reply }) = self.extract_dialog.borrow_mut().take() {
+            let apply_all = window.get_apply_all();
+            let _ = window.hide();
+            if let Some(tx) = reply.take() {
+                let _ = tx.send((choice, apply_all));
+            }
+        }
+    }
+
+    fn show_extract_password(
+        &self,
+        job_id: u64,
+        archive_name: String,
+        wrong: bool,
+        tx: std::sync::mpsc::Sender<Option<String>>,
+    ) {
+        let Some(main_window) = self.window.upgrade() else {
+            let _ = tx.send(None);
+            return;
+        };
+        self.close_extract_dialog();
+        let Ok(dialog) = ExtractPasswordWindow::new() else {
+            let _ = tx.send(None);
+            return;
+        };
+        sync_child_look(&main_window, &dialog.global::<Look>(), &dialog.global::<Say>());
+        dialog.set_archive_name(archive_name.into());
+        dialog.set_password(Default::default());
+        if wrong {
+            dialog.set_error(self.say("Incorrect password", "Contraseña incorrecta").into());
+        } else {
+            dialog.set_error(Default::default());
+        }
+        dialog.on_confirm(|| {
+            current(|explorer| explorer.answer_extract_password(true));
+        });
+        dialog.on_cancel(|| {
+            current(|explorer| explorer.answer_extract_password(false));
+        });
+        dialog.window().on_close_requested(|| {
+            current(|explorer| explorer.answer_extract_password(false));
+            slint::CloseRequestResponse::HideWindow
+        });
+        if dialog.show().is_err() {
+            let _ = tx.send(None);
+            return;
+        }
+        let owner = self
+            .compress_jobs
+            .borrow()
+            .get(&job_id)
+            .map(|j| window_hwnd(j.window.window()))
+            .filter(|&h| h != 0)
+            .unwrap_or_else(|| self.owner());
+        system::set_window_owner(window_hwnd(dialog.window()), owner);
+        *self.extract_dialog.borrow_mut() = Some(ExtractDialogState::Password {
+            window: dialog,
+            reply: Some(tx),
+        });
+    }
+
+    fn answer_extract_password(&self, confirmed: bool) {
+        if let Some(ExtractDialogState::Password { window, mut reply }) = self.extract_dialog.borrow_mut().take() {
+            let pw = if confirmed { Some(window.get_password().to_string()) } else { None };
+            let _ = window.hide();
+            if let Some(tx) = reply.take() {
+                let _ = tx.send(pw);
+            }
+        }
+    }
+
+    fn close_extract_dialog(&self) {
+        match self.extract_dialog.borrow_mut().take() {
+            Some(ExtractDialogState::Conflict { window, mut reply }) => {
+                let _ = window.hide();
+                if let Some(tx) = reply.take() {
+                    let _ = tx.send((ConflictChoice::Cancel, false));
+                }
+            }
+            Some(ExtractDialogState::Password { window, mut reply }) => {
+                let _ = window.hide();
+                if let Some(tx) = reply.take() {
+                    let _ = tx.send(None);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn extract_done(&self, id: u64, dest: String, outcome: ExtractOutcome) {
+        self.close_extract_dialog();
+        if outcome.cancelled {
+            self.dismiss_compress(id);
+            return self.tell(self.say("Cancelled", "Cancelado"));
+        }
+        if let Some(error) = outcome.error {
+            if let Some(job) = self.compress_jobs.borrow_mut().get_mut(&id) {
+                job.failed = true;
+                job.window.set_calculating(false);
+                job.window.set_cancelling(false);
+                job.window.set_failed(true);
+                job.window.set_error_text(error.as_str().into());
+                return;
+            }
+            let start = self.say("It could not be extracted", "No se pudo extraer");
+            return self.tell(format!("{start}. {error}"));
+        }
+        self.dismiss_compress(id);
+        if !outcome.created.is_empty() {
+            let label = self.say("Undo extract", "Deshacer extracción");
+            let undo = Job::Delete {
+                paths: outcome.created.clone(),
+                forever: false,
+            };
+            {
+                let mut undos = self.undos.borrow_mut();
+                undos.push((label, undo));
+                if undos.len() > 50 {
+                    undos.remove(0);
+                }
+            }
+            self.show_undo();
+        }
+        for path in &outcome.touched {
+            self.folder_sizes.borrow_mut().mark_ancestors_stale(path);
+        }
+        let in_dest = self.mode() == 0 && self.location().eq_ignore_ascii_case(&dest);
+        let mut message = match outcome.touched.as_slice() {
+            [only] if in_dest => {
+                let name = work::name_of(only);
+                self.say(&format!("Extracted to {name}"), &format!("Extraído en {name}"))
+            }
+            [only] => self.say(&format!("Extracted to {only}"), &format!("Extraído en {only}")),
+            [] => self.say("Nothing extracted", "No se extrajo ningún archivo"),
+            many => self.say(
+                &format!("Extracted {} items", many.len()),
+                &format!("Se extrajeron {} elementos", many.len()),
+            ),
+        };
+        if !outcome.skipped.is_empty() {
+            let shown: Vec<&str> = outcome.skipped.iter().take(4).map(String::as_str).collect();
+            let extra = outcome.skipped.len().saturating_sub(shown.len());
+            let list = if extra > 0 {
+                format!("{}, +{extra}", shown.join(", "))
+            } else {
+                shown.join(", ")
+            };
+            let note = self.say(
+                &format!("{} unsafe skipped: {list}", outcome.skipped.len()),
+                &format!("{} no seguros omitidos: {list}", outcome.skipped.len()),
+            );
+            message = format!("{message} ({note})");
+        }
+        if !outcome.renamed.is_empty() {
+            let note = self.say(
+                &format!("{} renamed safely", outcome.renamed.len()),
+                &format!("{} renombrados de forma segura", outcome.renamed.len()),
+            );
+            message = format!("{message} ({note})");
+        }
+        if in_dest {
+            if !outcome.touched.is_empty() {
+                *self.wanted.borrow_mut() = outcome.touched.into_iter().collect();
+            }
+            *self.notice.borrow_mut() = Some(message);
+            self.refresh();
+        } else {
+            self.tell(message);
+        }
     }
 
     fn compress_selection(&self) -> Option<(Vec<String>, String, String)> {
@@ -2451,6 +2853,20 @@ impl Explorer {
         let open_with_ok = self.mode() != 1 && open_with_extension(&marked).is_some();
         window.set_can_open_with(open_with_ok);
         window.set_can_choose_app(open_with_ok && marked.len() == 1);
+        let can_extract = self.extract_selection().is_some();
+        window.set_can_extract(can_extract);
+        if can_extract {
+            let label = if marked.len() == 1 {
+                let stem = extract::archive_stem(&marked[0].name);
+                let shown = middle_elide(&stem, 24);
+                self.say(&format!("Extract to \"{shown}\""), &format!("Extraer en \"{shown}\""))
+            } else {
+                self.say("Extract each to its folder", "Extraer cada uno en su carpeta")
+            };
+            window.set_extract_to_label(label.into());
+        } else {
+            window.set_extract_to_label(Default::default());
+        }
         let settings = self.settings.borrow();
         let folder_color = entry.and_then(|entry| settings.folder_colors.get(&entry.path).cloned());
         window.set_folder_tone(folder_color.map_or(-1, |color| {
@@ -2569,6 +2985,15 @@ impl Explorer {
         }
         for job in self.compress_jobs.borrow().values() {
             sync_child_look(&window, &job.window.global::<Look>(), &job.window.global::<Say>());
+        }
+        match self.extract_dialog.borrow().as_ref() {
+            Some(ExtractDialogState::Conflict { window: dialog, .. }) => {
+                sync_child_look(&window, &dialog.global::<Look>(), &dialog.global::<Say>());
+            }
+            Some(ExtractDialogState::Password { window: dialog, .. }) => {
+                sync_child_look(&window, &dialog.global::<Look>(), &dialog.global::<Say>());
+            }
+            None => {}
         }
     }
 
@@ -3307,6 +3732,15 @@ impl Explorer {
         for job in self.compress_jobs.borrow().values() {
             sync_child_look(&window, &job.window.global::<Look>(), &job.window.global::<Say>());
         }
+        match self.extract_dialog.borrow().as_ref() {
+            Some(ExtractDialogState::Conflict { window: dialog, .. }) => {
+                sync_child_look(&window, &dialog.global::<Look>(), &dialog.global::<Say>());
+            }
+            Some(ExtractDialogState::Password { window: dialog, .. }) => {
+                sync_child_look(&window, &dialog.global::<Look>(), &dialog.global::<Say>());
+            }
+            None => {}
+        }
     }
 
     fn awake(&self) {
@@ -3392,6 +3826,18 @@ fn compress_heading(count: usize, name: &str, spanish: bool) -> String {
         (1, false) => format!("Compressing 1 item to {shown}"),
         (_, true) => format!("Comprimiendo {count} elementos en {shown}"),
         (_, false) => format!("Compressing {count} items to {shown}"),
+    }
+}
+
+fn extract_heading(count: usize, name: &str, spanish: bool) -> String {
+    let shown = middle_elide(name, 30);
+    match (count, spanish) {
+        (0, true) => format!("Extrayendo {shown}"),
+        (0, false) => format!("Extracting {shown}"),
+        (1, true) => format!("Extrayendo 1 elemento de {shown}"),
+        (1, false) => format!("Extracting 1 item from {shown}"),
+        (_, true) => format!("Extrayendo {count} elementos de {shown}"),
+        (_, false) => format!("Extracting {count} items from {shown}"),
     }
 }
 
@@ -3607,6 +4053,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
         compress_next_id: Cell::new(0),
         compress_jobs: RefCell::default(),
         compress_options: RefCell::default(),
+        archive_cache: RefCell::default(),
+        extract_dialog: RefCell::default(),
         shell_session: RefCell::default(),
         shell_turn: Cell::new(0),
         shell_raw_items: RefCell::default(),
@@ -3643,6 +4091,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     window.show()?;
     watch(&window);
     let result = slint::run_event_loop();
+    explorer.close_extract_dialog();
     explorer.close_all_compress_jobs();
     explorer.close_compress_options();
     explorer.cancel_preload();
@@ -3890,6 +4339,8 @@ fn connect(window: &AppWindow) {
     window.on_prepare_open_with(|| with(|e| e.prepare_open_with()));
     window.on_open_with(|i| with(|e| if let Ok(index) = usize::try_from(i) { e.open_with(index); }));
     window.on_choose_app(|| with(|e| e.choose_app()));
+    window.on_extract_quick(|kind| with(|e| e.extract_quick(kind)));
+    window.on_extract_to_picker(|| with(|e| e.extract_to_picker()));
     window.on_compress_quick(|i| with(|e| e.compress_quick(i)));
     window.on_open_compress_options(|| with(|e| e.open_compress_options()));
     window.on_request_context_menu(|x, y, by_key| with(|e| e.request_context_menu(x, y, by_key)));

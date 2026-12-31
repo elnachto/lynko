@@ -5,6 +5,7 @@ mod archive;
 mod blocks;
 mod engine;
 mod explorer;
+mod extract;
 mod folder;
 mod guard;
 mod layout;
