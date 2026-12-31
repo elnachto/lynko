@@ -42,9 +42,9 @@ use windows::Win32::UI::Shell::{
     SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, DispatchMessageW, DrawIconEx, GetMessageW, PeekMessageW, PostThreadMessageW,
-    PrivateExtractIconsW, SystemParametersInfoW, TranslateMessage, DI_NORMAL, HICON, MSG,
-    PM_NOREMOVE, PM_REMOVE, SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL,
+    DestroyIcon, DispatchMessageW, DrawIconEx, GetIconInfo, GetMessageW, PeekMessageW,
+    PostThreadMessageW, PrivateExtractIconsW, SystemParametersInfoW, TranslateMessage, DI_NORMAL,
+    HICON, ICONINFO, MSG, PM_NOREMOVE, PM_REMOVE, SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_NULL,
 };
 
@@ -463,7 +463,105 @@ unsafe fn icon_pixels(icon: HICON, size: u32) -> Option<Picture> {
     })
 }
 
-pub(super) unsafe fn bitmap_pixels_min(bitmap: HBITMAP, min_size: u32) -> (Option<Picture>, bool) {
+fn lanczos3(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax < 1e-6 {
+        return 1.0;
+    }
+    if ax >= 3.0 {
+        return 0.0;
+    }
+    let px = std::f32::consts::PI * ax;
+    let p3 = px / 3.0;
+    (px.sin() / px) * (p3.sin() / p3)
+}
+
+pub(super) fn downscale_lanczos3(src: &Picture, dst_size: u32) -> Option<Picture> {
+    if src.width < dst_size || src.height < dst_size || dst_size == 0 {
+        return None;
+    }
+    if src.width == dst_size && src.height == dst_size {
+        return Some(src.clone());
+    }
+    let sw = src.width as usize;
+    let sh = src.height as usize;
+    let dw = dst_size as usize;
+    let dh = dst_size as usize;
+    let scale_x = sw as f32 / dw as f32;
+    let scale_y = sh as f32 / dh as f32;
+    let rad_x = 3.0 * scale_x.max(1.0);
+    let rad_y = 3.0 * scale_y.max(1.0);
+
+    let mut tmp = vec![0f32; dw * sh * 4];
+    for dx in 0..dw {
+        let center = (dx as f32 + 0.5) * scale_x - 0.5;
+        let left = (center - rad_x).floor().max(0.0) as usize;
+        let right = (center + rad_x).ceil().min((sw - 1) as f32) as usize;
+        let mut weights = Vec::with_capacity(right - left + 1);
+        let mut sum = 0.0f32;
+        for sx in left..=right {
+            let w = lanczos3((sx as f32 - center) / scale_x.max(1.0));
+            weights.push(w);
+            sum += w;
+        }
+        let inv = if sum.abs() > 1e-6 { 1.0 / sum } else { 1.0 };
+        for y in 0..sh {
+            let mut acc = [0.0f32; 4];
+            for (k, sx) in (left..=right).enumerate() {
+                let w = weights[k] * inv;
+                let off = (y * sw + sx) * 4;
+                acc[0] += src.rgba[off] as f32 * w;
+                acc[1] += src.rgba[off + 1] as f32 * w;
+                acc[2] += src.rgba[off + 2] as f32 * w;
+                acc[3] += src.rgba[off + 3] as f32 * w;
+            }
+            let out = (y * dw + dx) * 4;
+            tmp[out..out + 4].copy_from_slice(&acc);
+        }
+    }
+
+    let mut rgba = vec![0u8; dw * dh * 4];
+    for dy in 0..dh {
+        let center = (dy as f32 + 0.5) * scale_y - 0.5;
+        let top = (center - rad_y).floor().max(0.0) as usize;
+        let bottom = (center + rad_y).ceil().min((sh - 1) as f32) as usize;
+        let mut weights = Vec::with_capacity(bottom - top + 1);
+        let mut sum = 0.0f32;
+        for sy in top..=bottom {
+            let w = lanczos3((sy as f32 - center) / scale_y.max(1.0));
+            weights.push(w);
+            sum += w;
+        }
+        let inv = if sum.abs() > 1e-6 { 1.0 / sum } else { 1.0 };
+        for dx in 0..dw {
+            let mut acc = [0.0f32; 4];
+            for (k, sy) in (top..=bottom).enumerate() {
+                let w = weights[k] * inv;
+                let off = (sy * dw + dx) * 4;
+                acc[0] += tmp[off] * w;
+                acc[1] += tmp[off + 1] * w;
+                acc[2] += tmp[off + 2] * w;
+                acc[3] += tmp[off + 3] * w;
+            }
+            let a = acc[3].round().clamp(0.0, 255.0) as u8;
+            let r = acc[0].round().clamp(0.0, a as f32) as u8;
+            let g = acc[1].round().clamp(0.0, a as f32) as u8;
+            let b = acc[2].round().clamp(0.0, a as f32) as u8;
+            let out = (dy * dw + dx) * 4;
+            rgba[out] = r;
+            rgba[out + 1] = g;
+            rgba[out + 2] = b;
+            rgba[out + 3] = a;
+        }
+    }
+    Some(Picture {
+        width: dst_size,
+        height: dst_size,
+        rgba,
+    })
+}
+
+pub(super) unsafe fn bitmap_pixels_scaled(bitmap: HBITMAP, target_size: u32) -> Option<(Picture, u32, u32)> {
     let mut shape: BITMAP = zeroed();
     let read = GetObjectW(
         bitmap.into(),
@@ -472,12 +570,15 @@ pub(super) unsafe fn bitmap_pixels_min(bitmap: HBITMAP, min_size: u32) -> (Optio
     );
     let (width, height) = (shape.bmWidth, shape.bmHeight.abs());
     if read == 0 || width <= 0 || height <= 0 || width > 1024 || height > 1024 {
-        return (None, false);
+        return None;
     }
-    if (width as u32) < min_size || (height as u32) < min_size {
-        return (None, true);
+    let (w, h) = (width as u32, height as u32);
+    if w < target_size || h < target_size {
+        return None;
     }
-    (pixels(bitmap), false)
+    let raw = pixels(bitmap)?;
+    let scaled = downscale_lanczos3(&raw, target_size)?;
+    Some((scaled, w, h))
 }
 
 pub(super) fn menu_icon_pixels() -> u32 {
@@ -491,7 +592,8 @@ pub(super) fn menu_icon_pixels() -> u32 {
             if value > 0 { value } else { 96 }
         }
     };
-    (18.0 * text_scale() * (dpi as f32 / 96.0)).round().clamp(18.0, 96.0) as u32
+    let logical = (18.0 * text_scale()).round();
+    (logical * (dpi as f32 / 96.0)).round().clamp(18.0, 96.0) as u32
 }
 
 pub(super) fn shell_display_name(path: &str) -> Option<String> {
@@ -549,7 +651,55 @@ pub(super) fn expand_env_vars(raw: &str) -> String {
     out
 }
 
-pub(super) unsafe fn handler_icon(path: &str, index: i32, size: u32) -> Option<Picture> {
+unsafe fn icon_native_size(icon: HICON) -> Option<(u32, u32)> {
+    let mut info: ICONINFO = zeroed();
+    GetIconInfo(icon, &mut info).ok()?;
+    let mut dims = None;
+    if !info.hbmColor.is_invalid() {
+        let mut bm: BITMAP = zeroed();
+        if GetObjectW(
+            info.hbmColor.into(),
+            size_of::<BITMAP>() as i32,
+            Some(&mut bm as *mut BITMAP as *mut _),
+        ) != 0
+            && bm.bmWidth > 0
+            && bm.bmHeight != 0
+        {
+            dims = Some((bm.bmWidth as u32, bm.bmHeight.unsigned_abs()));
+        }
+        let _ = DeleteObject(info.hbmColor.into());
+    }
+    if !info.hbmMask.is_invalid() {
+        if dims.is_none() {
+            let mut bm: BITMAP = zeroed();
+            if GetObjectW(
+                info.hbmMask.into(),
+                size_of::<BITMAP>() as i32,
+                Some(&mut bm as *mut BITMAP as *mut _),
+            ) != 0
+                && bm.bmWidth > 0
+                && bm.bmHeight != 0
+            {
+                dims = Some((bm.bmWidth as u32, (bm.bmHeight.unsigned_abs() / 2).max(1)));
+            }
+        }
+        let _ = DeleteObject(info.hbmMask.into());
+    }
+    dims
+}
+
+pub(super) unsafe fn shell_item_icon_scaled(path: &str, target_size: u32) -> Option<(Picture, u32, u32)> {
+    let fetch = target_size.max(48);
+    let raw = picture(path, fetch, false)?;
+    let (w, h) = (raw.width, raw.height);
+    if w < target_size || h < target_size {
+        return None;
+    }
+    let scaled = downscale_lanczos3(&raw, target_size)?;
+    Some((scaled, w, h))
+}
+
+pub(super) unsafe fn handler_icon_detailed(path: &str, index: i32, size: u32) -> Option<(Picture, u32, u32)> {
     if path.is_empty() {
         return None;
     }
@@ -560,7 +710,7 @@ pub(super) unsafe fn handler_icon(path: &str, index: i32, size: u32) -> Option<P
         if SHLoadIndirectString(&HSTRING::from(path), &mut buffer, None).is_ok() {
             let resolved = text(&buffer);
             if !resolved.is_empty() {
-                if let Some(found) = handler_icon(&resolved, 0, size) {
+                if let Some(found) = handler_icon_detailed(&resolved, 0, size) {
                     return Some(found);
                 }
             }
@@ -574,50 +724,83 @@ pub(super) unsafe fn handler_icon(path: &str, index: i32, size: u32) -> Option<P
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
     if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp") {
-        if ext == "png" {
-            if let Some((w, h)) = png_dimensions(file_path) {
-                if w < size || h < size {
-                    return None;
-                }
-            }
+        if !file_path.is_file() {
+            return None;
         }
-        return file_path.is_file().then(|| picture(path, size, true)).flatten();
+        let native = if ext == "png" {
+            let (w, h) = png_dimensions(file_path)?;
+            if w < size || h < size {
+                return None;
+            }
+            w.max(h).min(256)
+        } else {
+            size.max(64)
+        };
+        let raw = picture(path, native, true)?;
+        let (w, h) = (raw.width, raw.height);
+        if w < size || h < size {
+            return None;
+        }
+        let scaled = downscale_lanczos3(&raw, size)?;
+        return Some((scaled, w, h));
     }
     let wide: Vec<u16> = path.encode_utf16().collect();
     if wide.len() < 260 {
         let mut fixed = [0u16; 260];
         fixed[..wide.len()].copy_from_slice(&wide);
-        let mut icons = [HICON::default()];
-        let extracted = PrivateExtractIconsW(
-            &fixed,
-            index,
-            size as i32,
-            size as i32,
-            Some(&mut icons),
-            None,
-            0,
-        );
-        if extracted > 0 && extracted != u32::MAX && !icons[0].is_invalid() {
-            let result = icon_pixels(icons[0], size);
-            let _ = DestroyIcon(icons[0]);
-            if result.is_some() {
-                return result;
+        for req in [48u32, 64, 32, 256] {
+            if req < size {
+                continue;
+            }
+            let mut icons = [HICON::default()];
+            let extracted = PrivateExtractIconsW(
+                &fixed,
+                index,
+                req as i32,
+                req as i32,
+                Some(&mut icons),
+                None,
+                0,
+            );
+            if extracted > 0 && extracted != u32::MAX && !icons[0].is_invalid() {
+                let dims = icon_native_size(icons[0]).unwrap_or((req, req));
+                let rendered = if dims.0 >= size && dims.1 >= size {
+                    icon_pixels(icons[0], dims.0.min(dims.1))
+                        .and_then(|raw| downscale_lanczos3(&raw, size).map(|p| (p, dims.0, dims.1)))
+                } else {
+                    None
+                };
+                let _ = DestroyIcon(icons[0]);
+                if rendered.is_some() {
+                    return rendered;
+                }
             }
         }
     }
+    let fetch = size.max(48);
     let mut icon = HICON::default();
-    let status = SHDefExtractIconW(&HSTRING::from(path), index, 0, Some(&mut icon), None, size);
+    let status = SHDefExtractIconW(&HSTRING::from(path), index, 0, Some(&mut icon), None, fetch);
     if status.is_ok() && !icon.is_invalid() {
-        let result = icon_pixels(icon, size);
+        let dims = icon_native_size(icon).unwrap_or((fetch, fetch));
+        let rendered = if dims.0 >= size && dims.1 >= size {
+            icon_pixels(icon, dims.0.min(dims.1))
+                .and_then(|raw| downscale_lanczos3(&raw, size).map(|p| (p, dims.0, dims.1)))
+        } else {
+            None
+        };
         let _ = DestroyIcon(icon);
-        if result.is_some() {
-            return result;
+        if rendered.is_some() {
+            return rendered;
         }
     }
-    if index == 0 && file_path.exists() {
-        return picture(path, size, false);
+    if index == 0 && ext != "dll" && file_path.exists() {
+        return shell_item_icon_scaled(path, size);
     }
     None
+}
+
+pub(super) unsafe fn handler_icon(path: &str, index: i32, size: u32) -> Option<Picture> {
+    handler_icon_detailed(path, index, size).map(|(pic, _, _)| pic)
 }
 
 unsafe fn data_object(paths: &[String]) -> Option<IDataObject> {
@@ -841,6 +1024,11 @@ fn setting(folder: PCWSTR, name: PCWSTR) -> Option<u32> {
 }
 
 pub fn text_scale() -> f32 {
+    if let Ok(raw) = std::env::var("LYNKO_TEXT") {
+        if let Ok(scale) = raw.parse::<f32>() {
+            return scale.clamp(1.0, 2.25);
+        }
+    }
     let percent = setting(w!("Software\\Microsoft\\Accessibility"), w!("TextScaleFactor"));
     percent.unwrap_or(100).clamp(100, 225) as f32 / 100.0
 }

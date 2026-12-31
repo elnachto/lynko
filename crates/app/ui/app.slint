@@ -1,5 +1,5 @@
 import { ScrollView, Slider, Palette } from "std-widgets.slint";
-import { Look, Nav, Say, Shape } from "look.slint";
+import { Look, Nav, Say, Shape, Tip } from "look.slint";
 import { Caption, Keys, NameBox, Reach, TabInfo, TabView, Glyph, Tool, Plain, Block, Blocks, Choice, Swatch, Segment, Heading, GroupTitle, ShortcutBadge } from "parts.slint";
 import "fonts/Figtree-400.ttf";
 import "fonts/Figtree-500.ttf";
@@ -21,7 +21,7 @@ export struct Shortcut { name: string, keys: [string] }
 export struct ToneInfo { name: string, tone: color }
 export struct ThemeInfo { name: string, icon: image }
 export struct AppEntry { name: string, icon: image, has-icon: bool }
-export struct ShellEntry { id: int, index: int, text: string, icon: image, has-icon: bool, no-placeholder: bool, enabled: bool, submenu: bool, separator: bool, pin-id: string, pinned: bool }
+export struct ShellEntry { id: int, index: int, text: string, icon: image, has-icon: bool, icon-plate: bool, builtin-shape: string, enabled: bool, submenu: bool, separator: bool, pin-id: string, pinned: bool }
 
 export component AppWindow inherits Window {
     in property <[TabInfo]> tabs;
@@ -265,6 +265,12 @@ export component AppWindow inherits Window {
     out property <float> sort-rest: sort-moving && Look.motion ? (1 - sort-part) * (1 - sort-part) * (1 - sort-part) : 0;
     changed sort-part => { if (root.sort-part >= 1) { root.sort-moving = false; } }
 
+    property <int> tip-seq: Tip.seq;
+    changed tip-seq => {
+        tip-timer.running = false;
+        if (Tip.pending != "") { tip-timer.running = true; }
+    }
+
     changed system-dark => { root.system-changed(); }
 
     title: "Lynko";
@@ -305,6 +311,7 @@ export component AppWindow inherits Window {
     }
 
     function close-menu() {
+        Tip.hide();
         root.open-with-shown = false;
         root.open-with-by-key = false;
         root.more-shown = false;
@@ -323,6 +330,7 @@ export component AppWindow inherits Window {
     }
 
     function open-menu(kind: int) {
+        Tip.hide();
         closer.running = false;
         root.closing = false;
         root.open-with-shown = false;
@@ -525,6 +533,18 @@ export component AppWindow inherits Window {
         triggered => { root.moving = false; self.running = false; }
     }
 
+    tip-timer := Timer {
+        interval: 500ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            if (Tip.pending != "") {
+                Tip.text = Tip.pending;
+                Tip.shown = true;
+            }
+        }
+    }
+
     keys := FocusScope {
         focus-gained(reason) => {
             if (reason == FocusReason.tab-navigation && root.menu == 0 && !root.at-home && root.selected < 0 && root.count > 0) { root.choose(0); }
@@ -532,6 +552,7 @@ export component AppWindow inherits Window {
         }
         key-pressed(event) => {
             patience.running = false;
+            if (event.text == Key.Escape) { Tip.hide(); }
             if (event.text == Key.Escape && root.help) { root.help = false; return accept; }
             if (event.text == Key.Escape && root.open-with-shown) { root.open-with-shown = false; root.open-with-by-key = false; return accept; }
             if (event.text == Key.Escape && root.shell-sub-index >= 0) { root.shell-sub-index = -1; root.shell-sub-by-key = false; return accept; }
@@ -631,7 +652,7 @@ export component AppWindow inherits Window {
                         }
                         Rectangle {
                             width: 38px;
-                            Tool { x: 4px; y: 1px; width: 30px; height: 30px; side: 17px; shape: Shape.plus; label: Say.t("New tab", "Pestaña nueva"); clicked => { root.new-tab(); } }
+                            Tool { x: 4px; y: 1px; width: 30px; height: 30px; side: 17px; shape: Shape.plus; label: Say.t("New tab (Ctrl+T)", "Pestaña nueva (Ctrl+T)"); clicked => { root.new-tab(); } }
                         }
                     }
                 }
@@ -653,10 +674,10 @@ export component AppWindow inherits Window {
                     padding-left: 12px;
                     padding-right: 12px;
                     spacing: 4px;
-                    Tool { shape: Shape.back; label: Say.t("Back", "Atrás"); enabled: root.can-back; clicked => { root.back(); } }
-                    Tool { shape: Shape.forward; label: Say.t("Forward", "Adelante"); enabled: root.can-forward; clicked => { root.forward(); } }
-                    Tool { shape: Shape.up; label: Say.t("Up", "Subir un nivel"); enabled: root.can-up; clicked => { root.up(); } }
-                    Tool { shape: Shape.reload; side: 18px; label: Say.t("Refresh", "Actualizar"); clicked => { root.refresh(); } }
+                    Tool { shape: Shape.back; label: Say.t("Back (Alt+←)", "Atrás (Alt+←)"); enabled: root.can-back; clicked => { root.back(); } }
+                    Tool { shape: Shape.forward; label: Say.t("Forward (Alt+→)", "Adelante (Alt+→)"); enabled: root.can-forward; clicked => { root.forward(); } }
+                    Tool { shape: Shape.up; label: Say.t("Up one level (Alt+↑)", "Subir un nivel (Alt+↑)"); enabled: root.can-up; clicked => { root.up(); } }
+                    Tool { shape: Shape.reload; side: 18px; label: Say.t("Refresh (F5)", "Actualizar (F5)"); clicked => { root.refresh(); } }
                     Rectangle {
                         border-radius: 9px;
                         background: Look.window;
@@ -736,7 +757,7 @@ export component AppWindow inherits Window {
                             edited => { root.filtered(self.text); }
                             accepted => { if (root.mode == 0 && self.text != "") { root.search-all(true); } else { keys.focus(); root.step(0, false); } }
                         }
-                        if root.filter != "": Tool { x: parent.width - 33px; width: 28px; height: 28px; side: 14px; shape: Shape.close; label: Say.t("Clear", "Limpiar"); clicked => { root.filter = ""; root.filtered(""); keys.focus(); } }
+                        if root.filter != "": Tool { x: parent.width - 33px; width: 28px; height: 28px; side: 14px; shape: Shape.close; label: Say.t("Clear (Esc)", "Limpiar (Esc)"); clicked => { root.filter = ""; root.filtered(""); keys.focus(); } }
                     }
                 }
             }
@@ -755,12 +776,12 @@ export component AppWindow inherits Window {
                         Tool { x: 0px; visible: parent.restoring; shape: Shape.undo; text: Say.t("Restore", "Restaurar"); enabled: parent.restoring && root.can-restore; clicked => { root.restore(); } }
                     }
                     Rectangle { width: 9px; Rectangle { width: 1px; height: 20px; background: Look.line; } }
-                    Tool { shape: Shape.cut; label: Say.t("Cut", "Cortar"); enabled: root.marked > 0 && root.mode != 1; clicked => { root.cut(); } }
-                    Tool { shape: Shape.copy; label: Say.t("Copy", "Copiar"); enabled: root.marked > 0 && root.mode != 1; clicked => { root.copy(); } }
-                    Tool { shape: Shape.paste; label: Say.t("Paste", "Pegar"); enabled: root.can-paste && root.plain-folder; clicked => { root.paste(); } }
-                    Tool { shape: Shape.rename; label: Say.t("Rename", "Cambiar nombre"); enabled: root.marked == 1 && root.mode != 1; clicked => { root.rename(); } }
-                    Tool { shape: Shape.trash; label: Say.t("Delete", "Eliminar"); enabled: root.marked > 0 && root.mode != 1; clicked => { root.delete(false); } }
-                    Tool { shape: Shape.undo; label: root.undo-name; enabled: root.can-undo; clicked => { root.undo(); } }
+                    Tool { shape: Shape.cut; label: Say.t("Cut (Ctrl+X)", "Cortar (Ctrl+X)"); enabled: root.marked > 0 && root.mode != 1; clicked => { root.cut(); } }
+                    Tool { shape: Shape.copy; label: Say.t("Copy (Ctrl+C)", "Copiar (Ctrl+C)"); enabled: root.marked > 0 && root.mode != 1; clicked => { root.copy(); } }
+                    Tool { shape: Shape.paste; label: Say.t("Paste (Ctrl+V)", "Pegar (Ctrl+V)"); enabled: root.can-paste && root.plain-folder; clicked => { root.paste(); } }
+                    Tool { shape: Shape.rename; label: Say.t("Rename (F2)", "Cambiar nombre (F2)"); enabled: root.marked == 1 && root.mode != 1; clicked => { root.rename(); } }
+                    Tool { shape: Shape.trash; label: Say.t("Delete (Del)", "Eliminar (Supr)"); enabled: root.marked > 0 && root.mode != 1; clicked => { root.delete(false); } }
+                    Tool { shape: Shape.undo; label: root.undo-name + " (Ctrl+Z)"; enabled: root.can-undo; clicked => { root.undo(); } }
                     Rectangle { width: 9px; Rectangle { width: 1px; height: 20px; background: Look.line; } }
                     sort-tool := Tool { shape: Shape.sort; text: Say.t("Sort", "Ordenar"); menu: true; enabled: !root.at-home; on: root.menu == 1 && !root.closing; clicked => { root.open-menu(1); } }
                     view-tool := Tool { shape: Shape.grid; text: Say.t("View", "Ver"); menu: true; enabled: root.plain-folder; on: root.menu == 2 && !root.closing; clicked => { root.open-menu(2); } }
@@ -1469,11 +1490,11 @@ export component AppWindow inherits Window {
                             alignment: space-between;
                             padding-left: 4px;
                             padding-right: 4px;
-                            Tool { shape: Shape.cut; stops: false; label: Say.t("Cut", "Cortar"); clicked => { root.close-menu(); root.cut(); } }
-                            Tool { shape: Shape.copy; stops: false; label: Say.t("Copy", "Copiar"); clicked => { root.close-menu(); root.copy(); } }
-                            Tool { shape: Shape.paste; stops: false; label: Say.t("Paste", "Pegar"); enabled: root.can-paste && root.plain-folder; clicked => { root.close-menu(); root.paste(); } }
-                            Tool { shape: Shape.rename; stops: false; label: Say.t("Rename", "Cambiar nombre"); enabled: root.marked == 1; clicked => { root.close-menu(); root.rename(); } }
-                            Tool { shape: Shape.trash; stops: false; label: Say.t("Delete", "Eliminar"); clicked => { root.close-menu(); root.delete(false); } }
+                            Tool { shape: Shape.cut; stops: false; label: Say.t("Cut (Ctrl+X)", "Cortar (Ctrl+X)"); clicked => { root.close-menu(); root.cut(); } }
+                            Tool { shape: Shape.copy; stops: false; label: Say.t("Copy (Ctrl+C)", "Copiar (Ctrl+C)"); clicked => { root.close-menu(); root.copy(); } }
+                            Tool { shape: Shape.paste; stops: false; label: Say.t("Paste (Ctrl+V)", "Pegar (Ctrl+V)"); enabled: root.can-paste && root.plain-folder; clicked => { root.close-menu(); root.paste(); } }
+                            Tool { shape: Shape.rename; stops: false; label: Say.t("Rename (F2)", "Cambiar nombre (F2)"); enabled: root.marked == 1; clicked => { root.close-menu(); root.rename(); } }
+                            Tool { shape: Shape.trash; stops: false; label: Say.t("Delete (Del)", "Eliminar (Supr)"); clicked => { root.close-menu(); root.delete(false); } }
                         }
                         Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
                         Choice { text: Say.t("Open", "Abrir"); shape: Shape.open; key: "Enter"; first: true; by-key: root.menu-by-key; hovered => { root.open-with-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.open(root.selected); } }
@@ -1516,8 +1537,9 @@ export component AppWindow inherits Window {
                                 text: entry.text;
                                 icon: entry.icon;
                                 has-icon: entry.has-icon;
+                                icon-plate: entry.icon-plate;
                                 icon-slot: true;
-                                shape: entry.has-icon || entry.no-placeholder ? "" : Shape.action;
+                                shape: entry.has-icon ? "" : Shape.builtin(entry.builtin-shape);
                                 enabled: entry.enabled;
                                 submenu: entry.submenu;
                                 pinnable: entry.pin-id != "";
@@ -1595,8 +1617,9 @@ export component AppWindow inherits Window {
                                     text: entry.text;
                                     icon: entry.icon;
                                     has-icon: entry.has-icon;
+                                    icon-plate: entry.icon-plate;
                                     icon-slot: true;
-                                    shape: entry.has-icon || entry.no-placeholder ? "" : Shape.action;
+                                    shape: entry.has-icon ? "" : Shape.builtin(entry.builtin-shape);
                                     enabled: entry.enabled;
                                     submenu: entry.submenu;
                                     pinnable: entry.pin-id != "";
@@ -1727,8 +1750,9 @@ export component AppWindow inherits Window {
                             text: entry.text;
                             icon: entry.icon;
                             has-icon: entry.has-icon;
+                            icon-plate: entry.icon-plate;
                             icon-slot: true;
-                            shape: entry.has-icon || entry.no-placeholder ? "" : Shape.action;
+                            shape: entry.has-icon ? "" : Shape.builtin(entry.builtin-shape);
                             enabled: entry.enabled;
                             submenu: entry.submenu;
                             pinnable: entry.pin-id != "";
@@ -1812,8 +1836,9 @@ export component AppWindow inherits Window {
                             text: entry.text;
                             icon: entry.icon;
                             has-icon: entry.has-icon;
+                            icon-plate: entry.icon-plate;
                             icon-slot: true;
-                            shape: entry.has-icon || entry.no-placeholder ? "" : Shape.action;
+                            shape: entry.has-icon ? "" : Shape.builtin(entry.builtin-shape);
                             enabled: entry.enabled;
                             first: i == 0;
                             by-key: root.shell-sub-by-key;
@@ -1821,6 +1846,32 @@ export component AppWindow inherits Window {
                             clicked => { root.invoke-shell(entry.id); root.close-menu(); }
                         }
                     }
+                }
+            }
+        }
+
+        if Tip.shown && Tip.text != "": Rectangle {
+            width: tip-box.preferred-width;
+            height: tip-box.preferred-height;
+            x: clamp(Tip.x + (Tip.w - self.width) / 2, 8px, max(8px, root.width - self.width - 8px));
+            y: Tip.y + Tip.h + 6px + self.height <= root.height - 8px ? Tip.y + Tip.h + 6px : max(8px, Tip.y - self.height - 6px);
+            border-radius: 7px;
+            border-width: 1px;
+            border-color: Look.line;
+            background: Look.menu;
+            drop-shadow-blur: 14px;
+            drop-shadow-offset-y: 4px;
+            drop-shadow-color: #000000.with-alpha(0.2);
+            tip-box := HorizontalLayout {
+                padding-left: 9px;
+                padding-right: 9px;
+                padding-top: 5px;
+                padding-bottom: 5px;
+                Text {
+                    text: Tip.text;
+                    color: Look.ink;
+                    font-size: Look.small;
+                    vertical-alignment: center;
                 }
             }
         }

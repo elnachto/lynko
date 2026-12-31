@@ -1,4 +1,4 @@
-import { Look, Nav, Say, Shape } from "look.slint";
+import { Look, Nav, Say, Shape, Tip } from "look.slint";
 
 export struct TabInfo { id: int, name: string, icon: image, active: bool, fresh: bool, closing: bool }
 
@@ -56,7 +56,18 @@ export component Tool inherits Rectangle {
         if root.text != "": Text { text: root.text; color: root.shade; font-weight: 600; vertical-alignment: center; }
         if root.menu: VerticalLayout { alignment: center; Glyph { side: 13px; stroke: root.shade; commands: "M6 8l4 4 4-4"; } }
     }
-    touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+    touch := TouchArea {
+        clicked => { Tip.hide(); if (root.enabled) { root.clicked(); } }
+        changed has-hover => {
+            if (root.text == "" && root.label != "") {
+                if (self.has-hover) {
+                    Tip.arm(root.label, root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+                } else {
+                    Tip.hide();
+                }
+            }
+        }
+    }
     if root.stops: Reach { enabled: root.enabled; chosen => { root.clicked(); } }
 }
 
@@ -81,7 +92,18 @@ export component Plain inherits Rectangle {
         alignment: center;
         Text { text: root.text; color: root.strong ? Look.pane : Look.ink; font-weight: 600; vertical-alignment: center; }
     }
-    touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+    touch := TouchArea {
+        clicked => { Tip.hide(); if (root.enabled) { root.clicked(); } }
+        changed has-hover => {
+            if (root.text == "" && root.label != "") {
+                if (self.has-hover) {
+                    Tip.arm(root.label, root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+                } else {
+                    Tip.hide();
+                }
+            }
+        }
+    }
     Reach { enabled: root.enabled; chosen => { root.clicked(); } }
 }
 
@@ -115,6 +137,7 @@ export component Choice inherits Rectangle {
     in property <string> shape;
     in property <image> icon;
     in property <bool> has-icon;
+    in property <bool> icon-plate;
     in property <bool> icon-slot;
     in property <string> key;
     in property <bool> checked;
@@ -145,53 +168,53 @@ export component Choice inherits Rectangle {
     accessible-checked: root.checkable && root.checked;
     accessible-action-default => { root.clicked(); }
     if checkable && checked: Glyph { x: 11px; side: 17px; commands: "M4.5 10.5l3.5 3.5 7.5-8"; }
-    if has-icon: Image { x: root.checkable ? 40px : 12px; width: root.icon-side; height: root.icon-side; source: root.icon; image-fit: contain; opacity: root.enabled ? 1 : 0.45; }
+    if has-icon && icon-plate: Rectangle {
+        x: (root.checkable ? 40px : 12px) - 3px;
+        y: (parent.height - self.height) / 2;
+        width: root.icon-side + 6px;
+        height: root.icon-side + 6px;
+        border-radius: 5px;
+        background: Look.dark ? Look.ink.mix(Look.menu, 0.72) : Look.ink.mix(Look.menu, 0.65);
+    }
+    if has-icon: Image { x: root.checkable ? 40px : 12px; width: root.icon-side; height: root.icon-side; source: root.icon; image-fit: fill; opacity: root.enabled ? 1 : 0.45; }
     if !has-icon && shape != "": Glyph { x: root.checkable ? 40px : 12px; side: 18px; stroke: root.shade; commands: root.shape; }
     Text { x: root.lead; width: max(0px, parent.width - root.lead - root.right-reserve); text: root.text; color: root.shade; overflow: elide; }
     if root.key != "": Text { x: parent.width - self.width - 12px; text: root.key; color: root.enabled ? Look.muted : root.shade; font-size: Look.small; }
     if root.submenu: Glyph { x: parent.width - 24px; side: 13px; stroke: root.enabled ? Look.muted : root.shade; commands: Shape.forward; }
     touch := TouchArea {
         enabled: root.enabled;
-        clicked => { root.clicked(); }
+        clicked => { Tip.hide(); root.clicked(); }
         changed has-hover => { if (self.has-hover && root.enabled) { root.hovered(); } }
     }
-    if root.pinnable && pin-touch.has-hover: Rectangle {
-        x: max(4px, root.pin-x - self.width - 4px);
-        y: (parent.height - self.height) / 2;
-        width: pin-tip.preferred-width + 12px;
-        height: 22px * Look.scale;
-        border-radius: 6px;
-        border-width: 1px;
-        border-color: Look.line;
-        background: Look.menu;
-        pin-tip := Text {
-            text: root.pinned ? Say.t("Move to More (P)", "Mover a Más (P)") : Say.t("Pin (P)", "Fijar (P)");
-            color: Look.ink;
-            font-size: Look.small;
-            vertical-alignment: center;
-            horizontal-alignment: center;
-        }
-    }
-    Rectangle {
+    pin-btn := Rectangle {
         x: root.pin-x;
         y: (parent.height - self.height) / 2;
         width: 24px;
         height: 24px;
         visible: root.show-pin;
         border-radius: 6px;
-        background: pin-touch.has-hover ? Look.selected : transparent;
+        border-width: pin-touch.has-hover ? 1px : 0px;
+        border-color: Look.accent.with-alpha(0.4);
+        background: pin-touch.has-hover ? Look.selected : Look.nav.with-alpha(0.8);
         animate background { duration: Look.quick; }
         accessible-role: button;
         accessible-label: root.pinned ? Say.t("Move to More options (P)", "Mover a Más opciones (P)") : Say.t("Pin to main menu (P)", "Fijar en el menú principal (P)");
-        accessible-action-default => { root.toggle-pin(); }
+        accessible-action-default => { Tip.hide(); root.toggle-pin(); }
         Glyph {
             side: 14px;
-            stroke: pin-touch.has-hover ? Look.accent : Look.muted;
+            stroke: pin-touch.has-hover ? Look.accent : Look.ink;
             commands: root.pinned ? Shape.unpin : Shape.pin;
         }
         pin-touch := TouchArea {
             enabled: root.pinnable;
-            clicked => { root.toggle-pin(); }
+            clicked => { Tip.hide(); root.toggle-pin(); }
+            changed has-hover => {
+                if (self.has-hover && root.pinnable) {
+                    Tip.arm(pin-btn.accessible-label, pin-btn.absolute-position.x, pin-btn.absolute-position.y, pin-btn.width, pin-btn.height);
+                } else {
+                    Tip.hide();
+                }
+            }
         }
     }
     reach := FocusScope {
@@ -237,7 +260,18 @@ export component Swatch inherits Rectangle {
             animate width { duration: Look.quick; }
         }
     }
-    TouchArea { clicked => { root.clicked(); } }
+    TouchArea {
+        clicked => { Tip.hide(); root.clicked(); }
+        changed has-hover => {
+            if (root.label != "") {
+                if (self.has-hover) {
+                    Tip.arm(root.label, root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+                } else {
+                    Tip.hide();
+                }
+            }
+        }
+    }
     Reach { radius: root.side / 2; chosen => { root.clicked(); } }
 }
 
@@ -295,7 +329,18 @@ export component Caption inherits Rectangle {
     accessible-label: label;
     accessible-action-default => { root.clicked(); }
     Glyph { side: 16px; stroke-width: 1.1px; stroke: root.danger && touch.has-hover ? white : Look.ink; commands: root.shape; }
-    touch := TouchArea { clicked => { root.clicked(); } }
+    touch := TouchArea {
+        clicked => { Tip.hide(); root.clicked(); }
+        changed has-hover => {
+            if (root.label != "") {
+                if (self.has-hover) {
+                    Tip.arm(root.label, root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+                } else {
+                    Tip.hide();
+                }
+            }
+        }
+    }
 }
 
 export component TabView inherits Rectangle {
@@ -344,7 +389,7 @@ export component TabView inherits Rectangle {
         }
         Image { x: 12px; width: 17px; height: 17px; source: root.info.icon; }
         Text { x: 38px; width: parent.width - 72px; text: root.info.name; color: Look.ink; font-weight: 600; overflow: elide; }
-        Tool { x: parent.width - 31px; width: 25px; height: 25px; side: 13px; shape: Shape.close; stops: false; label: Say.t("Close tab", "Cerrar pestaña"); clicked => { root.closed(); } }
+        Tool { x: parent.width - 31px; width: 25px; height: 25px; side: 13px; shape: Shape.close; stops: false; label: Say.t("Close tab (Ctrl+W)", "Cerrar pestaña (Ctrl+W)"); clicked => { root.closed(); } }
         Reach { enabled: !root.closing; chosen => { root.picked(); } }
     }
 }

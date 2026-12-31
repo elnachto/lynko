@@ -56,12 +56,12 @@ pub struct ShellItem {
     pub index: u32,
     pub text: String,
     pub icon: Option<Picture>,
+    pub builtin_shape: String,
     pub enabled: bool,
     pub submenu: bool,
     pub separator: bool,
     pub modern: bool,
     pub pin_id: String,
-    pub blurry_omitted: bool,
 }
 
 pub enum ShellMenuEvent {

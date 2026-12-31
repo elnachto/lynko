@@ -268,6 +268,47 @@ fn to_image(picture: Picture) -> Image {
     ))
 }
 
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance(r: f32, g: f32, b: f32) -> f32 {
+    0.2126 * srgb_to_linear(r) + 0.7152 * srgb_to_linear(g) + 0.0722 * srgb_to_linear(b)
+}
+
+fn needs_icon_plate(picture: &Picture, menu_bg: Color) -> bool {
+    let bg_l = relative_luminance(
+        menu_bg.red() as f32 / 255.0,
+        menu_bg.green() as f32 / 255.0,
+        menu_bg.blue() as f32 / 255.0,
+    );
+    let mut weighted_cr = 0.0f32;
+    let mut total_w = 0.0f32;
+    for px in picture.rgba.chunks_exact(4) {
+        let a = px[3];
+        if a < 24 {
+            continue;
+        }
+        let af = a as f32;
+        let ur = (px[0] as f32 / af).min(1.0);
+        let ug = (px[1] as f32 / af).min(1.0);
+        let ub = (px[2] as f32 / af).min(1.0);
+        let px_l = relative_luminance(ur, ug, ub);
+        let cr = (px_l.max(bg_l) + 0.05) / (px_l.min(bg_l) + 0.05);
+        let w = af / 255.0;
+        weighted_cr += cr * w;
+        total_w += w;
+    }
+    if total_w <= 0.0 {
+        return false;
+    }
+    (weighted_cr / total_w) < 2.2
+}
+
 fn partition_shell_items(
     items: &[system::ShellItem],
     pins: &BTreeMap<String, bool>,
@@ -1055,10 +1096,10 @@ impl Explorer {
         }
     }
 
-    fn shell_entry(item: &system::ShellItem, pinned: bool) -> ShellEntry {
-        let (has_icon, icon) = match &item.icon {
-            Some(picture) => (true, to_image(picture.clone())),
-            None => (false, Image::default()),
+    fn shell_entry(item: &system::ShellItem, pinned: bool, menu_bg: Color) -> ShellEntry {
+        let (has_icon, icon, icon_plate) = match &item.icon {
+            Some(picture) => (true, to_image(picture.clone()), needs_icon_plate(picture, menu_bg)),
+            None => (false, Image::default(), false),
         };
         ShellEntry {
             id: item.id as i32,
@@ -1066,7 +1107,8 @@ impl Explorer {
             text: item.text.as_str().into(),
             icon,
             has_icon,
-            no_placeholder: item.blurry_omitted,
+            icon_plate,
+            builtin_shape: item.builtin_shape.as_str().into(),
             enabled: item.enabled,
             submenu: item.submenu,
             separator: item.separator,
@@ -1075,22 +1117,23 @@ impl Explorer {
         }
     }
 
-    fn shell_entries(items: &[system::ShellItem]) -> Vec<ShellEntry> {
-        items.iter().map(|item| Self::shell_entry(item, false)).collect()
+    fn shell_entries(items: &[system::ShellItem], menu_bg: Color) -> Vec<ShellEntry> {
+        items.iter().map(|item| Self::shell_entry(item, false, menu_bg)).collect()
     }
 
     fn apply_shell_items(&self) {
         let Some(window) = self.window.upgrade() else { return };
+        let menu_bg = window.global::<Look>().get_menu();
         let items = self.shell_raw_items.borrow();
         let pins = &self.settings.borrow().menu_pins;
         let (main_idx, more_idx) = partition_shell_items(&items, pins);
         let main_entries: Vec<ShellEntry> = main_idx
             .into_iter()
-            .map(|i| Self::shell_entry(&items[i], true))
+            .map(|i| Self::shell_entry(&items[i], true, menu_bg))
             .collect();
         let more_entries: Vec<ShellEntry> = more_idx
             .into_iter()
-            .map(|i| Self::shell_entry(&items[i], false))
+            .map(|i| Self::shell_entry(&items[i], false, menu_bg))
             .collect();
         window.set_shell_items(model(main_entries));
         window.set_more_items(model(more_entries));
@@ -1156,9 +1199,9 @@ impl Explorer {
                 if turn != self.shell_turn.get() {
                     return;
                 }
-                let entries = Self::shell_entries(&items);
-                self.shell_sub_cache.borrow_mut().insert(index, entries.clone());
                 let Some(window) = self.window.upgrade() else { return };
+                let entries = Self::shell_entries(&items, window.global::<Look>().get_menu());
+                self.shell_sub_cache.borrow_mut().insert(index, entries.clone());
                 if window.get_menu() == 3 && window.get_shell_sub_index() == index as i32 {
                     window.set_shell_sub_items(model(entries));
                 }
@@ -2213,6 +2256,9 @@ impl Explorer {
         }
         self.items.notify.reset();
         self.show_facts();
+        if window.get_menu() == 3 && !self.shell_raw_items.borrow().is_empty() {
+            self.apply_shell_items();
+        }
     }
 
     fn save(&self) {
@@ -3545,12 +3591,12 @@ mod tests {
             index: 0,
             text: text.to_string(),
             icon: None,
+            builtin_shape: String::new(),
             enabled: true,
             submenu: false,
             separator: false,
             modern,
             pin_id: pin_id.to_string(),
-            blurry_omitted: false,
         };
         let items = vec![
             item(1, "ModernA", true, "pkg:a_1:cmd1"),
@@ -3569,6 +3615,23 @@ mod tests {
         let (main2, more2) = partition_shell_items(&items, &pins);
         assert_eq!(main2, vec![0, 2]);
         assert_eq!(more2, vec![1, 3]);
+    }
+
+    #[test]
+    fn contrast_plate_triggers_only_for_low_contrast_icons() {
+        let solid = |r: u8, g: u8, b: u8| Picture {
+            width: 4,
+            height: 4,
+            rgba: [r, g, b, 255].repeat(16),
+        };
+        let white_bg = Color::from_rgb_u8(255, 255, 255);
+        let dark_bg = Color::from_rgb_u8(42, 54, 48);
+        assert!(needs_icon_plate(&solid(245, 245, 245), white_bg));
+        assert!(!needs_icon_plate(&solid(20, 20, 20), white_bg));
+        assert!(needs_icon_plate(&solid(20, 20, 20), dark_bg));
+        assert!(!needs_icon_plate(&solid(245, 245, 245), dark_bg));
+        assert!(!needs_icon_plate(&solid(30, 120, 220), white_bg));
+        assert!(!needs_icon_plate(&solid(30, 120, 220), dark_bg));
     }
 
     #[cfg(windows)]

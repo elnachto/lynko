@@ -1,6 +1,7 @@
 use super::windows::{
-    bitmap_pixels_min, dark, expand_env_vars, finish_messages, handler_icon, menu_icon_pixels,
-    picture, png_dimensions, reg_enum_subkeys, reg_key_exists, reg_string, shell_display_name,
+    bitmap_pixels_scaled, dark, expand_env_vars, finish_messages, handler_icon_detailed,
+    menu_icon_pixels, png_dimensions, reg_enum_subkeys, reg_key_exists, reg_string,
+    shell_display_name, shell_item_icon_scaled,
 };
 use super::{MenuOutcome, Picture, ShellItem, ShellMenuEvent};
 use serde::{Deserialize, Serialize};
@@ -14,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{implement, w, Interface, IUnknown, BOOL, GUID, HSTRING, PCSTR, PCWSTR, PSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Com::{
     CLSIDFromString, CoCreateInstance, CoFreeUnusedLibrariesEx, CoTaskMemFree, IDataObject,
@@ -33,17 +34,28 @@ use windows::Win32::UI::Shell::{
     ILFindLastID, SHCreateDefaultContextMenu, SHCreateShellItemArrayFromIDLists,
     SHGetDesktopFolder, SHParseDisplayName, SHSetInstanceExplorer, CMF_EXPLORE, CMF_EXTENDEDVERBS,
     CMF_NORMAL, CMIC_MASK_PTINVOKE, CMIC_MASK_SHIFT_DOWN, CMINVOKECOMMANDINFO,
-    CMINVOKECOMMANDINFOEX, DEFCONTEXTMENU, ECF_HASSUBCOMMANDS, ECS_DISABLED, ECS_HIDDEN, GCS_VERBW,
+    CMINVOKECOMMANDINFOEX, DEFCONTEXTMENU, ECF_HASSUBCOMMANDS, ECS_DISABLED, ECS_HIDDEN, GCS_VERBA,
+    GCS_VERBW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, EnumWindows, GetMenuItemCount, GetMenuItemInfoW, GetSubMenu, GetWindowLongPtrW,
-    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, RegisterClassW, SetForegroundWindow,
-    SetProcessDPIAware, SetWindowLongPtrW, TrackPopupMenuEx, GWLP_USERDATA, HMENU, MENUITEMINFOW,
-    MFS_DISABLED, MFT_SEPARATOR, MIIM_BITMAP, MIIM_CHECKMARKS, MIIM_FTYPE, MIIM_ID, MIIM_STATE,
-    MIIM_STRING, MIIM_SUBMENU, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DRAWITEM,
-    WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetWindowThreadProcessId, IsWindowVisible, LoadStringW, PostMessageW, RegisterClassW,
+    SetForegroundWindow, SetProcessDPIAware, SetWindowLongPtrW, TrackPopupMenuEx, GWLP_USERDATA,
+    HMENU, MENUITEMINFOW, MFS_DISABLED, MFT_SEPARATOR, MIIM_BITMAP, MIIM_CHECKMARKS, MIIM_FTYPE,
+    MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryExW(name: PCWSTR, file: HANDLE, flags: u32) -> HINSTANCE;
+    fn FreeLibrary(module: HINSTANCE) -> BOOL;
+}
+
+const LOAD_LIBRARY_AS_DATAFILE: u32 = 0x0000_0002;
+const LOAD_LIBRARY_AS_IMAGE_RESOURCE: u32 = 0x0000_0020;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CMIC_MASK_UNICODE: u32 = 0x0000_4000;
@@ -140,6 +152,9 @@ struct MenuCommand {
 struct WireIcon {
     w: u32,
     h: u32,
+    src_w: u32,
+    src_h: u32,
+    source: String,
     data: String,
 }
 
@@ -149,12 +164,12 @@ struct WireItem {
     index: u32,
     text: String,
     icon: Option<WireIcon>,
+    builtin_shape: String,
     enabled: bool,
     submenu: bool,
     separator: bool,
     modern: bool,
     pin_id: String,
-    blurry_omitted: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -237,12 +252,12 @@ fn from_wire(items: Vec<WireItem>) -> Vec<ShellItem> {
                 index: item.index,
                 text: item.text,
                 icon,
+                builtin_shape: item.builtin_shape,
                 enabled: item.enabled,
                 submenu: item.submenu,
                 separator: item.separator,
                 modern: item.modern,
                 pin_id: item.pin_id,
-                blurry_omitted: item.blurry_omitted,
             }
         })
         .collect()
@@ -1358,7 +1373,21 @@ fn parse_qualifier_number(qualifiers: &str, prefix: &str) -> Option<u32> {
     digits.parse::<u32>().ok()
 }
 
-unsafe fn find_logo_variant(base: &Path, rel: &str, nominal: u32, icon_size: u32, is_dark: bool) -> Option<Picture> {
+#[derive(Clone)]
+struct ResolvedIcon {
+    pic: Picture,
+    src_w: u32,
+    src_h: u32,
+    source: &'static str,
+}
+
+unsafe fn find_logo_variant(
+    base: &Path,
+    rel: &str,
+    nominal: u32,
+    icon_size: u32,
+    is_dark: bool,
+) -> Option<ResolvedIcon> {
     let normalized = rel.replace('/', "\\");
     let full = base.join(&normalized);
     let parent = full.parent()?;
@@ -1366,7 +1395,7 @@ unsafe fn find_logo_variant(base: &Path, rel: &str, nominal: u32, icon_size: u32
     let ext = full.extension()?.to_str()?.to_ascii_lowercase();
     let Ok(entries) = std::fs::read_dir(parent) else { return None };
 
-    let mut best: Option<(u8, u8, u32, PathBuf)> = None;
+    let mut best: Option<(u8, u8, u8, u32, PathBuf)> = None;
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_file() {
@@ -1410,39 +1439,69 @@ unsafe fn find_logo_variant(base: &Path, rel: &str, nominal: u32, icon_size: u32
         if actual_px < icon_size {
             continue;
         }
-        let key = (contrast_penalty, plate_rank, actual_px);
-        if best.as_ref().is_none_or(|b| key < (b.0, b.1, b.2)) {
-            best = Some((key.0, key.1, key.2, path));
+        let size_tier = if actual_px == icon_size {
+            0u8
+        } else if actual_px >= icon_size.saturating_mul(2) {
+            1u8
+        } else {
+            2u8
+        };
+        let key = (contrast_penalty, plate_rank, size_tier, actual_px);
+        if best.as_ref().is_none_or(|b| key < (b.0, b.1, b.2, b.3)) {
+            best = Some((key.0, key.1, key.2, key.3, path));
         }
     }
-    let (_, _, _, chosen) = best?;
-    handler_icon(&chosen.to_string_lossy(), 0, icon_size)
+    let (_, _, _, _, chosen) = best?;
+    let (pic, src_w, src_h) = handler_icon_detailed(&chosen.to_string_lossy(), 0, icon_size)?;
+    Some(ResolvedIcon {
+        pic,
+        src_w,
+        src_h,
+        source: "package-logo",
+    })
 }
 
-unsafe fn package_logo_icon(pkg: &PackageInfo, icon_size: u32, is_dark: bool) -> Option<Picture> {
-    let mut bases: Vec<&Path> = Vec::new();
+unsafe fn package_logo_icon(pkg: &PackageInfo, icon_size: u32, is_dark: bool) -> Option<ResolvedIcon> {
+    let mut bases: Vec<PathBuf> = Vec::new();
     if !pkg.install_dir.as_os_str().is_empty() {
-        bases.push(&pkg.install_dir);
+        bases.push(pkg.install_dir.clone());
     }
     if !pkg.package_root.as_os_str().is_empty() && pkg.package_root != pkg.install_dir {
-        bases.push(&pkg.package_root);
+        bases.push(pkg.package_root.clone());
+        if let Ok(entries) = std::fs::read_dir(&pkg.package_root) {
+            let mut subdirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            subdirs.sort();
+            subdirs.reverse();
+            for sub in subdirs.into_iter().take(6) {
+                bases.push(sub);
+            }
+        }
     }
     if let Some(parent) = pkg.package_root.parent() {
         if parent != pkg.install_dir && parent != pkg.package_root {
-            bases.push(parent);
+            bases.push(parent.to_path_buf());
         }
     }
     for (logo, nominal) in &pkg.logos {
         for base in &bases {
-            if let Some(pic) = find_logo_variant(base, logo, *nominal, icon_size, is_dark) {
-                return Some(pic);
+            if let Some(icon) = find_logo_variant(base, logo, *nominal, icon_size, is_dark) {
+                return Some(icon);
             }
         }
     }
     None
 }
 
-unsafe fn resolve_package_icon_spec(pkg: &PackageInfo, raw: &str, icon_size: u32) -> Option<Picture> {
+unsafe fn resolve_package_icon_spec(
+    pkg: &PackageInfo,
+    raw: &str,
+    icon_size: u32,
+    source: &'static str,
+) -> Option<ResolvedIcon> {
     let (spec_path, index) = parse_icon_spec(raw);
     if spec_path.is_empty() {
         return None;
@@ -1450,16 +1509,18 @@ unsafe fn resolve_package_icon_spec(pkg: &PackageInfo, raw: &str, icon_size: u32
     let expanded = expand_env_vars(&spec_path);
     let trimmed = expanded.trim().trim_matches('"');
     if trimmed.starts_with('@') || Path::new(trimmed).is_absolute() {
-        if let Some(pic) = handler_icon(trimmed, index, icon_size) {
-            return Some(pic);
+        if let Some((pic, src_w, src_h)) = handler_icon_detailed(trimmed, index, icon_size) {
+            return Some(ResolvedIcon { pic, src_w, src_h, source });
         }
     }
     for base in [&pkg.package_root, &pkg.install_dir] {
         if !base.as_os_str().is_empty() {
             let candidate = base.join(trimmed.replace('/', "\\"));
             if candidate.exists() {
-                if let Some(pic) = handler_icon(&candidate.to_string_lossy(), index, icon_size) {
-                    return Some(pic);
+                if let Some((pic, src_w, src_h)) =
+                    handler_icon_detailed(&candidate.to_string_lossy(), index, icon_size)
+                {
+                    return Some(ResolvedIcon { pic, src_w, src_h, source });
                 }
             }
         }
@@ -1467,24 +1528,24 @@ unsafe fn resolve_package_icon_spec(pkg: &PackageInfo, raw: &str, icon_size: u32
     None
 }
 
-unsafe fn package_binary_icon(pkg: &PackageInfo, clsid: &str, icon_size: u32) -> Option<Picture> {
+unsafe fn package_binary_icon(pkg: &PackageInfo, clsid: &str, icon_size: u32) -> Option<ResolvedIcon> {
     let class_key = format!("PackagedCom\\Package\\{}\\Class\\{}", pkg.full_name, clsid);
     if let Some(dll) = reg_string(HKEY_CLASSES_ROOT, &class_key, Some("DllPath")) {
-        if let Some(pic) = resolve_package_icon_spec(pkg, &dll, icon_size) {
-            return Some(pic);
+        if let Some(icon) = resolve_package_icon_spec(pkg, &dll, icon_size, "package-dll") {
+            return Some(icon);
         }
         let resolved = if Path::new(&dll).is_absolute() {
             PathBuf::from(&dll)
         } else {
             pkg.package_root.join(dll.replace('/', "\\"))
         };
-        if let Some(pic) = sibling_exe_icon(&resolved, icon_size) {
-            return Some(pic);
+        if let Some(icon) = sibling_exe_icon(&resolved, icon_size) {
+            return Some(icon);
         }
     }
     for exe in &pkg.executables {
-        if let Some(pic) = resolve_package_icon_spec(pkg, exe, icon_size) {
-            return Some(pic);
+        if let Some(icon) = resolve_package_icon_spec(pkg, exe, icon_size, "package-exe") {
+            return Some(icon);
         }
     }
     sibling_exe_icon(&pkg.package_root.join("_"), icon_size)
@@ -1501,7 +1562,7 @@ fn is_system_directory(dir: &Path) -> bool {
     false
 }
 
-unsafe fn sibling_exe_icon(path: &Path, icon_size: u32) -> Option<Picture> {
+unsafe fn sibling_exe_icon(path: &Path, icon_size: u32) -> Option<ResolvedIcon> {
     let dir = path.parent()?;
     if is_system_directory(dir) {
         return None;
@@ -1526,8 +1587,13 @@ unsafe fn sibling_exe_icon(path: &Path, icon_size: u32) -> Option<Picture> {
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
     for (_, exe) in candidates {
-        if let Some(pic) = handler_icon(&exe.to_string_lossy(), 0, icon_size) {
-            return Some(pic);
+        if let Some((pic, src_w, src_h)) = handler_icon_detailed(&exe.to_string_lossy(), 0, icon_size) {
+            return Some(ResolvedIcon {
+                pic,
+                src_w,
+                src_h,
+                source: "sibling-exe",
+            });
         }
     }
     None
@@ -1547,15 +1613,24 @@ unsafe fn query_modern_commands(
     icon_size: u32,
     is_dark: bool,
     store: &mut Vec<ModernEntry>,
-) -> Vec<WireItem> {
+) -> (Vec<WireItem>, Vec<PackageInfo>) {
     let mut collected: Vec<(usize, usize, WireItem)> = Vec::new();
+    let mut failed_packages: Vec<PackageInfo> = Vec::new();
     let mut discovery_idx = 0usize;
     for pkg in packages {
-        for verb in matching_package_verbs(pkg, selection) {
+        let matched_verbs = matching_package_verbs(pkg, selection);
+        if matched_verbs.is_empty() {
+            continue;
+        }
+        let mut pkg_succeeded = false;
+        for verb in matched_verbs {
             if verb.verb_id.eq_ignore_ascii_case("openterminalhere") {
+                pkg_succeeded = true;
                 continue;
             }
-            let Ok(guid) = CLSIDFromString(&HSTRING::from(&verb.clsid)) else { continue };
+            let Ok(guid) = CLSIDFromString(&HSTRING::from(&verb.clsid)) else {
+                continue;
+            };
             let Ok(cmd) = CoCreateInstance::<_, IExplorerCommand>(&guid, None, CLSCTX_ALL) else {
                 continue;
             };
@@ -1575,7 +1650,9 @@ unsafe fn query_modern_commands(
             let state = match state_res {
                 Ok(value) => value,
                 Err(err) if err.code().0 as u32 == 0x8000_4001 => 0,
-                Err(_) => continue,
+                Err(_) => {
+                    continue;
+                }
             };
             if (state & ECS_HIDDEN.0 as u32) != 0 {
                 continue;
@@ -1606,7 +1683,7 @@ unsafe fn query_modern_commands(
             .map(|raw| take_pwstr(raw))
             .unwrap_or_default();
             let icon = package_logo_icon(pkg, icon_size, is_dark)
-                .or_else(|| resolve_package_icon_spec(pkg, &declared_icon, icon_size))
+                .or_else(|| resolve_package_icon_spec(pkg, &declared_icon, icon_size, "GetIcon"))
                 .or_else(|| package_binary_icon(pkg, &verb.clsid, icon_size))
                 .map(to_wire_icon);
             let slot = store.len() as u32;
@@ -1625,19 +1702,23 @@ unsafe fn query_modern_commands(
                     index: if has_sub { MODERN_SUB_TAG + slot } else { 0 },
                     text: title,
                     icon,
+                    builtin_shape: String::new(),
                     enabled,
                     submenu: has_sub,
                     separator: false,
                     modern: true,
                     pin_id,
-                    blurry_omitted: false,
                 },
             ));
+            pkg_succeeded = true;
             discovery_idx += 1;
+        }
+        if !pkg_succeeded {
+            failed_packages.push(pkg.clone());
         }
     }
     collected.sort_by_key(|(order, disc, _)| (*order, *disc));
-    collected.into_iter().map(|(_, _, item)| item).collect()
+    (collected.into_iter().map(|(_, _, item)| item).collect(), failed_packages)
 }
 
 unsafe fn expand_modern_submenu(
@@ -1671,12 +1752,12 @@ unsafe fn expand_modern_submenu(
                 index: 0,
                 text: String::new(),
                 icon: None,
+                builtin_shape: String::new(),
                 enabled: false,
                 submenu: false,
                 separator: true,
                 modern: true,
                 pin_id: String::new(),
-                blurry_omitted: false,
             });
             continue;
         }
@@ -1704,7 +1785,7 @@ unsafe fn expand_modern_submenu(
         .ok()
         .map(|raw| take_pwstr(raw))
         .unwrap_or_default();
-        let icon = resolve_package_icon_spec(&pkg, &declared_icon, icon_size)
+        let icon = resolve_package_icon_spec(&pkg, &declared_icon, icon_size, "GetIcon")
             .or_else(|| package_logo_icon(&pkg, icon_size, is_dark))
             .or_else(|| package_binary_icon(&pkg, &clsid, icon_size))
             .map(to_wire_icon);
@@ -1719,18 +1800,46 @@ unsafe fn expand_modern_submenu(
             index: 0,
             text: title,
             icon,
+            builtin_shape: String::new(),
             enabled,
             submenu: false,
             separator: false,
             modern: true,
             pin_id: String::new(),
-            blurry_omitted: false,
         });
         if items.len() >= 64 {
             break;
         }
     }
     clean_separators(items)
+}
+
+fn builtin_verb_shape(verb: &str, clsid: Option<&str>) -> &'static str {
+    match verb {
+        "setdesktopwallpaper" => return "wallpaper",
+        "print" => return "print",
+        "rotate90" | "rotateright" => return "rotate-right",
+        "rotate270" | "rotateleft" => return "rotate-left",
+        "edit" => return "edit",
+        "new" => return "plus",
+        "play" => return "play",
+        "enqueue" | "addtoplaylist" => return "queue",
+        "sendto" => return "send",
+        "playto" | "cast" => return "cast",
+        "windowsdefender" | "runas" | "runasuser" => return "shield",
+        "includeinlibrary" => return "library",
+        "extract" | "extractall" => return "zip",
+        "mount" | "eject" => return "eject",
+        _ => {}
+    }
+    match clsid {
+        Some("{7ba4c740-9e81-11cf-99d3-00aa004ae837}") => "send",
+        Some("{d969a300-e7ff-11d0-a93b-00a0c90f2719}") => "plus",
+        Some("{3dad6c5d-2167-4cae-9914-f99e41c12cfa}") => "library",
+        Some("{7ad84985-87b4-4a16-be58-8b72a5b390f7}") => "cast",
+        Some("{09a47860-11b0-4da5-afa5-26d86198a780}") => "shield",
+        _ => "",
+    }
 }
 
 unsafe fn canonical_verb(menu: &IContextMenu, id: u32) -> String {
@@ -1747,11 +1856,28 @@ unsafe fn canonical_verb(menu: &IContextMenu, id: u32) -> String {
             buf.len() as u32,
         )
         .is_ok();
-    if !ok {
+    if ok {
+        let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+        let wide = String::from_utf16_lossy(&buf[..len]).trim().to_lowercase();
+        if !wide.is_empty() {
+            return wide;
+        }
+    }
+    let mut abuf = [0u8; 128];
+    let ok_a = menu
+        .GetCommandString(
+            (id - ID_FIRST) as usize,
+            GCS_VERBA,
+            None,
+            PSTR(abuf.as_mut_ptr()),
+            abuf.len() as u32,
+        )
+        .is_ok();
+    if !ok_a {
         return String::new();
     }
-    let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..len]).trim().to_lowercase()
+    let len = abuf.iter().position(|b| *b == 0).unwrap_or(abuf.len());
+    String::from_utf8_lossy(&abuf[..len]).trim().to_lowercase()
 }
 
 fn parse_icon_spec(raw: &str) -> (String, i32) {
@@ -1790,7 +1916,11 @@ fn registry_scopes(request: &MenuRequest) -> Vec<String> {
                 if let Some(prog) = reg_string(HKEY_CLASSES_ROOT, &dot, None) {
                     scopes.push(prog);
                 }
-                scopes.push(dot);
+                scopes.push(dot.clone());
+                scopes.push(format!("SystemFileAssociations\\{dot}"));
+                if let Some(perceived) = reg_string(HKEY_CLASSES_ROOT, &dot, Some("PerceivedType")) {
+                    scopes.push(format!("SystemFileAssociations\\{perceived}"));
+                }
             }
             scopes.push("*".to_string());
         }
@@ -1850,18 +1980,190 @@ struct ShellexMatch {
     dll: String,
 }
 
+unsafe fn build_data_object(
+    request: &MenuRequest,
+    shell_items: Option<&IShellItemArray>,
+) -> Option<IDataObject> {
+    if request.paths.is_empty() {
+        return None;
+    }
+    let parents: Vec<Option<String>> = request.paths.iter().map(|path| crate::folder::outer(path)).collect();
+    let shared_parent = parents
+        .first()
+        .and_then(|first| first.as_ref())
+        .filter(|first| {
+            parents
+                .iter()
+                .all(|parent| parent.as_ref().is_some_and(|p| p.eq_ignore_ascii_case(first)))
+        })
+        .cloned();
+    if let (Some(parent_path), Ok(desktop)) = (shared_parent, SHGetDesktopFolder()) {
+        if let Some(parent_pidl) = parse_pidl(&parent_path) {
+            let parent_folder: windows::core::Result<IShellFolder> = desktop.BindToObject(parent_pidl, None);
+            CoTaskMemFree(Some(parent_pidl as *const _));
+            if let Ok(folder) = parent_folder {
+                let mut owned = Vec::new();
+                for path in &request.paths {
+                    if let Some(pidl) = parse_pidl(path) {
+                        owned.push(pidl);
+                    }
+                }
+                if !owned.is_empty() {
+                    let children: Vec<*const ITEMIDLIST> = owned
+                        .iter()
+                        .map(|pidl| ILFindLastID(*pidl).cast_const())
+                        .collect();
+                    let data = folder.GetUIObjectOf::<IDataObject>(HWND::default(), &children, None).ok();
+                    for pidl in owned {
+                        CoTaskMemFree(Some(pidl as *const _));
+                    }
+                    if data.is_some() {
+                        return data;
+                    }
+                }
+            }
+        }
+    }
+    shell_items.and_then(|items| items.BindToHandler::<_, IDataObject>(None, &BHID_DataObject).ok())
+}
+
+fn matches_resource_template(template: &str, label: &str) -> bool {
+    if template.is_empty() || label.is_empty() {
+        return false;
+    }
+    if !template.contains("$(") {
+        return template.chars().count() >= 3 && template == label;
+    }
+    let mut chunks = Vec::new();
+    let mut rest = template;
+    while let Some(start) = rest.find("$(") {
+        let Some(rel_end) = rest[start + 2..].find(')') else {
+            return false;
+        };
+        chunks.push(&rest[..start]);
+        rest = &rest[start + 2 + rel_end + 1..];
+    }
+    chunks.push(rest);
+    if chunks.len() < 2 {
+        return false;
+    }
+    let literal_chars: usize = chunks
+        .iter()
+        .map(|chunk| chunk.chars().filter(|c| !c.is_whitespace()).count())
+        .sum();
+    if literal_chars < 6 {
+        return false;
+    }
+    let Some(first) = chunks.first() else { return false };
+    let Some(last) = chunks.last() else { return false };
+    let Some(after_first) = label.strip_prefix(first) else { return false };
+    let Some(middle) = after_first.strip_suffix(last) else { return false };
+    if middle.is_empty() {
+        return false;
+    }
+    let mut cursor = middle;
+    for chunk in &chunks[1..chunks.len() - 1] {
+        if chunk.is_empty() {
+            continue;
+        }
+        let Some(pos) = cursor.find(chunk) else { return false };
+        if pos == 0 {
+            return false;
+        }
+        cursor = &cursor[pos + chunk.len()..];
+    }
+    !cursor.is_empty()
+}
+
+unsafe fn match_unprobed_shellex_resources(
+    popup: HMENU,
+    menu: &IContextMenu,
+    handlers: &[(String, String)],
+    probed_clsids: &HashSet<String>,
+    by_label: &mut HashMap<String, ShellexMatch>,
+) {
+    let count = GetMenuItemCount(Some(popup)).max(0) as u32;
+    let mut unmatched = Vec::new();
+    for i in 0..count {
+        let mut mii: MENUITEMINFOW = zeroed();
+        mii.cbSize = size_of::<MENUITEMINFOW>() as u32;
+        mii.fMask = MIIM_ID | MIIM_FTYPE | MIIM_STRING;
+        if GetMenuItemInfoW(popup, i, true, &mut mii).is_err() {
+            continue;
+        }
+        if (mii.fType & MFT_SEPARATOR) == MFT_SEPARATOR || mii.cch == 0 || mii.cch >= 512 {
+            continue;
+        }
+        if !canonical_verb(menu, mii.wID).is_empty() {
+            continue;
+        }
+        let mut buf = vec![0u16; mii.cch as usize + 1];
+        let mut str_info: MENUITEMINFOW = zeroed();
+        str_info.cbSize = size_of::<MENUITEMINFOW>() as u32;
+        str_info.fMask = MIIM_STRING;
+        str_info.dwTypeData = PWSTR(buf.as_mut_ptr());
+        str_info.cch = buf.len() as u32;
+        if GetMenuItemInfoW(popup, i, true, &mut str_info).is_ok() {
+            let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+            let label = clean_label(&String::from_utf16_lossy(&buf[..len])).to_lowercase();
+            if !label.is_empty() && !by_label.contains_key(&label) {
+                unmatched.push(label);
+            }
+        }
+    }
+    if unmatched.is_empty() {
+        return;
+    }
+    let mut buf = [0u16; 256];
+    for (clsid, dll) in handlers {
+        if probed_clsids.contains(clsid) || dll.is_empty() || !Path::new(dll).is_file() {
+            continue;
+        }
+        let wide = HSTRING::from(dll.as_str());
+        let module = LoadLibraryExW(
+            PCWSTR(wide.as_ptr()),
+            HANDLE::default(),
+            LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+        );
+        if module.is_invalid() {
+            continue;
+        }
+        let mut hits = Vec::new();
+        for id in 1u32..=512 {
+            let n = LoadStringW(Some(module), id, PWSTR(buf.as_mut_ptr()), buf.len() as i32);
+            if n <= 0 {
+                continue;
+            }
+            let raw = String::from_utf16_lossy(&buf[..n as usize]);
+            let res = clean_label(&raw).to_lowercase();
+            for label in &unmatched {
+                if !by_label.contains_key(label) && matches_resource_template(&res, label) {
+                    hits.push(label.clone());
+                }
+            }
+        }
+        let _ = FreeLibrary(module);
+        let total = hits.len();
+        for (ordinal, label) in hits.into_iter().enumerate() {
+            by_label.entry(label).or_insert_with(|| ShellexMatch {
+                clsid: clsid.clone(),
+                ordinal,
+                total,
+                dll: dll.clone(),
+            });
+        }
+    }
+}
+
 unsafe fn probe_shellex_handlers(
     request: &MenuRequest,
     shell_items: Option<&IShellItemArray>,
     handlers: &[(String, String)],
     flags: u32,
-) -> HashMap<String, ShellexMatch> {
+) -> (HashMap<String, ShellexMatch>, HashSet<String>) {
     let mut by_label: HashMap<String, ShellexMatch> = HashMap::new();
-    let data_obj: Option<IDataObject> = if request.paths.is_empty() {
-        None
-    } else {
-        shell_items.and_then(|items| items.BindToHandler::<_, IDataObject>(None, &BHID_DataObject).ok())
-    };
+    let mut probed_clsids: HashSet<String> = HashSet::new();
+    let data_obj = build_data_object(request, shell_items);
     let folder_pidl = if request.paths.is_empty() {
         parse_pidl(&request.folder)
     } else if !request.folder.is_empty() {
@@ -1874,10 +2176,10 @@ unsafe fn probe_shellex_handlers(
             .and_then(|dir| parse_pidl(&dir))
     };
     if request.paths.is_empty() && folder_pidl.is_none() {
-        return by_label;
+        return (by_label, probed_clsids);
     }
     if !request.paths.is_empty() && data_obj.is_none() {
-        return by_label;
+        return (by_label, probed_clsids);
     }
     let scope_key_name = if request.paths.is_empty() {
         w!("Directory\\Background")
@@ -1891,19 +2193,27 @@ unsafe fn probe_shellex_handlers(
 
     for (clsid, dll) in handlers {
         let Ok(guid) = CLSIDFromString(&HSTRING::from(clsid)) else { continue };
-        let Ok(init) = CoCreateInstance::<_, IShellExtInit>(&guid, None, CLSCTX_INPROC_SERVER) else {
+        let Ok(init) = CoCreateInstance::<_, IShellExtInit>(&guid, None, CLSCTX_INPROC_SERVER)
+            .or_else(|_| CoCreateInstance::<_, IShellExtInit>(&guid, None, CLSCTX_ALL))
+        else {
             continue;
         };
         let pidl_arg = folder_pidl.map(|p| p.cast_const());
+        let first_pidl = if request.paths.is_empty() { pidl_arg } else { None };
         let init_ok = init
-            .Initialize(pidl_arg, data_obj.as_ref(), has_key.then_some(hkey))
+            .Initialize(first_pidl, data_obj.as_ref(), has_key.then_some(hkey))
+            .or_else(|_| init.Initialize(pidl_arg, data_obj.as_ref(), has_key.then_some(hkey)))
             .is_ok();
         if !init_ok {
             continue;
         }
         let Ok(cm) = init.cast::<IContextMenu>() else { continue };
         let Ok(scratch) = CreatePopupMenu() else { continue };
-        if cm.QueryContextMenu(scratch, 0, ID_FIRST, ID_LAST, flags).is_ok() {
+        let mut queried = cm.QueryContextMenu(scratch, 0, ID_FIRST, ID_LAST, flags).is_ok();
+        if queried && GetMenuItemCount(Some(scratch)) <= 0 && flags != CMF_NORMAL {
+            queried = cm.QueryContextMenu(scratch, 0, ID_FIRST, ID_LAST, CMF_NORMAL).is_ok();
+        }
+        if queried {
             let count = GetMenuItemCount(Some(scratch)).max(0) as u32;
             let mut found_labels = Vec::new();
             for i in 0..count {
@@ -1931,6 +2241,9 @@ unsafe fn probe_shellex_handlers(
                 }
             }
             let total = found_labels.len();
+            if total > 0 {
+                probed_clsids.insert(clsid.clone());
+            }
             for (ordinal, label) in found_labels.into_iter().enumerate() {
                 by_label.entry(label).or_insert_with(|| ShellexMatch {
                     clsid: clsid.clone(),
@@ -1949,10 +2262,10 @@ unsafe fn probe_shellex_handlers(
     if let Some(pidl) = folder_pidl {
         CoTaskMemFree(Some(pidl as *const _));
     }
-    by_label
+    (by_label, probed_clsids)
 }
 
-unsafe fn verb_declared_icon(scopes: &[String], verb: &str, icon_size: u32) -> Option<Picture> {
+unsafe fn verb_declared_icon(scopes: &[String], verb: &str, icon_size: u32) -> Option<ResolvedIcon> {
     if verb.is_empty() {
         return None;
     }
@@ -1963,15 +2276,20 @@ unsafe fn verb_declared_icon(scopes: &[String], verb: &str, icon_size: u32) -> O
             .or_else(|| reg_string(HKEY_CLASSES_ROOT, &hkcr_key, Some("Icon")));
         if let Some(spec) = icon_spec {
             let (path, index) = parse_icon_spec(&spec);
-            if let Some(pic) = handler_icon(&path, index, icon_size) {
-                return Some(pic);
+            if let Some((pic, src_w, src_h)) = handler_icon_detailed(&path, index, icon_size) {
+                return Some(ResolvedIcon {
+                    pic,
+                    src_w,
+                    src_h,
+                    source: "verb-Icon",
+                });
             }
         }
     }
     None
 }
 
-unsafe fn verb_command_icon(scopes: &[String], verb: &str, icon_size: u32) -> Option<Picture> {
+unsafe fn verb_command_icon(scopes: &[String], verb: &str, icon_size: u32) -> Option<ResolvedIcon> {
     if verb.is_empty() {
         return None;
     }
@@ -1982,8 +2300,13 @@ unsafe fn verb_command_icon(scopes: &[String], verb: &str, icon_size: u32) -> Op
             .or_else(|| reg_string(HKEY_CLASSES_ROOT, &hkcr_cmd, None));
         if let Some(cmd) = cmd_spec {
             if let Some(exe) = parse_command_exe(&cmd) {
-                if let Some(pic) = handler_icon(&exe, 0, icon_size) {
-                    return Some(pic);
+                if let Some((pic, src_w, src_h)) = handler_icon_detailed(&exe, 0, icon_size) {
+                    return Some(ResolvedIcon {
+                        pic,
+                        src_w,
+                        src_h,
+                        source: "verb-exe",
+                    });
                 }
             }
         }
@@ -1991,11 +2314,16 @@ unsafe fn verb_command_icon(scopes: &[String], verb: &str, icon_size: u32) -> Op
     None
 }
 
-unsafe fn shellex_handler_icon(matched: &ShellexMatch, icon_size: u32) -> Option<Picture> {
+unsafe fn shellex_handler_icon(matched: &ShellexMatch, icon_size: u32) -> Option<ResolvedIcon> {
     if let Some(def_icon) = reg_string(HKEY_CLASSES_ROOT, &format!("CLSID\\{}\\DefaultIcon", matched.clsid), None) {
         let (path, index) = parse_icon_spec(&def_icon);
-        if let Some(pic) = handler_icon(&path, index, icon_size) {
-            return Some(pic);
+        if let Some((pic, src_w, src_h)) = handler_icon_detailed(&path, index, icon_size) {
+            return Some(ResolvedIcon {
+                pic,
+                src_w,
+                src_h,
+                source: "DefaultIcon",
+            });
         }
     }
     if matched.dll.is_empty() {
@@ -2005,7 +2333,14 @@ unsafe fn shellex_handler_icon(matched: &ShellexMatch, icon_size: u32) -> Option
     if is_system_directory(dll_path.parent().unwrap_or(dll_path)) {
         return None;
     }
-    handler_icon(&matched.dll, 0, icon_size).or_else(|| sibling_exe_icon(dll_path, icon_size))
+    handler_icon_detailed(&matched.dll, 0, icon_size)
+        .map(|(pic, src_w, src_h)| ResolvedIcon {
+            pic,
+            src_w,
+            src_h,
+            source: "handler-dll",
+        })
+        .or_else(|| sibling_exe_icon(dll_path, icon_size))
 }
 
 fn build_sendto_icon_map() -> HashMap<String, String> {
@@ -2026,12 +2361,44 @@ fn build_sendto_icon_map() -> HashMap<String, String> {
     map
 }
 
-fn to_wire_icon(pic: Picture) -> WireIcon {
+fn to_wire_icon(icon: ResolvedIcon) -> WireIcon {
     WireIcon {
-        w: pic.width,
-        h: pic.height,
-        data: encode_b64(&pic.rgba),
+        w: icon.pic.width,
+        h: icon.pic.height,
+        src_w: icon.src_w,
+        src_h: icon.src_h,
+        source: icon.source.to_string(),
+        data: encode_b64(&icon.pic.rgba),
     }
+}
+
+fn path_inside_dir(file: &str, dir: &Path) -> bool {
+    if file.is_empty() || dir.as_os_str().is_empty() {
+        return false;
+    }
+    let file_low = file.replace('/', "\\").to_ascii_lowercase();
+    let dir_low = dir
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    if dir_low.is_empty() {
+        return false;
+    }
+    file_low == dir_low || file_low.starts_with(&format!("{dir_low}\\"))
+}
+
+fn match_failed_modern_package<'a>(
+    failed_modern: &'a [PackageInfo],
+    matched: Option<&ShellexMatch>,
+) -> Option<&'a PackageInfo> {
+    let dll = &matched?.dll;
+    if dll.is_empty() {
+        return None;
+    }
+    failed_modern
+        .iter()
+        .find(|pkg| path_inside_dir(dll, &pkg.package_root) || path_inside_dir(dll, &pkg.install_dir))
 }
 
 fn clean_separators(raw_items: Vec<WireItem>) -> Vec<WireItem> {
@@ -2073,15 +2440,17 @@ unsafe fn read_classic_items(
     static_verbs: &HashSet<String>,
     shellex_map: &HashMap<String, ShellexMatch>,
     modern_clsids: &HashSet<String>,
+    failed_modern: &[PackageInfo],
     sendto_map: Option<&HashMap<String, String>>,
-    fallback_icon: Option<&Picture>,
+    fallback_icon: Option<&ResolvedIcon>,
     icon_size: u32,
+    is_dark: bool,
     root: bool,
-) -> (Vec<WireItem>, HashMap<String, usize>, HashMap<u32, Picture>) {
+) -> (Vec<WireItem>, HashMap<String, usize>, HashMap<u32, ResolvedIcon>) {
     let count = GetMenuItemCount(Some(popup)).max(0) as u32;
     let mut raw_items = Vec::new();
     let mut modern_order: HashMap<String, usize> = HashMap::new();
-    let mut sub_icons: HashMap<u32, Picture> = HashMap::new();
+    let mut sub_icons: HashMap<u32, ResolvedIcon> = HashMap::new();
     for i in 0..count {
         let mut mii: MENUITEMINFOW = zeroed();
         mii.cbSize = size_of::<MENUITEMINFOW>() as u32;
@@ -2101,12 +2470,12 @@ unsafe fn read_classic_items(
                 index: i,
                 text: String::new(),
                 icon: None,
+                builtin_shape: String::new(),
                 enabled: false,
                 submenu: false,
                 separator: true,
                 modern: false,
                 pin_id: String::new(),
-                blurry_omitted: false,
             });
             continue;
         }
@@ -2153,6 +2522,11 @@ unsafe fn read_classic_items(
 
         let label_low = text.to_lowercase();
         let matched = if root { shellex_map.get(&label_low) } else { None };
+        let promoted_pkg = if root {
+            match_failed_modern_package(failed_modern, matched)
+        } else {
+            None
+        };
         let pin_id = if !root {
             String::new()
         } else if let Some(entry) = matched {
@@ -2169,40 +2543,65 @@ unsafe fn read_classic_items(
             String::new()
         };
 
-        let mut had_small_bmp = false;
-        let bmp_val = mii.hbmpItem.0 as isize;
-        let unchecked_val = mii.hbmpUnchecked.0 as isize;
-        let bmp_icon = if bmp_val > 11 {
-            let (pic, small) = bitmap_pixels_min(mii.hbmpItem, icon_size);
-            had_small_bmp |= small;
-            pic
+        let builtin = if root {
+            builtin_verb_shape(&verb, matched.map(|m| m.clsid.as_str()))
         } else {
+            ""
+        };
+
+        let resolved = if !builtin.is_empty() {
             None
-        }
-        .or_else(|| {
-            if unchecked_val > 11 {
-                let (pic, small) = bitmap_pixels_min(mii.hbmpUnchecked, icon_size);
-                had_small_bmp |= small;
-                pic
+        } else {
+            let bmp_val = mii.hbmpItem.0 as isize;
+            let unchecked_val = mii.hbmpUnchecked.0 as isize;
+            let bmp_icon = if bmp_val > 11 {
+                bitmap_pixels_scaled(mii.hbmpItem, icon_size).map(|(pic, src_w, src_h)| ResolvedIcon {
+                    pic,
+                    src_w,
+                    src_h,
+                    source: "hbmpItem",
+                })
             } else {
                 None
             }
-        });
-
-        let resolved = verb_declared_icon(scopes, &verb, icon_size)
-            .or(bmp_icon)
-            .or_else(|| verb_command_icon(scopes, &verb, icon_size))
-            .or_else(|| matched.and_then(|entry| shellex_handler_icon(entry, icon_size)))
             .or_else(|| {
-                sendto_map
-                    .and_then(|map| map.get(&label_low))
-                    .and_then(|path| picture(path, icon_size, false))
-            })
-            .or_else(|| (!had_small_bmp).then(|| fallback_icon.cloned()).flatten());
-        let blurry_omitted = resolved.is_none() && had_small_bmp;
+                if unchecked_val > 11 {
+                    bitmap_pixels_scaled(mii.hbmpUnchecked, icon_size).map(|(pic, src_w, src_h)| {
+                        ResolvedIcon {
+                            pic,
+                            src_w,
+                            src_h,
+                            source: "hbmpUnchecked",
+                        }
+                    })
+                } else {
+                    None
+                }
+            });
+
+            promoted_pkg
+                .and_then(|pkg| package_logo_icon(pkg, icon_size, is_dark))
+                .or_else(|| verb_declared_icon(scopes, &verb, icon_size))
+                .or(bmp_icon)
+                .or_else(|| verb_command_icon(scopes, &verb, icon_size))
+                .or_else(|| matched.and_then(|entry| shellex_handler_icon(entry, icon_size)))
+                .or_else(|| {
+                    sendto_map
+                        .and_then(|map| map.get(&label_low))
+                        .and_then(|path| shell_item_icon_scaled(path, icon_size))
+                        .map(|(pic, src_w, src_h)| ResolvedIcon {
+                            pic,
+                            src_w,
+                            src_h,
+                            source: "SendTo-file",
+                        })
+                })
+                .or_else(|| fallback_icon.cloned())
+        };
+
         if root && has_sub {
-            if let Some(pic) = &resolved {
-                sub_icons.insert(i, pic.clone());
+            if let Some(icon) = &resolved {
+                sub_icons.insert(i, icon.clone());
             }
         }
         let icon = resolved.map(to_wire_icon);
@@ -2212,12 +2611,12 @@ unsafe fn read_classic_items(
             index: i,
             text,
             icon,
+            builtin_shape: builtin.to_string(),
             enabled,
             submenu: has_sub,
             separator: false,
-            modern: false,
+            modern: promoted_pkg.is_some(),
             pin_id,
-            blurry_omitted,
         });
     }
     (clean_separators(raw_items), modern_order, sub_icons)
@@ -2373,7 +2772,7 @@ unsafe fn execute_session(
     let mut cm3: Option<IContextMenu3> = None;
     let mut classic_items = Vec::new();
     let mut modern_order = HashMap::new();
-    let mut classic_sub_icons: HashMap<u32, Picture> = HashMap::new();
+    let mut classic_sub_icons: HashMap<u32, ResolvedIcon> = HashMap::new();
     let mut popup_ready = false;
 
     if let (Some(menu), Some(popup_handle)) = (&classic_menu, popup) {
@@ -2381,27 +2780,25 @@ unsafe fn execute_session(
             popup_ready = true;
             cm2 = menu.cast::<IContextMenu2>().ok();
             cm3 = menu.cast::<IContextMenu3>().ok();
-            let shellex_map = probe_shellex_handlers(request, shell_items.as_ref(), &shellex_handlers, flags);
-            let (read_items, order, sub_icons) = read_classic_items(
-                popup_handle,
-                menu,
-                &scopes,
-                &static_verbs,
-                &shellex_map,
-                &modern_clsids,
-                None,
-                None,
-                icon_size,
-                true,
-            );
-            classic_items = read_items;
-            modern_order = order;
-            classic_sub_icons = sub_icons;
+            let count = GetMenuItemCount(Some(popup_handle)).max(0) as u32;
+            for i in 0..count {
+                let mut mii: MENUITEMINFOW = zeroed();
+                mii.cbSize = size_of::<MENUITEMINFOW>() as u32;
+                mii.fMask = MIIM_ID;
+                if GetMenuItemInfoW(popup_handle, i, true, &mut mii).is_ok() {
+                    let verb = canonical_verb(menu, mii.wID);
+                    if looks_like_braced_guid(&verb)
+                        && (modern_clsids.contains(&verb) || is_packaged_clsid(&verb))
+                    {
+                        modern_order.entry(verb).or_insert(i as usize);
+                    }
+                }
+            }
         }
     }
 
     let mut modern_store: Vec<ModernEntry> = Vec::new();
-    let modern_items = query_modern_commands(
+    let (modern_items, failed_modern) = query_modern_commands(
         &packages,
         &selection,
         shell_items.as_ref(),
@@ -2410,6 +2807,34 @@ unsafe fn execute_session(
         is_dark,
         &mut modern_store,
     );
+
+    if let (Some(menu), Some(popup_handle)) = (&classic_menu, popup.filter(|_| popup_ready)) {
+        let (mut shellex_map, probed_clsids) =
+            probe_shellex_handlers(request, shell_items.as_ref(), &shellex_handlers, flags);
+        match_unprobed_shellex_resources(
+            popup_handle,
+            menu,
+            &shellex_handlers,
+            &probed_clsids,
+            &mut shellex_map,
+        );
+        let (read_items, _, sub_icons) = read_classic_items(
+            popup_handle,
+            menu,
+            &scopes,
+            &static_verbs,
+            &shellex_map,
+            &modern_clsids,
+            &failed_modern,
+            None,
+            None,
+            icon_size,
+            is_dark,
+            true,
+        );
+        classic_items = read_items;
+        classic_sub_icons = sub_icons;
+    }
 
     let mut all_items = Vec::with_capacity(modern_items.len() + classic_items.len());
     all_items.extend(modern_items);
@@ -2502,9 +2927,11 @@ unsafe fn execute_session(
                             &static_verbs,
                             &HashMap::new(),
                             &modern_clsids,
+                            &[],
                             Some(sendto),
                             classic_sub_icons.get(&index),
                             icon_size,
+                            is_dark,
                             false,
                         )
                         .0
@@ -2633,5 +3060,38 @@ mod tests {
         assert!(!is_hidden_verb("archive"));
         let sample: Vec<u8> = (0u8..=255).collect();
         assert_eq!(decode_b64(&encode_b64(&sample)).as_deref(), Some(sample.as_slice()));
+        assert_eq!(builtin_verb_shape("print", None), "print");
+        assert_eq!(builtin_verb_shape("setdesktopwallpaper", None), "wallpaper");
+        assert_eq!(builtin_verb_shape("rotate90", None), "rotate-right");
+        assert_eq!(builtin_verb_shape("rotate270", None), "rotate-left");
+        assert_eq!(builtin_verb_shape("edit", None), "edit");
+        assert_eq!(builtin_verb_shape("new", None), "plus");
+        assert_eq!(builtin_verb_shape("", Some("{7ba4c740-9e81-11cf-99d3-00aa004ae837}")), "send");
+        assert_eq!(builtin_verb_shape("", Some("{7ad84985-87b4-4a16-be58-8b72a5b390f7}")), "cast");
+        assert_eq!(builtin_verb_shape("", Some("{09a47860-11b0-4da5-afa5-26d86198a780}")), "shield");
+        assert_eq!(builtin_verb_shape("", Some("{3dad6c5d-2167-4cae-9914-f99e41c12cfa}")), "library");
+        assert_eq!(builtin_verb_shape("customverb", None), "");
+        assert!(path_inside_dir("C:\\Program Files\\Vendor\\App\\ext.dll", Path::new("C:\\Program Files\\Vendor\\App")));
+        assert!(!path_inside_dir("C:\\Program Files\\Other\\ext.dll", Path::new("C:\\Program Files\\Vendor\\App")));
+    }
+
+    #[test]
+    fn lanczos3_downscales_exact_size_and_rejects_upscale() {
+        let src = Picture {
+            width: 48,
+            height: 48,
+            rgba: [40, 120, 200, 255].repeat(48 * 48),
+        };
+        let Some(out) = super::super::windows::downscale_lanczos3(&src, 18) else {
+            panic!("expected downscaled icon");
+        };
+        assert_eq!((out.width, out.height), (18, 18));
+        assert_eq!(out.rgba.len(), 18 * 18 * 4);
+        assert_eq!(out.rgba[3], 255);
+        assert!(super::super::windows::downscale_lanczos3(&out, 27).is_none());
+        assert!(matches_resource_template("scan with $(brandname)...", "scan with example av..."));
+        assert!(matches_resource_template("analizar con $(brandname)...", "analizar con ejemplo..."));
+        assert!(!matches_resource_template("scan with $(brandname)...", "open with example"));
+        assert!(matches_resource_template("exact action", "exact action"));
     }
 }
