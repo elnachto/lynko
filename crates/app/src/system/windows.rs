@@ -699,6 +699,110 @@ pub(super) unsafe fn shell_item_icon_scaled(path: &str, target_size: u32) -> Opt
     Some((scaled, w, h))
 }
 
+pub(super) fn crop_transparent_margin(src: &Picture, min_side: u32) -> Option<Picture> {
+    let w = src.width as usize;
+    let h = src.height as usize;
+    if w == 0 || h == 0 || src.rgba.len() != w * h * 4 {
+        return None;
+    }
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut found = false;
+    for y in 0..h {
+        for x in 0..w {
+            if src.rgba[(y * w + x) * 4 + 3] >= 16 {
+                if !found {
+                    min_x = x;
+                    max_x = x;
+                    min_y = y;
+                    max_y = y;
+                    found = true;
+                } else {
+                    if x < min_x { min_x = x; }
+                    if x > max_x { max_x = x; }
+                    if y < min_y { min_y = y; }
+                    if y > max_y { max_y = y; }
+                }
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+    let vis_w = (max_x - min_x + 1) as u32;
+    let vis_h = (max_y - min_y + 1) as u32;
+    let vis = vis_w.max(vis_h);
+    let canvas = src.width.min(src.height);
+    if vis * 100 >= canvas * 88 {
+        return None;
+    }
+    let pad = (vis + 15) / 16;
+    let side = (vis + pad * 2).min(src.width.max(src.height));
+    if side < min_side {
+        return None;
+    }
+    let cx = (min_x + max_x + 1) as i32;
+    let cy = (min_y + max_y + 1) as i32;
+    let x0 = (cx - side as i32) / 2;
+    let y0 = (cy - side as i32) / 2;
+    let s = side as usize;
+    let mut rgba = vec![0u8; s * s * 4];
+    for dy in 0..s {
+        let sy = y0 + dy as i32;
+        if sy < 0 || sy >= h as i32 {
+            continue;
+        }
+        for dx in 0..s {
+            let sx = x0 + dx as i32;
+            if sx < 0 || sx >= w as i32 {
+                continue;
+            }
+            let src_i = (sy as usize * w + sx as usize) * 4;
+            let dst_i = (dy * s + dx) * 4;
+            rgba[dst_i..dst_i + 4].copy_from_slice(&src.rgba[src_i..src_i + 4]);
+        }
+    }
+    Some(Picture {
+        width: side,
+        height: side,
+        rgba,
+    })
+}
+
+pub(super) unsafe fn package_logo_file_detailed(path: &str, size: u32) -> Option<(Picture, u32, u32)> {
+    let file_path = std::path::Path::new(path);
+    if !file_path.is_file() {
+        return None;
+    }
+    let ext = file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp") {
+        let native = if ext == "png" {
+            let (w, h) = png_dimensions(file_path)?;
+            if w < size || h < size {
+                return None;
+            }
+            w.max(h).min(256)
+        } else {
+            size.max(64)
+        };
+        let raw = picture(path, native, true)?;
+        let (w, h) = (raw.width, raw.height);
+        if w < size || h < size {
+            return None;
+        }
+        let prepared = crop_transparent_margin(&raw, size).unwrap_or(raw);
+        let scaled = downscale_lanczos3(&prepared, size)?;
+        return Some((scaled, w, h));
+    }
+    handler_icon_detailed(path, 0, size)
+}
+
 pub(super) unsafe fn handler_icon_detailed(path: &str, index: i32, size: u32) -> Option<(Picture, u32, u32)> {
     if path.is_empty() {
         return None;

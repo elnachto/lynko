@@ -192,17 +192,15 @@ export component Choice inherits Rectangle {
         width: 24px;
         height: 24px;
         visible: root.show-pin;
-        border-radius: 6px;
-        border-width: pin-touch.has-hover ? 1px : 0px;
-        border-color: Look.accent.with-alpha(0.4);
-        background: pin-touch.has-hover ? Look.selected : Look.nav.with-alpha(0.8);
+        border-radius: 8px;
+        background: root.pinned ? Look.selected : pin-touch.has-hover ? Look.nav : transparent;
         animate background { duration: Look.quick; }
         accessible-role: button;
         accessible-label: root.pinned ? Say.t("Move to More options (P)", "Mover a Más opciones (P)") : Say.t("Pin to main menu (P)", "Fijar en el menú principal (P)");
         accessible-action-default => { Tip.hide(); root.toggle-pin(); }
         Glyph {
             side: 14px;
-            stroke: pin-touch.has-hover ? Look.accent : Look.ink;
+            stroke: Look.ink;
             commands: root.pinned ? Shape.unpin : Shape.pin;
         }
         pin-touch := TouchArea {

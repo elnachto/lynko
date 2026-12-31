@@ -1,7 +1,7 @@
 use super::windows::{
     bitmap_pixels_scaled, dark, expand_env_vars, finish_messages, handler_icon_detailed,
-    menu_icon_pixels, png_dimensions, reg_enum_subkeys, reg_key_exists, reg_string,
-    shell_display_name, shell_item_icon_scaled,
+    menu_icon_pixels, package_logo_file_detailed, png_dimensions, reg_enum_subkeys, reg_key_exists,
+    reg_string, shell_display_name, shell_item_icon_scaled,
 };
 use super::{MenuOutcome, Picture, ShellItem, ShellMenuEvent};
 use serde::{Deserialize, Serialize};
@@ -1381,13 +1381,13 @@ struct ResolvedIcon {
     source: &'static str,
 }
 
-unsafe fn find_logo_variant(
+fn find_logo_candidate(
     base: &Path,
     rel: &str,
     nominal: u32,
     icon_size: u32,
     is_dark: bool,
-) -> Option<ResolvedIcon> {
+) -> Option<(u8, u8, u8, u32, PathBuf)> {
     let normalized = rel.replace('/', "\\");
     let full = base.join(&normalized);
     let parent = full.parent()?;
@@ -1415,14 +1415,23 @@ unsafe fn find_logo_variant(
             continue;
         };
         let contrast_penalty = if qualifiers.contains("contrast-") { 1u8 } else { 0u8 };
-        let plate_rank = if !is_dark && qualifiers.contains("lightunplated") {
+        let has_target = qualifiers.contains("targetsize-");
+        let is_light_unplated = !is_dark && qualifiers.contains("lightunplated");
+        let is_unplated = qualifiers.contains("altform-unplated") || qualifiers.contains("unplated");
+        let plate_rank = if is_light_unplated && has_target {
             0u8
-        } else if qualifiers.contains("altform-unplated") || qualifiers.contains("unplated") {
+        } else if is_unplated && has_target {
             1u8
-        } else if qualifiers.is_empty() {
+        } else if is_light_unplated {
             2u8
-        } else {
+        } else if is_unplated {
             3u8
+        } else if has_target {
+            4u8
+        } else if qualifiers.is_empty() {
+            5u8
+        } else {
+            6u8
         };
         let actual_px = if ext == "png" {
             match png_dimensions(&path) {
@@ -1451,14 +1460,7 @@ unsafe fn find_logo_variant(
             best = Some((key.0, key.1, key.2, key.3, path));
         }
     }
-    let (_, _, _, _, chosen) = best?;
-    let (pic, src_w, src_h) = handler_icon_detailed(&chosen.to_string_lossy(), 0, icon_size)?;
-    Some(ResolvedIcon {
-        pic,
-        src_w,
-        src_h,
-        source: "package-logo",
-    })
+    best
 }
 
 unsafe fn package_logo_icon(pkg: &PackageInfo, icon_size: u32, is_dark: bool) -> Option<ResolvedIcon> {
@@ -1486,11 +1488,25 @@ unsafe fn package_logo_icon(pkg: &PackageInfo, icon_size: u32, is_dark: bool) ->
             bases.push(parent.to_path_buf());
         }
     }
+    let mut candidates: Vec<(u8, u8, u8, u32, PathBuf)> = Vec::new();
     for (logo, nominal) in &pkg.logos {
         for base in &bases {
-            if let Some(icon) = find_logo_variant(base, logo, *nominal, icon_size, is_dark) {
-                return Some(icon);
+            if let Some(cand) = find_logo_candidate(base, logo, *nominal, icon_size, is_dark) {
+                candidates.push(cand);
             }
+        }
+    }
+    candidates.sort_by_key(|c| (c.0, c.1, c.2, c.3));
+    for (_, _, _, _, chosen) in candidates {
+        if let Some((pic, src_w, src_h)) =
+            package_logo_file_detailed(&chosen.to_string_lossy(), icon_size)
+        {
+            return Some(ResolvedIcon {
+                pic,
+                src_w,
+                src_h,
+                source: "package-logo",
+            });
         }
     }
     None
@@ -3093,5 +3109,19 @@ mod tests {
         assert!(matches_resource_template("analizar con $(brandname)...", "analizar con ejemplo..."));
         assert!(!matches_resource_template("scan with $(brandname)...", "open with example"));
         assert!(matches_resource_template("exact action", "exact action"));
+        let mut padded = vec![0u8; 70 * 70 * 4];
+        for y in 15..55 {
+            for x in 15..55 {
+                let i = (y * 70 + x) * 4;
+                padded[i..i + 4].copy_from_slice(&[30, 120, 220, 255]);
+            }
+        }
+        let raw_padded = Picture { width: 70, height: 70, rgba: padded };
+        let Some(cropped) = super::super::windows::crop_transparent_margin(&raw_padded, 18) else {
+            panic!("expected padded logo to crop");
+        };
+        assert_eq!((cropped.width, cropped.height), (46, 46));
+        let full = Picture { width: 48, height: 48, rgba: [30, 120, 220, 255].repeat(48 * 48) };
+        assert!(super::super::windows::crop_transparent_margin(&full, 18).is_none());
     }
 }
