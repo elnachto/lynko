@@ -110,6 +110,7 @@ export component AppWindow inherits Window {
     in property <[AppEntry]> open-with-apps;
     in property <[ShellEntry]> shell-items;
     in property <[ShellEntry]> more-items;
+    in property <bool> more-loading;
     in property <[ShellEntry]> shell-sub-items;
     in property <int> folder-tone;
     in property <image> logo;
@@ -1433,7 +1434,10 @@ export component AppWindow inherits Window {
                 }
             }
             main-menu := Rectangle {
-                property <length> want-h: menu-rows.preferred-height;
+                property <length> max-h: max(120px, root.height - 16px);
+                property <length> footer-h: root.menu == 3 ? more-footer.preferred-height : 0px;
+                property <length> scroll-h: min(menu-rows.preferred-height, max(60px, max-h - footer-h));
+                property <length> want-h: scroll-h + footer-h;
                 property <bool> fits-below: root.click-y + want-h <= root.height - 8px;
                 property <bool> fits-above: root.click-y - want-h >= 8px;
                 property <length> side-x: root.click-x + 4px + self.width <= root.width - 8px ? root.click-x + 4px : max(8px, root.click-x - self.width - 4px);
@@ -1441,8 +1445,6 @@ export component AppWindow inherits Window {
                 y: (root.menu >= 3 ? (fits-below ? max(8px, root.click-y) : fits-above ? root.click-y - want-h : clamp(root.click-y, 8px, max(8px, root.height - want-h - 8px))) : sort-tool.absolute-position.y + Look.tool + 4px) - (1 - root.menu-shown) * 10px;
                 width: (root.menu >= 3 ? 286px : root.menu == 2 ? 256px : 226px) * Look.scale;
                 height: want-h * (0.55 + 0.45 * root.menu-shown);
-                animate height { duration: root.menu-part >= 1 && !root.closing ? Look.quick : 0ms; easing: ease-out; }
-                animate y { duration: root.menu-part >= 1 && !root.closing ? Look.quick : 0ms; easing: ease-out; }
                 opacity: min(1, root.menu-shown * 1.6);
                 border-radius: 12px;
                 border-width: 1px;
@@ -1453,12 +1455,23 @@ export component AppWindow inherits Window {
                 drop-shadow-color: #000000.with-alpha(0.25 * root.menu-shown);
                 clip: true;
                 TouchArea { }
-                menu-rows := VerticalLayout {
+                Flickable {
                     x: 0px;
                     y: 0px;
                     width: parent.width;
-                    height: self.preferred-height;
-                    padding: 6px;
+                    height: main-menu.scroll-h;
+                    content-width: parent.width;
+                    content-height: menu-rows.preferred-height;
+                    interactive: menu-rows.preferred-height > self.height;
+                    menu-rows := VerticalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: self.preferred-height;
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        padding-top: 6px;
+                        padding-bottom: root.menu == 3 ? 0px : 6px;
                     if root.menu == 1: VerticalLayout {
                         for text[i] in [Say.t("Name", "Nombre"), Say.t("Modified", "Modificado"), Say.t("Type", "Tipo"), Say.t("Size", "Tamaño")]: Choice { text: text; shape: i == 0 ? Shape.letters : i == 1 ? Shape.calendar : i == 2 ? Shape.shapes : Shape.bars; checkable: true; first: i == 0; by-key: root.menu-by-key; checked: root.sort == i; clicked => { root.close-menu(); root.set-sort(i); } }
                         Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
@@ -1531,99 +1544,92 @@ export component AppWindow inherits Window {
                         Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
                         Choice { text: Say.t("Properties", "Propiedades"); shape: Shape.info; key: "Alt+Enter"; hovered => { root.menu-hover-shell = -1; root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.properties(); } }
                         if root.shell-items.length > 0: Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
-                        for entry[idx] in root.shell-items: Rectangle {
-                            height: entry.separator ? 9px : 33px * Look.scale;
-                            if entry.separator: Rectangle { height: 1px; background: Look.line; }
-                            if !entry.separator && entry.loading: Rectangle {
-                                width: 100%;
-                                height: 100%;
-                                Rectangle {
-                                    x: 11px;
-                                    y: (parent.height - 16px) / 2;
-                                    width: 16px;
-                                    height: 16px;
-                                    border-radius: 4px;
-                                    background: Look.line;
-                                    opacity: 0.65;
+                        VerticalLayout {
+                            for entry[idx] in root.shell-items: Rectangle {
+                                height: entry.separator ? 9px : 33px * Look.scale;
+                                if entry.separator: Rectangle { height: 1px; background: Look.line; }
+                                if !entry.separator && entry.loading: Rectangle {
+                                    width: 100%;
+                                    height: 100%;
+                                    Rectangle {
+                                        x: 11px;
+                                        y: (parent.height - 16px) / 2;
+                                        width: 16px;
+                                        height: 16px;
+                                        border-radius: 4px;
+                                        background: Look.line;
+                                        opacity: 0.65;
+                                    }
+                                    Rectangle {
+                                        x: 37px;
+                                        y: (parent.height - 10px * Look.scale) / 2;
+                                        width: (108px + mod(idx * 37, 64) * 1px) * Look.scale;
+                                        height: 10px * Look.scale;
+                                        border-radius: 5px;
+                                        background: Look.line;
+                                        opacity: 0.65;
+                                    }
                                 }
-                                Rectangle {
-                                    x: 37px;
-                                    y: (parent.height - 10px * Look.scale) / 2;
-                                    width: (108px + mod(idx * 37, 64) * 1px) * Look.scale;
-                                    height: 10px * Look.scale;
-                                    border-radius: 5px;
-                                    background: Look.line;
-                                    opacity: 0.65;
-                                }
-                            }
-                            if !entry.separator && !entry.loading: Choice {
-                                width: 100%;
-                                text: entry.text;
-                                icon: entry.icon;
-                                has-icon: entry.has-icon;
-                                icon-extra: entry.icon-extra;
-                                icon-slot: true;
-                                shape: entry.has-icon ? "" : Shape.builtin(entry.builtin-shape);
-                                enabled: entry.enabled;
-                                submenu: entry.submenu;
-                                pinnable: entry.pin-id != "";
-                                pinned: true;
-                                toggle-pin => { root.toggle-pin(entry.pin-id); }
-                                hovered => {
-                                    root.menu-hover-shell = idx;
-                                    root.open-with-shown = false;
-                                    root.extract-shown = false;
-                                    root.compress-shown = false;
-                                    root.more-shown = false;
-                                    if (entry.submenu) {
-                                        root.shell-sub-y = self.absolute-position.y;
-                                        root.shell-sub-by-key = false;
-                                        root.shell-sub-from-more = false;
-                                        if (root.shell-sub-index != entry.index) {
+                                if !entry.separator && !entry.loading: Choice {
+                                    width: 100%;
+                                    text: entry.text;
+                                    icon: entry.icon;
+                                    has-icon: entry.has-icon;
+                                    icon-extra: entry.icon-extra;
+                                    icon-slot: true;
+                                    shape: entry.has-icon ? "" : Shape.builtin(entry.builtin-shape);
+                                    enabled: entry.enabled;
+                                    submenu: entry.submenu;
+                                    pinnable: entry.pin-id != "";
+                                    pinned: true;
+                                    toggle-pin => { root.toggle-pin(entry.pin-id); }
+                                    hovered => {
+                                        root.menu-hover-shell = idx;
+                                        root.open-with-shown = false;
+                                        root.extract-shown = false;
+                                        root.compress-shown = false;
+                                        root.more-shown = false;
+                                        if (entry.submenu) {
+                                            root.shell-sub-y = self.absolute-position.y;
+                                            root.shell-sub-by-key = false;
+                                            root.shell-sub-from-more = false;
+                                            if (root.shell-sub-index != entry.index) {
+                                                root.shell-sub-index = entry.index;
+                                                root.expand-shell(entry.index);
+                                            }
+                                        } else {
+                                            root.shell-sub-index = -1;
+                                        }
+                                    }
+                                    clicked => {
+                                        if (entry.submenu) {
+                                            root.open-with-shown = false;
+                                            root.extract-shown = false;
+                                            root.more-shown = false;
+                                            root.shell-sub-y = self.absolute-position.y;
+                                            root.shell-sub-by-key = true;
+                                            root.shell-sub-from-more = false;
+                                            root.shell-sub-index = entry.index;
+                                            root.expand-shell(entry.index);
+                                        } else {
+                                            root.invoke-shell(entry.id);
+                                            root.close-menu();
+                                        }
+                                    }
+                                    right-key => {
+                                        if (entry.submenu) {
+                                            root.open-with-shown = false;
+                                            root.extract-shown = false;
+                                            root.more-shown = false;
+                                            root.shell-sub-y = self.absolute-position.y;
+                                            root.shell-sub-by-key = true;
+                                            root.shell-sub-from-more = false;
                                             root.shell-sub-index = entry.index;
                                             root.expand-shell(entry.index);
                                         }
-                                    } else {
-                                        root.shell-sub-index = -1;
-                                    }
-                                }
-                                clicked => {
-                                    if (entry.submenu) {
-                                        root.open-with-shown = false;
-                                        root.extract-shown = false;
-                                        root.more-shown = false;
-                                        root.shell-sub-y = self.absolute-position.y;
-                                        root.shell-sub-by-key = true;
-                                        root.shell-sub-from-more = false;
-                                        root.shell-sub-index = entry.index;
-                                        root.expand-shell(entry.index);
-                                    } else {
-                                        root.invoke-shell(entry.id);
-                                        root.close-menu();
-                                    }
-                                }
-                                right-key => {
-                                    if (entry.submenu) {
-                                        root.open-with-shown = false;
-                                        root.extract-shown = false;
-                                        root.more-shown = false;
-                                        root.shell-sub-y = self.absolute-position.y;
-                                        root.shell-sub-by-key = true;
-                                        root.shell-sub-from-more = false;
-                                        root.shell-sub-index = entry.index;
-                                        root.expand-shell(entry.index);
                                     }
                                 }
                             }
-                        }
-                        Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
-                        Choice {
-                            text: Say.t("More options", "Más opciones");
-                            shape: Shape.more;
-                            submenu: true;
-                            hovered => { root.menu-hover-shell = 10000; root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.shell-sub-index = -1; root.more-y = self.absolute-position.y; root.more-by-key = false; root.more-shown = true; }
-                            clicked => { root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.shell-sub-index = -1; root.more-y = self.absolute-position.y; root.more-by-key = true; root.more-shown = true; }
-                            right-key => { root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.shell-sub-index = -1; root.more-y = self.absolute-position.y; root.more-by-key = true; root.more-shown = true; }
                         }
                     }
                     if root.menu == 3 && root.selected < 0: VerticalLayout {
@@ -1717,16 +1723,6 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
-                        Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
-                        Choice {
-                            text: Say.t("More options", "Más opciones");
-                            shape: Shape.more;
-                            submenu: true;
-                            enabled: root.plain-folder;
-                            hovered => { root.menu-hover-shell = 10000; root.shell-sub-index = -1; root.more-y = self.absolute-position.y; root.more-by-key = false; root.more-shown = true; }
-                            clicked => { root.shell-sub-index = -1; root.more-y = self.absolute-position.y; root.more-by-key = true; root.more-shown = true; }
-                            right-key => { root.shell-sub-index = -1; root.more-y = self.absolute-position.y; root.more-by-key = true; root.more-shown = true; }
-                        }
                     }
                     if root.menu == 5: VerticalLayout {
                         Choice { text: Say.t("Restore", "Restaurar"); shape: Shape.undo; enabled: root.can-restore; first: true; by-key: root.menu-by-key; clicked => { root.close-menu(); root.restore(); } }
@@ -1735,6 +1731,27 @@ export component AppWindow inherits Window {
                     }
                     if root.menu == 4: VerticalLayout {
                         Choice { text: Say.t("Unpin from sidebar", "Quitar de la barra lateral"); shape: Shape.unpin; first: true; by-key: root.menu-by-key; clicked => { root.close-menu(); root.unpin(root.menu-place); } }
+                    }
+                    }
+                }
+                more-footer := VerticalLayout {
+                    visible: root.menu == 3;
+                    x: 0px;
+                    y: main-menu.scroll-h;
+                    width: parent.width;
+                    height: root.menu == 3 ? self.preferred-height : 0px;
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    padding-bottom: 6px;
+                    if root.menu == 3: Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
+                    if root.menu == 3: Choice {
+                        text: Say.t("More options", "Más opciones");
+                        shape: Shape.more;
+                        submenu: true;
+                        enabled: root.selected >= 0 || root.plain-folder;
+                        hovered => { root.menu-hover-shell = 10000; root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.shell-sub-index = -1; root.more-y = self.absolute-position.y; root.more-by-key = false; root.more-shown = true; }
+                        clicked => { root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.shell-sub-index = -1; root.more-y = self.absolute-position.y; root.more-by-key = true; root.more-shown = true; }
+                        right-key => { root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.shell-sub-index = -1; root.more-y = self.absolute-position.y; root.more-by-key = true; root.more-shown = true; }
                     }
                 }
             }
@@ -1940,11 +1957,20 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    if root.more-items.length > 0: Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
+                    if root.more-loading && root.more-items.length == 0: Rectangle {
+                        height: 33px * Look.scale;
+                        Text {
+                            x: 12px;
+                            text: Say.t("Loading...", "Cargando...");
+                            color: Look.muted;
+                            vertical-alignment: center;
+                        }
+                    }
+                    if root.more-items.length > 0 || root.more-loading: Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
                     Choice {
                         text: Say.t("Open Windows menu", "Abrir menú de Windows");
                         shape: Shape.open;
-                        first: root.more-items.length == 0;
+                        first: root.more-items.length == 0 && !root.more-loading;
                         by-key: root.more-by-key;
                         hovered => { root.shell-sub-index = -1; }
                         left-key => { root.more-shown = false; root.more-by-key = false; root.shell-sub-index = -1; }

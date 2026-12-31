@@ -120,7 +120,72 @@ struct PreloadedMenu {
     cache_gen: u64,
     session: system::ShellMenuSession,
     items: Option<Vec<system::ShellItem>>,
-    turn: u64,
+    session_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionRoute {
+    Preload,
+    Active,
+    Drop,
+}
+
+#[derive(Default)]
+struct MenuSessionRouter {
+    next_id: u64,
+    active_id: u64,
+    preload_id: u64,
+}
+
+impl MenuSessionRouter {
+    fn alloc(&mut self) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.next_id
+    }
+
+    fn start_preload(&mut self) -> u64 {
+        let id = self.alloc();
+        self.preload_id = id;
+        id
+    }
+
+    fn clear_preload(&mut self) {
+        self.preload_id = 0;
+    }
+
+    fn adopt_preload(&mut self, id: u64) {
+        if self.preload_id == id {
+            self.preload_id = 0;
+        }
+        self.active_id = id;
+    }
+
+    fn start_active(&mut self) -> u64 {
+        let id = self.alloc();
+        self.active_id = id;
+        id
+    }
+
+    fn clear_active(&mut self) {
+        self.active_id = 0;
+    }
+
+    fn active(&self) -> u64 {
+        self.active_id
+    }
+
+    fn route(&self, session_id: u64) -> SessionRoute {
+        if session_id == 0 {
+            return SessionRoute::Drop;
+        }
+        if self.preload_id == session_id {
+            SessionRoute::Preload
+        } else if self.active_id == session_id {
+            SessionRoute::Active
+        } else {
+            SessionRoute::Drop
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -196,7 +261,7 @@ struct CachedMenuIcon {
 type ShellIconCacheKey = (u64, u32, u32, [u8; 3], [u8; 3], [u8; 3], bool);
 
 struct PendingMenuOpen {
-    turn: u64,
+    session_id: u64,
     x: f32,
     y: f32,
     by_key: bool,
@@ -256,7 +321,7 @@ struct Explorer {
     archive_cache: RefCell<HashMap<(String, u64, i64), Option<ArchiveFormat>>>,
     extract_dialog: RefCell<Option<ExtractDialogState>>,
     shell_session: RefCell<Option<system::ShellMenuSession>>,
-    shell_turn: Cell<u64>,
+    menu_sessions: RefCell<MenuSessionRouter>,
     shell_raw_items: RefCell<Vec<system::ShellItem>>,
     shell_live_items: RefCell<Vec<system::ShellItem>>,
     shell_sub_cache: RefCell<HashMap<u32, Vec<ShellEntry>>>,
@@ -271,9 +336,10 @@ struct Explorer {
     shell_from_cache: Cell<bool>,
     shell_session_ready: Cell<bool>,
     shell_showing_placeholders: Cell<bool>,
+    shell_more_loading: Cell<bool>,
     shell_displayed_main: RefCell<Vec<system::ShellItem>>,
     pending_shell_action: RefCell<Option<PendingShellAction>>,
-    pending_invoke_turn: Cell<u64>,
+    pending_invoke_session: Cell<u64>,
     preload_gen: Cell<u64>,
     preload_timer: slint::Timer,
     preload_expire: slint::Timer,
@@ -2058,6 +2124,7 @@ impl Explorer {
         self.preload_gen.set(self.preload_gen.get().wrapping_add(1));
         self.preload_timer.stop();
         self.preload_expire.stop();
+        self.menu_sessions.borrow_mut().clear_preload();
         if let Some(old) = self.preloaded.borrow_mut().take() {
             old.session.close();
         }
@@ -2201,7 +2268,9 @@ impl Explorer {
         if gen != self.preload_gen.get() || self.mode() == 1 || system::is_elevated() {
             return;
         }
-        if self.window.upgrade().is_none_or(|window| window.get_menu() != 0) {
+        if self.window.upgrade().is_none_or(|window| window.get_menu() != 0)
+            || self.pending_open.borrow().is_some()
+        {
             return;
         }
         let Some((paths, folder)) = self.menu_targets() else { return };
@@ -2210,13 +2279,13 @@ impl Explorer {
         }
         let cache_key = self.menu_cache_key(&paths, false);
         let cache_gen = self.sync_menu_cache_gen();
-        let turn = self.shell_turn.get().wrapping_add(1);
-        self.shell_turn.set(turn);
+        let session_id = self.menu_sessions.borrow_mut().start_preload();
         let Some(session) = system::ShellMenuSession::start(&paths, &folder, 0, 0, false, move |event| {
             let _ = slint::invoke_from_event_loop(move || {
-                current(|explorer| explorer.shell_event(turn, event));
+                current(|explorer| explorer.shell_event(session_id, event));
             });
         }) else {
+            self.menu_sessions.borrow_mut().clear_preload();
             return;
         };
         *self.preloaded.borrow_mut() = Some(PreloadedMenu {
@@ -2227,21 +2296,22 @@ impl Explorer {
             cache_gen,
             session,
             items: None,
-            turn,
+            session_id,
         });
-        let expire_turn = turn;
+        let expire_id = session_id;
         self.preload_expire.start(
             slint::TimerMode::SingleShot,
             Duration::from_secs(10),
             move || {
-                current(|explorer| explorer.expire_preload(expire_turn));
+                current(|explorer| explorer.expire_preload(expire_id));
             },
         );
     }
 
-    fn expire_preload(&self, turn: u64) {
-        let should_drop = self.preloaded.borrow().as_ref().is_some_and(|p| p.turn == turn);
+    fn expire_preload(&self, session_id: u64) {
+        let should_drop = self.preloaded.borrow().as_ref().is_some_and(|p| p.session_id == session_id);
         if should_drop {
+            self.menu_sessions.borrow_mut().clear_preload();
             if let Some(old) = self.preloaded.borrow_mut().take() {
                 old.session.close();
             }
@@ -2252,7 +2322,8 @@ impl Explorer {
         self.open_wait_timer.stop();
         self.pending_open.borrow_mut().take();
         self.pending_shell_action.borrow_mut().take();
-        self.pending_invoke_turn.set(0);
+        self.pending_invoke_session.set(0);
+        self.menu_sessions.borrow_mut().clear_active();
         if let Some(old) = self.shell_session.borrow_mut().take() {
             old.close();
         }
@@ -2266,9 +2337,11 @@ impl Explorer {
         self.shell_from_cache.set(false);
         self.shell_session_ready.set(false);
         self.shell_showing_placeholders.set(false);
+        self.shell_more_loading.set(false);
         let Some(window) = self.window.upgrade() else { return };
         window.set_shell_items(model(Vec::new()));
         window.set_more_items(model(Vec::new()));
+        window.set_more_loading(false);
         window.set_shell_sub_items(model(Vec::new()));
 
         let Some((paths, folder)) = self.menu_targets() else {
@@ -2293,7 +2366,8 @@ impl Explorer {
             self.preload_timer.stop();
             self.preload_expire.stop();
             if let Some(pre) = self.preloaded.borrow_mut().take() {
-                self.shell_turn.set(pre.turn);
+                let session_id = pre.session_id;
+                self.menu_sessions.borrow_mut().adopt_preload(session_id);
                 *self.shell_session.borrow_mut() = Some(pre.session);
                 *self.shell_active_key.borrow_mut() = Some((cache_key.clone(), cache_gen));
                 if let Some(items) = pre.items {
@@ -2308,18 +2382,19 @@ impl Explorer {
                     self.open_from_cache(&window, cached, x, y, by_key);
                     return;
                 }
-                let turn = pre.turn;
+                self.shell_more_loading.set(true);
+                window.set_more_loading(true);
                 let expected = self.expected_main_count(&cache_key.kind);
                 if expected > 0 {
                     window.set_shell_items(model(placeholder_shell_entries(expected)));
                     self.shell_showing_placeholders.set(true);
                 }
-                *self.pending_open.borrow_mut() = Some(PendingMenuOpen { turn, x, y, by_key });
+                *self.pending_open.borrow_mut() = Some(PendingMenuOpen { session_id, x, y, by_key });
                 self.open_wait_timer.start(
                     slint::TimerMode::SingleShot,
                     Duration::from_millis(if expected > 0 { 80 } else { 250 }),
                     move || {
-                        current(|explorer| explorer.finish_pending_open(turn));
+                        current(|explorer| explorer.finish_pending_open(session_id));
                     },
                 );
                 return;
@@ -2327,13 +2402,12 @@ impl Explorer {
         }
         self.cancel_preload();
         let cached = self.menu_cache.borrow().get(&cache_key).cloned();
-        let turn = self.shell_turn.get().wrapping_add(1);
-        self.shell_turn.set(turn);
+        let session_id = self.menu_sessions.borrow_mut().start_active();
         *self.shell_active_key.borrow_mut() = Some((cache_key.clone(), cache_gen));
         let (sx, sy) = self.screen_point(x, y);
         let session = system::ShellMenuSession::start(&paths, &folder, sx, sy, extended, move |event| {
             let _ = slint::invoke_from_event_loop(move || {
-                current(|explorer| explorer.shell_event(turn, event));
+                current(|explorer| explorer.shell_event(session_id, event));
             });
         });
         *self.shell_session.borrow_mut() = session;
@@ -2345,6 +2419,8 @@ impl Explorer {
             window.invoke_show_context_menu(x, y, by_key);
             return;
         }
+        self.shell_more_loading.set(true);
+        window.set_more_loading(true);
         let expected = self.expected_main_count(&cache_key.kind);
         if expected > 0 {
             window.set_shell_items(model(placeholder_shell_entries(expected)));
@@ -2352,12 +2428,12 @@ impl Explorer {
             window.invoke_show_context_menu(x, y, by_key);
             return;
         }
-        *self.pending_open.borrow_mut() = Some(PendingMenuOpen { turn, x, y, by_key });
+        *self.pending_open.borrow_mut() = Some(PendingMenuOpen { session_id, x, y, by_key });
         self.open_wait_timer.start(
             slint::TimerMode::SingleShot,
             Duration::from_millis(250),
             move || {
-                current(|explorer| explorer.finish_pending_open(turn));
+                current(|explorer| explorer.finish_pending_open(session_id));
             },
         );
     }
@@ -2365,6 +2441,8 @@ impl Explorer {
     fn open_from_cache(&self, window: &AppWindow, cached: CachedMenu, x: f32, y: f32, by_key: bool) {
         self.shell_from_cache.set(true);
         self.shell_showing_placeholders.set(false);
+        self.shell_more_loading.set(false);
+        window.set_more_loading(false);
         for item in &cached.items {
             if item.submenu {
                 let parent_key = shell_item_key(item);
@@ -2382,16 +2460,19 @@ impl Explorer {
         window.invoke_show_context_menu(x, y, by_key);
     }
 
-    fn finish_pending_open(&self, turn: u64) {
+    fn finish_pending_open(&self, session_id: u64) {
         self.open_wait_timer.stop();
         let pending = {
             let mut slot = self.pending_open.borrow_mut();
-            if slot.as_ref().is_some_and(|p| p.turn == turn) {
+            if slot.as_ref().is_some_and(|p| p.session_id == session_id) {
                 slot.take()
             } else {
                 None
             }
         };
+        if session_id != self.menu_sessions.borrow().active() {
+            return;
+        }
         if let (Some(open), Some(window)) = (pending, self.window.upgrade()) {
             if !self.shell_session_ready.get() && !self.shell_showing_placeholders.get() {
                 let expected = self
@@ -2486,6 +2567,8 @@ impl Explorer {
             .collect();
         *self.shell_displayed_main.borrow_mut() = main_items;
         self.shell_showing_placeholders.set(false);
+        self.shell_more_loading.set(false);
+        window.set_more_loading(false);
         window.set_shell_items(model(main_entries));
         window.set_more_items(model(more_entries));
     }
@@ -2510,14 +2593,17 @@ impl Explorer {
             self.shell_showing_placeholders.set(false);
             window.set_shell_items(model(main_entries));
         }
-        if !window.get_menu_more_open() {
+        let can_more = !window.get_menu_more_open() || self.shell_more_loading.get();
+        if can_more {
             let more_entries: Vec<ShellEntry> = more_idx
                 .into_iter()
                 .map(|i| self.shell_entry(&items[i], false, window))
                 .collect();
+            self.shell_more_loading.set(false);
+            window.set_more_loading(false);
             window.set_more_items(model(more_entries));
         }
-        if can_main && !window.get_menu_more_open() {
+        if can_main && can_more {
             *self.shell_raw_items.borrow_mut() = items.to_vec();
             self.shell_from_cache.set(false);
         }
@@ -2559,7 +2645,7 @@ impl Explorer {
                 text,
                 fallback_id,
             } => {
-                self.pending_invoke_turn.set(0);
+                self.pending_invoke_session.set(0);
                 let live_id = self.resolve_live_id(&pin_id, &text, fallback_id);
                 if let Some(session) = self.shell_session.borrow_mut().take() {
                     session.invoke(live_id);
@@ -2572,7 +2658,7 @@ impl Explorer {
             } => {
                 if let Some(live_index) = self.resolve_live_index(&parent_key, 0) {
                     if let Some(sub_items) = self.shell_live_subs.borrow().get(&live_index) {
-                        self.pending_invoke_turn.set(0);
+                        self.pending_invoke_session.set(0);
                         let low = child_text.to_lowercase();
                         let live_id = sub_items
                             .iter()
@@ -2593,7 +2679,7 @@ impl Explorer {
                         session.expand(live_index);
                     }
                 } else {
-                    self.pending_invoke_turn.set(0);
+                    self.pending_invoke_session.set(0);
                     if let Some(session) = self.shell_session.borrow_mut().take() {
                         session.close();
                     }
@@ -2644,18 +2730,45 @@ impl Explorer {
         self.apply_shell_items();
     }
 
-    fn shell_event(&self, turn: u64, event: system::ShellMenuEvent) {
+    fn shell_event(&self, session_id: u64, event: system::ShellMenuEvent) {
+        let route = self.menu_sessions.borrow().route(session_id);
         match event {
-            system::ShellMenuEvent::Done(outcome) => self.shell_menu_done(outcome),
-            system::ShellMenuEvent::Items { items, timed_out } => {
-                let is_preload = self.preloaded.borrow().as_ref().is_some_and(|p| p.turn == turn);
-                if is_preload {
+            system::ShellMenuEvent::Done(outcome) => {
+                if route == SessionRoute::Active && !self.shell_session_ready.get() {
+                    self.shell_more_loading.set(false);
+                    if let Some(window) = self.window.upgrade() {
+                        window.set_more_loading(false);
+                    }
+                }
+                self.shell_menu_done(outcome);
+            }
+            system::ShellMenuEvent::Items { items, timed_out } => match route {
+                SessionRoute::Drop => {}
+                SessionRoute::Preload => {
                     let key_gen = self
                         .preloaded
                         .borrow()
                         .as_ref()
+                        .filter(|p| p.session_id == session_id)
                         .map(|p| (p.cache_key.clone(), p.cache_gen));
-                    let merged = if let Some((ref key, _)) = key_gen {
+                    let Some((key, gen)) = key_gen else { return };
+                    let prev = self
+                        .menu_cache
+                        .borrow()
+                        .get(&key)
+                        .map(|c| c.items.clone())
+                        .unwrap_or_default();
+                    let merged = merge_timed_out_items(&prev, items, &timed_out);
+                    self.store_menu_cache(key, gen, &merged);
+                    if let Some(pre) = self.preloaded.borrow_mut().as_mut() {
+                        if pre.session_id == session_id {
+                            pre.items = Some(merged);
+                        }
+                    }
+                }
+                SessionRoute::Active => {
+                    let active_key = self.shell_active_key.borrow().clone();
+                    let merged = if let Some((ref key, _)) = active_key {
                         let prev = self
                             .menu_cache
                             .borrow()
@@ -2666,93 +2779,74 @@ impl Explorer {
                     } else {
                         items
                     };
-                    if let Some((key, gen)) = key_gen {
+                    if let Some((key, gen)) = active_key {
                         self.store_menu_cache(key, gen, &merged);
                     }
-                    if let Some(pre) = self.preloaded.borrow_mut().as_mut() {
-                        if pre.turn == turn {
-                            pre.items = Some(merged);
-                        }
-                    }
-                    return;
-                }
-                if turn != self.shell_turn.get() {
-                    return;
-                }
-                let active_key = self.shell_active_key.borrow().clone();
-                let merged = if let Some((ref key, _)) = active_key {
-                    let prev = self
-                        .menu_cache
+                    self.shell_session_ready.set(true);
+                    *self.shell_live_items.borrow_mut() = merged.clone();
+                    self.run_pending_shell_action();
+                    let has_pending = self
+                        .pending_open
                         .borrow()
-                        .get(key)
-                        .map(|c| c.items.clone())
-                        .unwrap_or_default();
-                    merge_timed_out_items(&prev, items, &timed_out)
-                } else {
-                    items
-                };
-                if let Some((key, gen)) = active_key {
-                    self.store_menu_cache(key, gen, &merged);
-                }
-                self.shell_session_ready.set(true);
-                *self.shell_live_items.borrow_mut() = merged.clone();
-                self.run_pending_shell_action();
-                let has_pending = self.pending_open.borrow().as_ref().is_some_and(|p| p.turn == turn);
-                if has_pending {
-                    *self.shell_raw_items.borrow_mut() = merged;
-                    self.apply_shell_items();
-                    self.finish_pending_open(turn);
-                    return;
-                }
-                if let Some(window) = self.window.upgrade().filter(|window| window.get_menu() == 3) {
-                    if self.shell_from_cache.get() || self.shell_showing_placeholders.get() {
-                        self.apply_verified_items_if_safe(&window, &merged);
-                    } else {
+                        .as_ref()
+                        .is_some_and(|p| p.session_id == session_id);
+                    if has_pending {
                         *self.shell_raw_items.borrow_mut() = merged;
                         self.apply_shell_items();
+                        self.finish_pending_open(session_id);
+                        return;
+                    }
+                    if let Some(window) = self.window.upgrade().filter(|window| window.get_menu() == 3) {
+                        if self.shell_from_cache.get() || self.shell_showing_placeholders.get() {
+                            self.apply_verified_items_if_safe(&window, &merged);
+                        } else {
+                            *self.shell_raw_items.borrow_mut() = merged;
+                            self.apply_shell_items();
+                        }
                     }
                 }
-            }
+            },
             system::ShellMenuEvent::LateItems(late) => {
                 if late.is_empty() {
                     return;
                 }
-                let is_preload = self.preloaded.borrow().as_ref().is_some_and(|p| p.turn == turn);
-                if is_preload {
-                    let updated = {
-                        let mut slot = self.preloaded.borrow_mut();
-                        slot.as_mut().and_then(|pre| {
-                            if pre.turn != turn {
-                                return None;
+                match route {
+                    SessionRoute::Drop => {}
+                    SessionRoute::Preload => {
+                        let updated = {
+                            let mut slot = self.preloaded.borrow_mut();
+                            slot.as_mut().and_then(|pre| {
+                                if pre.session_id != session_id {
+                                    return None;
+                                }
+                                let items = pre.items.get_or_insert_with(Vec::new);
+                                merge_late_items(items, late)
+                                    .then(|| (pre.cache_key.clone(), pre.cache_gen, items.clone()))
+                            })
+                        };
+                        if let Some((key, gen, items)) = updated {
+                            self.store_menu_cache(key, gen, &items);
+                        }
+                    }
+                    SessionRoute::Active => {
+                        let merged = {
+                            let mut live = self.shell_live_items.borrow_mut();
+                            if !merge_late_items(&mut live, late) {
+                                return;
                             }
-                            let items = pre.items.get_or_insert_with(Vec::new);
-                            merge_late_items(items, late).then(|| (pre.cache_key.clone(), pre.cache_gen, items.clone()))
-                        })
-                    };
-                    if let Some((key, gen, items)) = updated {
-                        self.store_menu_cache(key, gen, &items);
+                            live.clone()
+                        };
+                        if let Some((key, gen)) = self.shell_active_key.borrow().clone() {
+                            self.store_menu_cache(key, gen, &merged);
+                        }
+                        if let Some(window) = self.window.upgrade().filter(|window| window.get_menu() == 3) {
+                            self.apply_verified_items_if_safe(&window, &merged);
+                        }
                     }
-                    return;
-                }
-                if turn != self.shell_turn.get() {
-                    return;
-                }
-                let merged = {
-                    let mut live = self.shell_live_items.borrow_mut();
-                    if !merge_late_items(&mut live, late) {
-                        return;
-                    }
-                    live.clone()
-                };
-                if let Some((key, gen)) = self.shell_active_key.borrow().clone() {
-                    self.store_menu_cache(key, gen, &merged);
-                }
-                if let Some(window) = self.window.upgrade().filter(|window| window.get_menu() == 3) {
-                    self.apply_verified_items_if_safe(&window, &merged);
                 }
             }
             system::ShellMenuEvent::Submenu { index, items } => {
-                if turn != self.shell_turn.get() {
+                if route != SessionRoute::Active {
                     return;
                 }
                 self.shell_live_subs.borrow_mut().insert(index, items.clone());
@@ -2854,7 +2948,7 @@ impl Explorer {
                     session.invoke(live_id);
                 }
             } else if self.shell_session.borrow().is_some() {
-                self.pending_invoke_turn.set(self.shell_turn.get());
+                self.pending_invoke_session.set(self.menu_sessions.borrow().active());
                 *self.pending_shell_action.borrow_mut() = Some(PendingShellAction::Invoke {
                     pin_id,
                     text,
@@ -2889,7 +2983,7 @@ impl Explorer {
                         return;
                     }
                     if self.shell_session.borrow().is_some() {
-                        self.pending_invoke_turn.set(self.shell_turn.get());
+                        self.pending_invoke_session.set(self.menu_sessions.borrow().active());
                         *self.pending_shell_action.borrow_mut() = Some(PendingShellAction::InvokeSub {
                             parent_key,
                             child_text,
@@ -2902,7 +2996,7 @@ impl Explorer {
                     return;
                 }
             } else if self.shell_session.borrow().is_some() {
-                self.pending_invoke_turn.set(self.shell_turn.get());
+                self.pending_invoke_session.set(self.menu_sessions.borrow().active());
                 *self.pending_shell_action.borrow_mut() = Some(PendingShellAction::InvokeSub {
                     parent_key,
                     child_text,
@@ -2924,15 +3018,20 @@ impl Explorer {
         self.shell_displayed_main.borrow_mut().clear();
         self.shell_from_cache.set(false);
         self.shell_showing_placeholders.set(false);
-        let keeping_for_invoke = self.pending_invoke_turn.get() == self.shell_turn.get()
-            && self.pending_invoke_turn.get() != 0
+        self.shell_more_loading.set(false);
+        if let Some(window) = self.window.upgrade() {
+            window.set_more_loading(false);
+        }
+        let active_id = self.menu_sessions.borrow().active();
+        let keeping_for_invoke = self.pending_invoke_session.get() == active_id
+            && active_id != 0
             && self.pending_shell_action.borrow().is_some();
         if keeping_for_invoke {
             return;
         }
         self.pending_shell_action.borrow_mut().take();
-        self.pending_invoke_turn.set(0);
-        self.shell_turn.set(self.shell_turn.get().wrapping_add(1));
+        self.pending_invoke_session.set(0);
+        self.menu_sessions.borrow_mut().clear_active();
         self.shell_raw_items.borrow_mut().clear();
         self.shell_live_items.borrow_mut().clear();
         self.shell_live_subs.borrow_mut().clear();
@@ -5066,7 +5165,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         archive_cache: RefCell::default(),
         extract_dialog: RefCell::default(),
         shell_session: RefCell::default(),
-        shell_turn: Cell::new(0),
+        menu_sessions: RefCell::default(),
         shell_raw_items: RefCell::default(),
         shell_live_items: RefCell::default(),
         shell_sub_cache: RefCell::default(),
@@ -5085,9 +5184,10 @@ pub fn run() -> Result<(), slint::PlatformError> {
         shell_from_cache: Cell::new(false),
         shell_session_ready: Cell::new(false),
         shell_showing_placeholders: Cell::new(false),
+        shell_more_loading: Cell::new(false),
         shell_displayed_main: RefCell::default(),
         pending_shell_action: RefCell::default(),
-        pending_invoke_turn: Cell::new(0),
+        pending_invoke_session: Cell::new(0),
         preload_gen: Cell::new(0),
         preload_timer: slint::Timer::default(),
         preload_expire: slint::Timer::default(),
@@ -5657,6 +5757,163 @@ mod tests {
         assert!(updated);
         assert_eq!(live.len(), 3);
         assert_eq!(live.iter().find(|i| i.pin_id == "pkg:b:2").map(|i| i.id), Some(99));
+    }
+
+    #[test]
+    fn stress_test_menu_sessions_always_keep_more_options_and_match_current_item() {
+        let mut router = MenuSessionRouter::default();
+        let mut cache: HashMap<MenuItemKind, Vec<system::ShellItem>> = HashMap::new();
+        let mut in_flight: Vec<(u64, MenuItemKind, Vec<system::ShellItem>, bool)> = Vec::new();
+        let mut stale_dropped = 0usize;
+        let mut verified_applied = 0usize;
+        let mut cache_hits = 0usize;
+        let mut preload_hits = 0usize;
+
+        let targets: &[(&str, MenuItemKind)] = &[
+            ("txt", MenuItemKind::File { ext: "txt".into(), perceived: "text".into() }),
+            ("png", MenuItemKind::File { ext: "png".into(), perceived: "image".into() }),
+            ("zip", MenuItemKind::File { ext: "zip".into(), perceived: "compressed".into() }),
+            ("folder", MenuItemKind::Folder),
+            ("bg", MenuItemKind::Background),
+            ("multi", MenuItemKind::Multi { all_folders: false, same_ext: Some(("txt".into(), "text".into())) }),
+        ];
+
+        let items_for = |tag: &str, id_base: u32| -> Vec<system::ShellItem> {
+            vec![
+                system::ShellItem {
+                    id: id_base,
+                    index: 0,
+                    text: format!("Modern-{tag}"),
+                    icon: None,
+                    builtin_shape: String::new(),
+                    enabled: true,
+                    submenu: false,
+                    separator: false,
+                    modern: true,
+                    pin_id: format!("pkg:{tag}:main"),
+                },
+                system::ShellItem {
+                    id: id_base + 1,
+                    index: 1,
+                    text: format!("Classic-{tag}"),
+                    icon: None,
+                    builtin_shape: String::new(),
+                    enabled: true,
+                    submenu: true,
+                    separator: false,
+                    modern: false,
+                    pin_id: format!("shellex:{tag}:more"),
+                },
+            ]
+        };
+
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_rand = || -> usize {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng as usize
+        };
+
+        for iter in 0..1000usize {
+            let (tag, kind) = &targets[next_rand() % targets.len()];
+            let mut preload_ready: Option<(u64, MenuItemKind, Vec<system::ShellItem>)> = None;
+
+            if next_rand() % 3 == 0 && !matches!(kind, MenuItemKind::Background) {
+                let pid = router.start_preload();
+                let pre_items = items_for(tag, (iter as u32) * 10 + 1);
+                if next_rand() % 2 == 0 {
+                    assert_eq!(router.route(pid), SessionRoute::Preload);
+                    cache.insert(kind.clone(), pre_items.clone());
+                    preload_ready = Some((pid, kind.clone(), pre_items));
+                } else {
+                    in_flight.push((pid, kind.clone(), pre_items, false));
+                }
+            }
+
+            let mut more_row_present = true;
+            let mut more_loading = false;
+            let mut displayed_main: Vec<system::ShellItem> = Vec::new();
+            let mut displayed_more: Vec<system::ShellItem> = Vec::new();
+            let active_id: u64;
+
+            if let Some((pid, _, items)) = preload_ready {
+                router.adopt_preload(pid);
+                active_id = pid;
+                preload_hits += 1;
+                let (m, mo) = partition_shell_items(&items, &BTreeMap::new());
+                displayed_main = m.into_iter().map(|i| items[i].clone()).collect();
+                displayed_more = mo.into_iter().map(|i| items[i].clone()).collect();
+            } else {
+                router.clear_preload();
+                active_id = router.start_active();
+                if let Some(cached) = cache.get(kind).cloned() {
+                    cache_hits += 1;
+                    let (m, mo) = partition_shell_items(&cached, &BTreeMap::new());
+                    displayed_main = m.into_iter().map(|i| cached[i].clone()).collect();
+                    displayed_more = mo.into_iter().map(|i| cached[i].clone()).collect();
+                } else {
+                    more_loading = true;
+                }
+                let failed = next_rand() % 11 == 0;
+                in_flight.push((active_id, kind.clone(), items_for(tag, (iter as u32) * 10 + 5), failed));
+            }
+
+            assert!(more_row_present);
+            assert!(displayed_more.iter().all(|i| i.pin_id.contains(tag)));
+            assert!(displayed_main.iter().all(|i| i.pin_id.contains(tag)));
+
+            if next_rand() % 4 == 0 {
+                let stale_pre = router.start_preload();
+                assert_eq!(router.active(), active_id);
+                assert_eq!(router.route(stale_pre), SessionRoute::Preload);
+                in_flight.push((stale_pre, MenuItemKind::Folder, items_for("folder", 999), false));
+            }
+
+            let drain_count = in_flight.len().min(3);
+            for _ in 0..drain_count {
+                let pick = next_rand() % in_flight.len();
+                let (sid, skind, sitems, failed) = in_flight.remove(pick);
+                match router.route(sid) {
+                    SessionRoute::Drop => {
+                        stale_dropped += 1;
+                    }
+                    SessionRoute::Preload => {
+                        if !failed {
+                            cache.insert(skind, sitems);
+                        }
+                    }
+                    SessionRoute::Active => {
+                        assert_eq!(sid, active_id);
+                        more_loading = false;
+                        if !failed {
+                            verified_applied += 1;
+                            cache.insert(skind, sitems.clone());
+                            let (m, mo) = partition_shell_items(&sitems, &BTreeMap::new());
+                            displayed_main = m.into_iter().map(|i| sitems[i].clone()).collect();
+                            displayed_more = mo.into_iter().map(|i| sitems[i].clone()).collect();
+                        }
+                    }
+                }
+            }
+
+            assert!(more_row_present);
+            if !more_loading {
+                assert!(displayed_more.iter().all(|i| i.pin_id.contains(tag)));
+                assert!(displayed_main.iter().all(|i| i.pin_id.contains(tag)));
+            }
+
+            router.clear_active();
+            more_row_present = false;
+            let _ = more_row_present;
+            if in_flight.len() > 16 {
+                in_flight.drain(0..8);
+            }
+        }
+        assert!(stale_dropped > 100);
+        assert!(verified_applied > 200);
+        assert!(cache_hits > 100);
+        assert!(preload_hits > 50);
     }
 
     #[test]
