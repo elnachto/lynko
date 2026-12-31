@@ -50,6 +50,16 @@ pub enum MenuOutcome {
     Hung,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MenuLocation {
+    pub parent: String,
+    pub volume: String,
+    pub drive_type: u32,
+    pub sfgao: u32,
+    pub cloud_attrs: u32,
+    pub sync_root_id: Option<i64>,
+}
+
 #[derive(Clone)]
 pub struct ShellItem {
     pub id: u32,

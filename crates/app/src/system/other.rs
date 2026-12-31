@@ -89,6 +89,22 @@ pub fn perceived_type(_extension: &str) -> String {
     String::new()
 }
 
+pub fn menu_location(paths: &[String], folder: &str) -> super::MenuLocation {
+    let parent = if let Some(first) = paths.first() {
+        if std::path::Path::new(first).is_dir() {
+            first.to_lowercase()
+        } else {
+            crate::folder::outer(first).unwrap_or_else(|| folder.to_string()).to_lowercase()
+        }
+    } else {
+        folder.to_lowercase()
+    };
+    super::MenuLocation {
+        parent,
+        ..Default::default()
+    }
+}
+
 pub struct MenuRegistryWatch;
 
 impl MenuRegistryWatch {

@@ -117,6 +117,7 @@ struct PreloadedMenu {
     folder: String,
     extended: bool,
     cache_key: MenuCacheKey,
+    location: system::MenuLocation,
     cache_gen: u64,
     session: system::ShellMenuSession,
     items: Option<Vec<system::ShellItem>>,
@@ -205,25 +206,36 @@ struct MenuCacheKey {
     dark: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocationScope {
+    VolumeAndSyncRoot,
+    ParentFolder,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastClickMatch {
+    Found(u32),
+    Missing,
+    Ambiguous,
+}
+
 #[derive(Clone)]
 struct CachedMenu {
     items: Vec<system::ShellItem>,
     submenus: HashMap<String, Vec<system::ShellItem>>,
+    location: system::MenuLocation,
 }
 
 enum PendingShellAction {
     Invoke {
-        pin_id: String,
-        text: String,
-        fallback_id: u32,
+        identity: String,
     },
     InvokeSub {
-        parent_key: String,
-        child_text: String,
-        fallback_id: u32,
+        parent_identity: String,
+        child_identity: String,
     },
     Expand {
-        parent_key: String,
+        parent_identity: String,
         display_index: u32,
     },
 }
@@ -329,10 +341,12 @@ struct Explorer {
     shell_cached_subs: RefCell<HashMap<u32, (String, Vec<system::ShellItem>)>>,
     shell_icon_cache: RefCell<HashMap<ShellIconCacheKey, CachedMenuIcon>>,
     menu_cache: RefCell<HashMap<MenuCacheKey, CachedMenu>>,
+    location_dependent: RefCell<HashMap<String, LocationScope>>,
     expected_counts: RefCell<HashMap<MenuItemKind, usize>>,
     menu_cache_gen: Cell<u64>,
     menu_reg_watch: Option<system::MenuRegistryWatch>,
     shell_active_key: RefCell<Option<(MenuCacheKey, u64)>>,
+    shell_active_location: RefCell<system::MenuLocation>,
     shell_from_cache: Cell<bool>,
     shell_session_ready: Cell<bool>,
     shell_showing_placeholders: Cell<bool>,
@@ -879,22 +893,152 @@ fn can_update_menu_in_place(
 
 fn placeholder_shell_entries(count: usize) -> Vec<ShellEntry> {
     (0..count)
-        .map(|_| ShellEntry {
-            id: 0,
-            index: -1,
-            text: Default::default(),
-            icon: Image::default(),
-            has_icon: false,
-            icon_extra: 0.0,
-            builtin_shape: Default::default(),
-            enabled: false,
-            submenu: false,
-            separator: false,
-            pin_id: Default::default(),
-            pinned: false,
-            loading: true,
-        })
+        .map(|_| placeholder_shell_entry())
         .collect()
+}
+
+fn placeholder_shell_entry() -> ShellEntry {
+    ShellEntry {
+        id: 0,
+        index: -1,
+        text: Default::default(),
+        icon: Image::default(),
+        has_icon: false,
+        icon_extra: 0.0,
+        builtin_shape: Default::default(),
+        enabled: false,
+        submenu: false,
+        separator: false,
+        pin_id: Default::default(),
+        pinned: false,
+        loading: true,
+    }
+}
+
+fn same_volume_and_sync_root(a: &system::MenuLocation, b: &system::MenuLocation) -> bool {
+    !a.volume.is_empty()
+        && a.volume == b.volume
+        && a.drive_type == b.drive_type
+        && a.sync_root_id == b.sync_root_id
+        && a.sfgao == b.sfgao
+        && a.cloud_attrs == b.cloud_attrs
+}
+
+fn same_parent_location(a: &system::MenuLocation, b: &system::MenuLocation) -> bool {
+    !a.parent.is_empty()
+        && a.parent == b.parent
+        && a.sfgao == b.sfgao
+        && a.cloud_attrs == b.cloud_attrs
+}
+
+fn location_matches(
+    cached: &system::MenuLocation,
+    current: &system::MenuLocation,
+    scope: LocationScope,
+) -> bool {
+    match scope {
+        LocationScope::VolumeAndSyncRoot => {
+            same_parent_location(cached, current) || same_volume_and_sync_root(cached, current)
+        }
+        LocationScope::ParentFolder => same_parent_location(cached, current),
+    }
+}
+
+fn item_icon_fingerprint(item: &system::ShellItem) -> (u64, u32, u32, &str) {
+    match &item.icon {
+        Some(pic) => (hash_picture(pic), pic.width, pic.height, item.builtin_shape.as_str()),
+        None => (0, 0, 0, item.builtin_shape.as_str()),
+    }
+}
+
+fn record_location_differences(
+    prev_loc: &system::MenuLocation,
+    prev_items: &[system::ShellItem],
+    new_loc: &system::MenuLocation,
+    new_items: &[system::ShellItem],
+    dependent: &mut HashMap<String, LocationScope>,
+) -> Vec<(String, &'static str)> {
+    if prev_loc == new_loc {
+        return Vec::new();
+    }
+    let scope = if same_volume_and_sync_root(prev_loc, new_loc) {
+        LocationScope::ParentFolder
+    } else {
+        LocationScope::VolumeAndSyncRoot
+    };
+    let prev_map: HashMap<String, &system::ShellItem> = prev_items
+        .iter()
+        .filter(|i| !i.separator)
+        .map(|i| (shell_item_key(i), i))
+        .collect();
+    let new_map: HashMap<String, &system::ShellItem> = new_items
+        .iter()
+        .filter(|i| !i.separator)
+        .map(|i| (shell_item_key(i), i))
+        .collect();
+    let mut keys: HashSet<&str> = HashSet::new();
+    for k in prev_map.keys() {
+        keys.insert(k.as_str());
+    }
+    for k in new_map.keys() {
+        keys.insert(k.as_str());
+    }
+    let mut marked = Vec::new();
+    for key in keys {
+        let reason = match (prev_map.get(key), new_map.get(key)) {
+            (Some(_), None) | (None, Some(_)) => Some("presence"),
+            (Some(a), Some(b)) if a.text != b.text => Some("title"),
+            (Some(a), Some(b)) if a.enabled != b.enabled || a.submenu != b.submenu => Some("state"),
+            (Some(a), Some(b)) if item_icon_fingerprint(a) != item_icon_fingerprint(b) => Some("icon"),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            let entry = dependent.entry(key.to_string()).or_insert(scope);
+            if scope == LocationScope::ParentFolder {
+                *entry = LocationScope::ParentFolder;
+            }
+            marked.push((key.to_string(), reason));
+        }
+    }
+    marked
+}
+
+fn resolve_live_command_by_identity(
+    live_items: &[system::ShellItem],
+    identity: &str,
+) -> FastClickMatch {
+    if identity.is_empty() {
+        return FastClickMatch::Missing;
+    }
+    let mut found: Option<u32> = None;
+    for item in live_items {
+        if !item.submenu && item.pin_id == identity {
+            if found.is_some() {
+                return FastClickMatch::Ambiguous;
+            }
+            found = Some(item.id);
+        }
+    }
+    found.map_or(FastClickMatch::Missing, FastClickMatch::Found)
+}
+
+fn resolve_live_submenu_by_identity(
+    live_items: &[system::ShellItem],
+    identity: &str,
+) -> FastClickMatch {
+    if identity.is_empty() {
+        return FastClickMatch::Missing;
+    }
+    let mut found: Option<u32> = None;
+    for item in live_items {
+        if item.submenu && item.pin_id == identity {
+            if found.is_some() {
+                return FastClickMatch::Ambiguous;
+            }
+            found = Some(item.index);
+        }
+    }
+    found.map_or(FastClickMatch::Missing, FastClickMatch::Found)
 }
 
 impl Explorer {
@@ -2173,6 +2317,7 @@ impl Explorer {
         if reg_gen != self.menu_cache_gen.get() {
             self.menu_cache_gen.set(reg_gen);
             self.menu_cache.borrow_mut().clear();
+            self.location_dependent.borrow_mut().clear();
             self.shell_icon_cache.borrow_mut().clear();
             self.cancel_preload();
         }
@@ -2240,7 +2385,13 @@ impl Explorer {
         }
     }
 
-    fn store_menu_cache(&self, key: MenuCacheKey, gen: u64, items: &[system::ShellItem]) {
+    fn store_menu_cache(
+        &self,
+        key: MenuCacheKey,
+        location: system::MenuLocation,
+        gen: u64,
+        items: &[system::ShellItem],
+    ) {
         if gen != self.sync_menu_cache_gen() {
             return;
         }
@@ -2249,7 +2400,15 @@ impl Explorer {
         self.expected_counts.borrow_mut().insert(key.kind.clone(), main_idx.len());
         let mut cache = self.menu_cache.borrow_mut();
         if let Some(existing) = cache.get_mut(&key) {
+            record_location_differences(
+                &existing.location,
+                &existing.items,
+                &location,
+                items,
+                &mut self.location_dependent.borrow_mut(),
+            );
             existing.items = items.to_vec();
+            existing.location = location;
         } else {
             if cache.len() >= 64 {
                 cache.clear();
@@ -2259,6 +2418,7 @@ impl Explorer {
                 CachedMenu {
                     items: items.to_vec(),
                     submenus: HashMap::new(),
+                    location,
                 },
             );
         }
@@ -2278,6 +2438,7 @@ impl Explorer {
             return;
         }
         let cache_key = self.menu_cache_key(&paths, false);
+        let location = system::menu_location(&paths, &folder);
         let cache_gen = self.sync_menu_cache_gen();
         let session_id = self.menu_sessions.borrow_mut().start_preload();
         let Some(session) = system::ShellMenuSession::start(&paths, &folder, 0, 0, false, move |event| {
@@ -2293,6 +2454,7 @@ impl Explorer {
             folder,
             extended: false,
             cache_key,
+            location,
             cache_gen,
             session,
             items: None,
@@ -2354,6 +2516,7 @@ impl Explorer {
         }
         let extended = !by_key && system::shift_held();
         let cache_key = self.menu_cache_key(&paths, extended);
+        let location = system::menu_location(&paths, &folder);
         let cache_gen = self.sync_menu_cache_gen();
         let matched_preload = self.preloaded.borrow().as_ref().is_some_and(|p| {
             !paths.is_empty()
@@ -2370,6 +2533,7 @@ impl Explorer {
                 self.menu_sessions.borrow_mut().adopt_preload(session_id);
                 *self.shell_session.borrow_mut() = Some(pre.session);
                 *self.shell_active_key.borrow_mut() = Some((cache_key.clone(), cache_gen));
+                *self.shell_active_location.borrow_mut() = pre.location.clone();
                 if let Some(items) = pre.items {
                     self.shell_session_ready.set(true);
                     *self.shell_live_items.borrow_mut() = items.clone();
@@ -2379,7 +2543,7 @@ impl Explorer {
                     return;
                 }
                 if let Some(cached) = self.menu_cache.borrow().get(&cache_key).cloned() {
-                    self.open_from_cache(&window, cached, x, y, by_key);
+                    self.open_from_cache(&window, cached, &location, x, y, by_key);
                     return;
                 }
                 self.shell_more_loading.set(true);
@@ -2404,6 +2568,7 @@ impl Explorer {
         let cached = self.menu_cache.borrow().get(&cache_key).cloned();
         let session_id = self.menu_sessions.borrow_mut().start_active();
         *self.shell_active_key.borrow_mut() = Some((cache_key.clone(), cache_gen));
+        *self.shell_active_location.borrow_mut() = location.clone();
         let (sx, sy) = self.screen_point(x, y);
         let session = system::ShellMenuSession::start(&paths, &folder, sx, sy, extended, move |event| {
             let _ = slint::invoke_from_event_loop(move || {
@@ -2412,7 +2577,7 @@ impl Explorer {
         });
         *self.shell_session.borrow_mut() = session;
         if let Some(cached) = cached {
-            self.open_from_cache(&window, cached, x, y, by_key);
+            self.open_from_cache(&window, cached, &location, x, y, by_key);
             return;
         }
         if self.shell_session.borrow().is_none() {
@@ -2438,25 +2603,70 @@ impl Explorer {
         );
     }
 
-    fn open_from_cache(&self, window: &AppWindow, cached: CachedMenu, x: f32, y: f32, by_key: bool) {
+    fn open_from_cache(
+        &self,
+        window: &AppWindow,
+        cached: CachedMenu,
+        current_loc: &system::MenuLocation,
+        x: f32,
+        y: f32,
+        by_key: bool,
+    ) {
         self.shell_from_cache.set(true);
-        self.shell_showing_placeholders.set(false);
-        self.shell_more_loading.set(false);
-        window.set_more_loading(false);
+        let dep = self.location_dependent.borrow();
+        let item_mismatched = |item: &system::ShellItem| -> bool {
+            if item.separator {
+                return false;
+            }
+            let key = shell_item_key(item);
+            dep.get(&key)
+                .is_some_and(|scope| !location_matches(&cached.location, current_loc, *scope))
+        };
         for item in &cached.items {
-            if item.submenu {
+            if item.submenu && !item_mismatched(item) {
                 let parent_key = shell_item_key(item);
                 if let Some(sub_items) = cached.submenus.get(&parent_key) {
                     let entries = self.shell_entries(sub_items, window);
                     self.shell_sub_cache.borrow_mut().insert(item.index, entries);
                     self.shell_cached_subs
                         .borrow_mut()
-                        .insert(item.index, (parent_key, sub_items.clone()));
+                        .insert(item.index, (item.pin_id.clone(), sub_items.clone()));
                 }
             }
         }
+        let pins = &self.settings.borrow().menu_pins;
+        let (main_idx, more_idx) = partition_shell_items(&cached.items, pins);
+        let mut main_items = Vec::with_capacity(main_idx.len());
+        let mut main_entries = Vec::with_capacity(main_idx.len());
+        let mut has_main_placeholders = false;
+        for i in main_idx {
+            let item = &cached.items[i];
+            main_items.push(item.clone());
+            if item_mismatched(item) {
+                has_main_placeholders = true;
+                main_entries.push(placeholder_shell_entry());
+            } else {
+                main_entries.push(self.shell_entry(item, true, window));
+            }
+        }
+        let mut more_entries = Vec::new();
+        let mut withheld_more = false;
+        for i in more_idx {
+            let item = &cached.items[i];
+            if item_mismatched(item) {
+                withheld_more = true;
+            } else {
+                more_entries.push(self.shell_entry(item, false, window));
+            }
+        }
+        drop(dep);
         *self.shell_raw_items.borrow_mut() = cached.items;
-        self.apply_shell_items();
+        *self.shell_displayed_main.borrow_mut() = main_items;
+        self.shell_showing_placeholders.set(has_main_placeholders);
+        self.shell_more_loading.set(withheld_more);
+        window.set_more_loading(withheld_more);
+        window.set_shell_items(model(main_entries));
+        window.set_more_items(model(more_entries));
         window.invoke_show_context_menu(x, y, by_key);
     }
 
@@ -2609,87 +2819,90 @@ impl Explorer {
         }
     }
 
-    fn resolve_live_id(&self, pin_id: &str, text: &str, fallback_id: u32) -> u32 {
-        let live = self.shell_live_items.borrow();
-        if !pin_id.is_empty() {
-            if let Some(item) = live.iter().find(|item| item.pin_id == pin_id) {
-                return item.id;
+    fn option_unavailable(&self) {
+        self.pending_invoke_session.set(0);
+        if let Some(session) = self.shell_session.borrow_mut().take() {
+            session.close();
+        }
+        self.menu_sessions.borrow_mut().clear_active();
+        if let Some(window) = self.window.upgrade() {
+            if window.get_menu() == 3 {
+                window.set_menu(0);
             }
         }
-        if !text.is_empty() {
-            let low = text.to_lowercase();
-            if let Some(item) = live.iter().find(|item| item.text.to_lowercase() == low) {
-                return item.id;
-            }
-        }
-        fallback_id
-    }
-
-    fn resolve_live_index(&self, parent_key: &str, fallback_index: u32) -> Option<u32> {
-        let live = self.shell_live_items.borrow();
-        live.iter()
-            .find(|item| item.submenu && shell_item_key(item) == parent_key)
-            .map(|item| item.index)
-            .or_else(|| {
-                live.iter()
-                    .find(|item| item.submenu && item.index == fallback_index)
-                    .map(|item| item.index)
-            })
+        self.tell(self.say(
+            "This option is no longer available",
+            "Esta opción ya no está disponible",
+        ));
     }
 
     fn run_pending_shell_action(&self) {
         let Some(action) = self.pending_shell_action.borrow_mut().take() else { return };
         match action {
-            PendingShellAction::Invoke {
-                pin_id,
-                text,
-                fallback_id,
-            } => {
+            PendingShellAction::Invoke { identity } => {
                 self.pending_invoke_session.set(0);
-                let live_id = self.resolve_live_id(&pin_id, &text, fallback_id);
-                if let Some(session) = self.shell_session.borrow_mut().take() {
-                    session.invoke(live_id);
-                }
-            }
-            PendingShellAction::InvokeSub {
-                parent_key,
-                child_text,
-                fallback_id,
-            } => {
-                if let Some(live_index) = self.resolve_live_index(&parent_key, 0) {
-                    if let Some(sub_items) = self.shell_live_subs.borrow().get(&live_index) {
-                        self.pending_invoke_session.set(0);
-                        let low = child_text.to_lowercase();
-                        let live_id = sub_items
-                            .iter()
-                            .find(|item| item.text.to_lowercase() == low)
-                            .map(|item| item.id)
-                            .unwrap_or(fallback_id);
+                let live = self.shell_live_items.borrow();
+                match resolve_live_command_by_identity(&live, &identity) {
+                    FastClickMatch::Found(live_id) => {
+                        drop(live);
                         if let Some(session) = self.shell_session.borrow_mut().take() {
                             session.invoke(live_id);
                         }
-                        return;
                     }
-                    *self.pending_shell_action.borrow_mut() = Some(PendingShellAction::InvokeSub {
-                        parent_key,
-                        child_text,
-                        fallback_id,
-                    });
-                    if let Some(session) = self.shell_session.borrow().as_ref() {
-                        session.expand(live_index);
-                    }
-                } else {
-                    self.pending_invoke_session.set(0);
-                    if let Some(session) = self.shell_session.borrow_mut().take() {
-                        session.close();
+                    FastClickMatch::Missing | FastClickMatch::Ambiguous => {
+                        drop(live);
+                        self.option_unavailable();
                     }
                 }
             }
+            PendingShellAction::InvokeSub {
+                parent_identity,
+                child_identity,
+            } => {
+                let parent_res = {
+                    let live = self.shell_live_items.borrow();
+                    resolve_live_submenu_by_identity(&live, &parent_identity)
+                };
+                let FastClickMatch::Found(live_index) = parent_res else {
+                    self.option_unavailable();
+                    return;
+                };
+                if let Some(sub_items) = self.shell_live_subs.borrow().get(&live_index).cloned() {
+                    self.pending_invoke_session.set(0);
+                    match resolve_live_command_by_identity(&sub_items, &child_identity) {
+                        FastClickMatch::Found(live_id) => {
+                            if let Some(session) = self.shell_session.borrow_mut().take() {
+                                session.invoke(live_id);
+                            }
+                        }
+                        FastClickMatch::Missing | FastClickMatch::Ambiguous => {
+                            self.option_unavailable();
+                        }
+                    }
+                    return;
+                }
+                *self.pending_shell_action.borrow_mut() = Some(PendingShellAction::InvokeSub {
+                    parent_identity,
+                    child_identity,
+                });
+                if let Some(session) = self.shell_session.borrow().as_ref() {
+                    session.expand(live_index);
+                }
+            }
             PendingShellAction::Expand {
-                parent_key,
+                parent_identity,
                 display_index,
             } => {
-                if let Some(live_index) = self.resolve_live_index(&parent_key, display_index) {
+                let live = self.shell_live_items.borrow();
+                let target = match resolve_live_submenu_by_identity(&live, &parent_identity) {
+                    FastClickMatch::Found(idx) => Some(idx),
+                    _ => live
+                        .iter()
+                        .find(|item| item.submenu && item.index == display_index)
+                        .map(|item| item.index),
+                };
+                drop(live);
+                if let Some(live_index) = target {
                     if let Some(session) = self.shell_session.borrow().as_ref() {
                         session.expand(live_index);
                     }
@@ -2745,13 +2958,13 @@ impl Explorer {
             system::ShellMenuEvent::Items { items, timed_out } => match route {
                 SessionRoute::Drop => {}
                 SessionRoute::Preload => {
-                    let key_gen = self
+                    let key_loc_gen = self
                         .preloaded
                         .borrow()
                         .as_ref()
                         .filter(|p| p.session_id == session_id)
-                        .map(|p| (p.cache_key.clone(), p.cache_gen));
-                    let Some((key, gen)) = key_gen else { return };
+                        .map(|p| (p.cache_key.clone(), p.location.clone(), p.cache_gen));
+                    let Some((key, loc, gen)) = key_loc_gen else { return };
                     let prev = self
                         .menu_cache
                         .borrow()
@@ -2759,7 +2972,7 @@ impl Explorer {
                         .map(|c| c.items.clone())
                         .unwrap_or_default();
                     let merged = merge_timed_out_items(&prev, items, &timed_out);
-                    self.store_menu_cache(key, gen, &merged);
+                    self.store_menu_cache(key, loc, gen, &merged);
                     if let Some(pre) = self.preloaded.borrow_mut().as_mut() {
                         if pre.session_id == session_id {
                             pre.items = Some(merged);
@@ -2768,6 +2981,7 @@ impl Explorer {
                 }
                 SessionRoute::Active => {
                     let active_key = self.shell_active_key.borrow().clone();
+                    let active_loc = self.shell_active_location.borrow().clone();
                     let merged = if let Some((ref key, _)) = active_key {
                         let prev = self
                             .menu_cache
@@ -2780,7 +2994,7 @@ impl Explorer {
                         items
                     };
                     if let Some((key, gen)) = active_key {
-                        self.store_menu_cache(key, gen, &merged);
+                        self.store_menu_cache(key, active_loc, gen, &merged);
                     }
                     self.shell_session_ready.set(true);
                     *self.shell_live_items.borrow_mut() = merged.clone();
@@ -2820,12 +3034,13 @@ impl Explorer {
                                     return None;
                                 }
                                 let items = pre.items.get_or_insert_with(Vec::new);
-                                merge_late_items(items, late)
-                                    .then(|| (pre.cache_key.clone(), pre.cache_gen, items.clone()))
+                                merge_late_items(items, late).then(|| {
+                                    (pre.cache_key.clone(), pre.location.clone(), pre.cache_gen, items.clone())
+                                })
                             })
                         };
-                        if let Some((key, gen, items)) = updated {
-                            self.store_menu_cache(key, gen, &items);
+                        if let Some((key, loc, gen, items)) = updated {
+                            self.store_menu_cache(key, loc, gen, &items);
                         }
                     }
                     SessionRoute::Active => {
@@ -2837,7 +3052,8 @@ impl Explorer {
                             live.clone()
                         };
                         if let Some((key, gen)) = self.shell_active_key.borrow().clone() {
-                            self.store_menu_cache(key, gen, &merged);
+                            let active_loc = self.shell_active_location.borrow().clone();
+                            self.store_menu_cache(key, active_loc, gen, &merged);
                         }
                         if let Some(window) = self.window.upgrade().filter(|window| window.get_menu() == 3) {
                             self.apply_verified_items_if_safe(&window, &merged);
@@ -2894,17 +3110,26 @@ impl Explorer {
 
     fn expand_shell(&self, index: u32) {
         let Some(window) = self.window.upgrade() else { return };
-        let parent_key = self
+        let parent_identity = self
             .shell_raw_items
             .borrow()
             .iter()
             .find(|item| item.submenu && item.index == index)
-            .map(shell_item_key)
+            .map(|item| item.pin_id.clone())
             .unwrap_or_default();
+        let resolve_expand = || -> Option<u32> {
+            let live = self.shell_live_items.borrow();
+            match resolve_live_submenu_by_identity(&live, &parent_identity) {
+                FastClickMatch::Found(idx) => Some(idx),
+                _ => (!self.shell_from_cache.get())
+                    .then(|| live.iter().find(|item| item.submenu && item.index == index).map(|item| item.index))
+                    .flatten(),
+            }
+        };
         if let Some(cached) = self.shell_sub_cache.borrow().get(&index).cloned() {
             window.set_shell_sub_items(model(cached));
             if self.shell_session_ready.get() {
-                if let Some(live_idx) = self.resolve_live_index(&parent_key, index) {
+                if let Some(live_idx) = resolve_expand() {
                     if !self.shell_live_subs.borrow().contains_key(&live_idx) {
                         if let Some(session) = self.shell_session.borrow().as_ref() {
                             session.expand(live_idx);
@@ -2913,7 +3138,7 @@ impl Explorer {
                 }
             } else {
                 *self.pending_shell_action.borrow_mut() = Some(PendingShellAction::Expand {
-                    parent_key,
+                    parent_identity,
                     display_index: index,
                 });
             }
@@ -2921,14 +3146,14 @@ impl Explorer {
         }
         window.set_shell_sub_items(model(Vec::new()));
         if self.shell_session_ready.get() {
-            if let Some(live_idx) = self.resolve_live_index(&parent_key, index) {
+            if let Some(live_idx) = resolve_expand() {
                 if let Some(session) = self.shell_session.borrow().as_ref() {
                     session.expand(live_idx);
                 }
             }
         } else {
             *self.pending_shell_action.borrow_mut() = Some(PendingShellAction::Expand {
-                parent_key,
+                parent_identity,
                 display_index: index,
             });
         }
@@ -2940,20 +3165,31 @@ impl Explorer {
             .borrow()
             .iter()
             .find(|item| !item.submenu && item.id == id)
-            .map(|item| (item.pin_id.clone(), item.text.clone()));
-        if let Some((pin_id, text)) = top_match {
+            .map(|item| item.pin_id.clone());
+        if let Some(identity) = top_match {
             if self.shell_session_ready.get() {
-                let live_id = self.resolve_live_id(&pin_id, &text, id);
-                if let Some(session) = self.shell_session.borrow_mut().take() {
-                    session.invoke(live_id);
+                if !self.shell_from_cache.get() {
+                    if let Some(session) = self.shell_session.borrow_mut().take() {
+                        session.invoke(id);
+                    }
+                    return;
+                }
+                let matched = resolve_live_command_by_identity(&self.shell_live_items.borrow(), &identity);
+                match matched {
+                    FastClickMatch::Found(live_id) => {
+                        if let Some(session) = self.shell_session.borrow_mut().take() {
+                            session.invoke(live_id);
+                        }
+                    }
+                    FastClickMatch::Missing | FastClickMatch::Ambiguous => {
+                        self.option_unavailable();
+                    }
                 }
             } else if self.shell_session.borrow().is_some() {
                 self.pending_invoke_session.set(self.menu_sessions.borrow().active());
-                *self.pending_shell_action.borrow_mut() = Some(PendingShellAction::Invoke {
-                    pin_id,
-                    text,
-                    fallback_id: id,
-                });
+                *self.pending_shell_action.borrow_mut() = Some(PendingShellAction::Invoke { identity });
+            } else {
+                self.option_unavailable();
             }
             return;
         }
@@ -2961,49 +3197,61 @@ impl Explorer {
             .shell_cached_subs
             .borrow()
             .values()
-            .find_map(|(parent_key, items)| {
+            .find_map(|(parent_identity, items)| {
                 items
                     .iter()
                     .find(|item| item.id == id)
-                    .map(|item| (parent_key.clone(), item.text.clone()))
+                    .map(|item| (parent_identity.clone(), item.pin_id.clone()))
             });
-        if let Some((parent_key, child_text)) = sub_match {
+        if let Some((parent_identity, child_identity)) = sub_match {
             if self.shell_session_ready.get() {
-                if let Some(live_idx) = self.resolve_live_index(&parent_key, 0) {
-                    if let Some(live_sub) = self.shell_live_subs.borrow().get(&live_idx) {
-                        let low = child_text.to_lowercase();
-                        let live_id = live_sub
-                            .iter()
-                            .find(|item| item.text.to_lowercase() == low)
-                            .map(|item| item.id)
-                            .unwrap_or(id);
-                        if let Some(session) = self.shell_session.borrow_mut().take() {
-                            session.invoke(live_id);
+                let parent_res =
+                    resolve_live_submenu_by_identity(&self.shell_live_items.borrow(), &parent_identity);
+                let FastClickMatch::Found(live_idx) = parent_res else {
+                    self.option_unavailable();
+                    return;
+                };
+                if let Some(live_sub) = self.shell_live_subs.borrow().get(&live_idx).cloned() {
+                    match resolve_live_command_by_identity(&live_sub, &child_identity) {
+                        FastClickMatch::Found(live_id) => {
+                            if let Some(session) = self.shell_session.borrow_mut().take() {
+                                session.invoke(live_id);
+                            }
                         }
-                        return;
-                    }
-                    if self.shell_session.borrow().is_some() {
-                        self.pending_invoke_session.set(self.menu_sessions.borrow().active());
-                        *self.pending_shell_action.borrow_mut() = Some(PendingShellAction::InvokeSub {
-                            parent_key,
-                            child_text,
-                            fallback_id: id,
-                        });
-                        if let Some(session) = self.shell_session.borrow().as_ref() {
-                            session.expand(live_idx);
+                        FastClickMatch::Missing | FastClickMatch::Ambiguous => {
+                            self.option_unavailable();
                         }
                     }
                     return;
                 }
+                if self.shell_session.borrow().is_some() {
+                    self.pending_invoke_session.set(self.menu_sessions.borrow().active());
+                    *self.pending_shell_action.borrow_mut() = Some(PendingShellAction::InvokeSub {
+                        parent_identity,
+                        child_identity,
+                    });
+                    if let Some(session) = self.shell_session.borrow().as_ref() {
+                        session.expand(live_idx);
+                    }
+                } else {
+                    self.option_unavailable();
+                }
+                return;
             } else if self.shell_session.borrow().is_some() {
                 self.pending_invoke_session.set(self.menu_sessions.borrow().active());
                 *self.pending_shell_action.borrow_mut() = Some(PendingShellAction::InvokeSub {
-                    parent_key,
-                    child_text,
-                    fallback_id: id,
+                    parent_identity,
+                    child_identity,
                 });
                 return;
+            } else {
+                self.option_unavailable();
+                return;
             }
+        }
+        if !self.shell_session_ready.get() {
+            self.option_unavailable();
+            return;
         }
         if let Some(session) = self.shell_session.borrow_mut().take() {
             session.invoke(id);
@@ -5173,6 +5421,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         shell_cached_subs: RefCell::default(),
         shell_icon_cache: RefCell::default(),
         menu_cache: RefCell::default(),
+        location_dependent: RefCell::default(),
         expected_counts: RefCell::default(),
         menu_cache_gen: Cell::new(0),
         menu_reg_watch: system::MenuRegistryWatch::start(|| {
@@ -5181,6 +5430,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
             });
         }),
         shell_active_key: RefCell::default(),
+        shell_active_location: RefCell::default(),
         shell_from_cache: Cell::new(false),
         shell_session_ready: Cell::new(false),
         shell_showing_placeholders: Cell::new(false),
@@ -5914,6 +6164,120 @@ mod tests {
         assert!(verified_applied > 200);
         assert!(cache_hits > 100);
         assert!(preload_hits > 50);
+    }
+
+    #[test]
+    fn location_dependent_items_are_detected_and_gated_by_location() {
+        let mk = |id: u32, text: &str, pin: &str, enabled: bool| system::ShellItem {
+            id,
+            index: 0,
+            text: text.to_string(),
+            icon: None,
+            builtin_shape: String::new(),
+            enabled,
+            submenu: false,
+            separator: false,
+            modern: true,
+            pin_id: pin.to_string(),
+        };
+        let loc_a = system::MenuLocation {
+            parent: "c:\\work\\repo".into(),
+            volume: "c:\\".into(),
+            drive_type: 3,
+            sfgao: 0,
+            cloud_attrs: 0,
+            sync_root_id: None,
+        };
+        let loc_b_same_vol = system::MenuLocation {
+            parent: "c:\\work\\plain".into(),
+            volume: "c:\\".into(),
+            drive_type: 3,
+            sfgao: 0,
+            cloud_attrs: 0,
+            sync_root_id: None,
+        };
+        let loc_c_cloud = system::MenuLocation {
+            parent: "c:\\cloud\\docs".into(),
+            volume: "c:\\".into(),
+            drive_type: 3,
+            sfgao: 0,
+            cloud_attrs: 0x0008_0000,
+            sync_root_id: Some(42),
+        };
+        let loc_d_same_cloud = system::MenuLocation {
+            parent: "c:\\cloud\\other".into(),
+            volume: "c:\\".into(),
+            drive_type: 3,
+            sfgao: 0,
+            cloud_attrs: 0x0008_0000,
+            sync_root_id: Some(42),
+        };
+        let mut dep = HashMap::new();
+        let prev = vec![
+            mk(1, "Common", "verb:common", true),
+            mk(2, "RepoAction", "pkg:vcs:open", true),
+        ];
+        let next_same_vol = vec![mk(1, "Common", "verb:common", true)];
+        let diffs1 = record_location_differences(&loc_a, &prev, &loc_b_same_vol, &next_same_vol, &mut dep);
+        assert_eq!(diffs1, vec![("pkg:vcs:open".to_string(), "presence")]);
+        assert_eq!(dep.get("pkg:vcs:open"), Some(&LocationScope::ParentFolder));
+        assert!(!dep.contains_key("verb:common"));
+        assert!(location_matches(&loc_a, &loc_a, LocationScope::ParentFolder));
+        assert!(!location_matches(&loc_a, &loc_b_same_vol, LocationScope::ParentFolder));
+
+        let cloud_items = vec![
+            mk(1, "Common", "verb:common", true),
+            mk(3, "Free up space", "shellex:{1}:cloud", true),
+        ];
+        let diffs2 = record_location_differences(&loc_b_same_vol, &next_same_vol, &loc_c_cloud, &cloud_items, &mut dep);
+        assert_eq!(diffs2, vec![("shellex:{1}:cloud".to_string(), "presence")]);
+        assert_eq!(dep.get("shellex:{1}:cloud"), Some(&LocationScope::VolumeAndSyncRoot));
+        assert!(location_matches(&loc_c_cloud, &loc_d_same_cloud, LocationScope::VolumeAndSyncRoot));
+        assert!(!location_matches(&loc_c_cloud, &loc_b_same_vol, LocationScope::VolumeAndSyncRoot));
+    }
+
+    #[test]
+    fn safe_fast_clicks_resolve_strictly_by_identity() {
+        let mk = |id: u32, text: &str, pin: &str| system::ShellItem {
+            id,
+            index: 0,
+            text: text.to_string(),
+            icon: None,
+            builtin_shape: String::new(),
+            enabled: true,
+            submenu: false,
+            separator: false,
+            modern: true,
+            pin_id: pin.to_string(),
+        };
+        let live = vec![
+            mk(10, "Open", "verb:edit"),
+            mk(20, "Scan", "shellex:{aaaa}:scan"),
+            mk(30, "Scan", "shellex:{bbbb}:scan"),
+            mk(40, "NoId", ""),
+        ];
+        assert_eq!(resolve_live_command_by_identity(&live, "verb:edit"), FastClickMatch::Found(10));
+        assert_eq!(
+            resolve_live_command_by_identity(&live, "shellex:{bbbb}:scan"),
+            FastClickMatch::Found(30)
+        );
+        assert_eq!(resolve_live_command_by_identity(&live, "verb:missing"), FastClickMatch::Missing);
+        assert_eq!(resolve_live_command_by_identity(&live, ""), FastClickMatch::Missing);
+
+        let same_text_missing_id = vec![mk(20, "Scan", "shellex:{bbbb}:scan")];
+        assert_eq!(
+            resolve_live_command_by_identity(&same_text_missing_id, "shellex:{aaaa}:scan"),
+            FastClickMatch::Missing
+        );
+
+        let duplicate_id = vec![
+            mk(20, "Scan", "shellex:{aaaa}:scan"),
+            mk(21, "Scan", "shellex:{aaaa}:scan"),
+        ];
+        assert_eq!(
+            resolve_live_command_by_identity(&duplicate_id, "shellex:{aaaa}:scan"),
+            FastClickMatch::Ambiguous
+        );
     }
 
     #[test]

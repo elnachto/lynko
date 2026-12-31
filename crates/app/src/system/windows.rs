@@ -1,4 +1,4 @@
-use super::{Drive, OpenWithApp, Picture, ShortcutTarget};
+use super::{Drive, MenuLocation, OpenWithApp, Picture, ShortcutTarget};
 use std::collections::HashSet;
 use std::fs::Metadata;
 use std::mem::{size_of, zeroed};
@@ -15,9 +15,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetLogicalDrives,
-    GetVolumeInformationW, SetFileAttributesW, SetFileTime, FILE_ATTRIBUTE_HIDDEN,
-    FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
+    GetVolumeInformationW, GetVolumePathNameW, SetFileAttributesW, SetFileTime,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IDataObject, IPersistFile,
@@ -47,9 +48,9 @@ use windows::Win32::UI::Shell::{
     SHGetFileInfoW, SHLoadIndirectString, SHOpenWithDialog, SHParseDisplayName,
     SHSimpleIDListFromPath, ShellExecuteW, ShellLink, ASSOCF_NONE, ASSOCSTR,
     ASSOCSTR_FRIENDLYAPPNAME, ASSOC_FILTER_RECOMMENDED, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
-    FOS_PICKFOLDERS, OAIF_EXEC, OAIF_HIDE_REGISTRATION, OPENASINFO, SHFILEINFOW, SHGFI_DISPLAYNAME,
-    SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES, SIGDN_FILESYSPATH, SIIGBF_BIGGERSIZEOK,
-    SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SLGP_RAWPATH,
+    FOS_PICKFOLDERS, OAIF_EXEC, OAIF_HIDE_REGISTRATION, OPENASINFO, SHFILEINFOW, SHGFI_ATTRIBUTES,
+    SHGFI_DISPLAYNAME, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES, SIGDN_FILESYSPATH,
+    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, DispatchMessageW, DrawIconEx, GetIconInfo, GetMessageW, PeekMessageW,
@@ -1463,4 +1464,120 @@ pub fn dark() -> Option<bool> {
         w!("AppsUseLightTheme"),
     );
     Some(light == Some(0))
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryW(name: PCWSTR) -> isize;
+    fn GetProcAddress(module: isize, name: *const u8) -> isize;
+}
+
+type CfGetSyncRootInfoByPathFn = unsafe extern "system" fn(
+    file_path: PCWSTR,
+    info_class: u32,
+    info_buffer: *mut std::ffi::c_void,
+    info_buffer_length: u32,
+    returned_length: *mut u32,
+) -> i32;
+
+fn sync_root_id_for_path(path: &str) -> Option<i64> {
+    static FN_PTR: OnceLock<Option<CfGetSyncRootInfoByPathFn>> = OnceLock::new();
+    let func = *FN_PTR.get_or_init(|| unsafe {
+        let module = LoadLibraryW(w!("cldapi.dll"));
+        if module == 0 {
+            return None;
+        }
+        let addr = GetProcAddress(module, b"CfGetSyncRootInfoByPath\0".as_ptr());
+        if addr == 0 {
+            None
+        } else {
+            Some(std::mem::transmute::<isize, CfGetSyncRootInfoByPathFn>(addr))
+        }
+    });
+    let func = func?;
+    let wide = HSTRING::from(path);
+    let mut root_id: i64 = 0;
+    let mut returned: u32 = 0;
+    let hr = unsafe {
+        func(
+            PCWSTR(wide.as_ptr()),
+            0,
+            (&mut root_id as *mut i64).cast(),
+            size_of::<i64>() as u32,
+            &mut returned,
+        )
+    };
+    (hr == 0 && returned >= size_of::<i64>() as u32).then_some(root_id)
+}
+
+const CLOUD_ATTR_MASK: u32 = 0x005C_1400;
+const SFGAO_LOCATION_MASK: u32 = 0x060D_2000;
+
+pub fn menu_location(paths: &[String], folder: &str) -> MenuLocation {
+    let probe = paths.first().map(String::as_str).filter(|p| !p.is_empty()).unwrap_or(folder);
+    let parent = if let Some(first) = paths.first().filter(|p| !p.is_empty()) {
+        if std::path::Path::new(first).is_dir() {
+            first.trim_end_matches('\\').to_ascii_lowercase()
+        } else {
+            crate::folder::outer(first)
+                .unwrap_or_else(|| folder.to_string())
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        }
+    } else {
+        folder.trim_end_matches('\\').to_ascii_lowercase()
+    };
+    if probe.is_empty() {
+        return MenuLocation {
+            parent,
+            ..Default::default()
+        };
+    }
+    let wide_probe = HSTRING::from(probe);
+    let mut vol_buf = [0u16; 260];
+    let volume = if unsafe { GetVolumePathNameW(&wide_probe, &mut vol_buf) }.is_ok() {
+        let len = vol_buf.iter().position(|&c| c == 0).unwrap_or(vol_buf.len());
+        String::from_utf16_lossy(&vol_buf[..len]).to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+    let drive_type = if !volume.is_empty() {
+        unsafe { GetDriveTypeW(&HSTRING::from(volume.as_str())) }
+    } else {
+        0
+    };
+    let raw_attrs = unsafe { GetFileAttributesW(&wide_probe) };
+    let cloud_attrs = if raw_attrs != u32::MAX {
+        raw_attrs & CLOUD_ATTR_MASK
+    } else {
+        0
+    };
+    let mut shfi: SHFILEINFOW = unsafe { zeroed() };
+    let sfgao = if unsafe {
+        SHGetFileInfoW(
+            &wide_probe,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut shfi),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ATTRIBUTES,
+        )
+    } != 0
+    {
+        shfi.dwAttributes & SFGAO_LOCATION_MASK
+    } else {
+        0
+    };
+    let sync_root_id = sync_root_id_for_path(probe).or_else(|| {
+        (!parent.is_empty() && !parent.eq_ignore_ascii_case(probe))
+            .then(|| sync_root_id_for_path(&parent))
+            .flatten()
+    });
+    MenuLocation {
+        parent,
+        volume,
+        drive_type,
+        sfgao,
+        cloud_attrs,
+        sync_root_id,
+    }
 }

@@ -1639,6 +1639,7 @@ struct ModernEntry {
     cmd: IExplorerCommand,
     pkg: PackageInfo,
     clsid: String,
+    pin_id: String,
 }
 
 struct ModernShared {
@@ -1862,6 +1863,7 @@ unsafe fn query_one_modern_verb(
         cmd,
         pkg: pkg.clone(),
         clsid: verb.clsid.clone(),
+        pin_id: pin_id.to_string(),
     });
     Some(WireItem {
         id: MODERN_CMD_BASE + slot,
@@ -1887,9 +1889,11 @@ unsafe fn expand_modern_submenu(
     let Some(parent) = store.get(slot as usize) else { return Vec::new() };
     let pkg = parent.pkg.clone();
     let clsid = parent.clsid.clone();
+    let parent_pin = parent.pin_id.clone();
     let Ok(enumerator) = parent.cmd.EnumSubCommands() else { return Vec::new() };
     let mut items = Vec::new();
     let mut fetched = 0u32;
+    let mut sub_ordinal = 0usize;
     loop {
         let mut next = [None];
         if enumerator.Next(&mut next, Some(&mut fetched)).is_err() || fetched == 0 {
@@ -1946,10 +1950,17 @@ unsafe fn expand_modern_submenu(
             .or_else(|| package_binary_icon(&pkg, &clsid, icon_size))
             .map(to_wire_icon);
         let new_slot = store.len() as u32;
+        let child_pin = if !parent_pin.is_empty() {
+            format!("{parent_pin}#sub{sub_ordinal}")
+        } else {
+            String::new()
+        };
+        sub_ordinal += 1;
         store.push(ModernEntry {
             cmd: sub,
             pkg: pkg.clone(),
             clsid: clsid.clone(),
+            pin_id: child_pin.clone(),
         });
         items.push(WireItem {
             id: MODERN_CMD_BASE + new_slot,
@@ -1961,7 +1972,7 @@ unsafe fn expand_modern_submenu(
             submenu: false,
             separator: false,
             modern: true,
-            pin_id: String::new(),
+            pin_id: child_pin,
         });
         if items.len() >= 64 {
             break;
@@ -2610,6 +2621,7 @@ unsafe fn read_classic_items(
     failed_modern: &[PackageInfo],
     sendto_map: Option<&HashMap<String, String>>,
     fallback_icon: Option<&ResolvedIcon>,
+    parent_pin: &str,
     icon_size: u32,
     is_dark: bool,
     root: bool,
@@ -2618,6 +2630,7 @@ unsafe fn read_classic_items(
     let mut raw_items = Vec::new();
     let mut modern_order: HashMap<String, usize> = HashMap::new();
     let mut sub_icons: HashMap<u32, ResolvedIcon> = HashMap::new();
+    let mut sub_ordinal = 0usize;
     for i in 0..count {
         let mut mii: MENUITEMINFOW = zeroed();
         mii.cbSize = size_of::<MENUITEMINFOW>() as u32;
@@ -2701,7 +2714,15 @@ unsafe fn read_classic_items(
             None
         };
         let pin_id = if !root {
-            String::new()
+            let id = if !verb.is_empty() {
+                format!("subverb:{verb}")
+            } else if !parent_pin.is_empty() {
+                format!("{parent_pin}#sub{sub_ordinal}")
+            } else {
+                String::new()
+            };
+            sub_ordinal += 1;
+            id
         } else if let Some(entry) = matched {
             if !verb.is_empty() {
                 format!("shellex:{}:{verb}", entry.clsid)
@@ -3030,6 +3051,7 @@ unsafe fn execute_session(
             &failed_modern,
             None,
             None,
+            "",
             icon_size,
             is_dark,
             true,
@@ -3037,6 +3059,12 @@ unsafe fn execute_session(
         classic_items = read_items;
         classic_sub_icons = sub_icons;
     }
+
+    let classic_sub_pins: HashMap<u32, String> = classic_items
+        .iter()
+        .filter(|item| item.submenu && !item.pin_id.is_empty())
+        .map(|item| (item.index, item.pin_id.clone()))
+        .collect();
 
     let mut modern_sorted: Vec<(usize, usize, WireItem)> = pending_modern
         .into_iter()
@@ -3142,6 +3170,7 @@ unsafe fn execute_session(
                         finish_messages();
                         let sendto = sendto_cache.get_or_insert_with(build_sendto_icon_map);
                         let empty_titles = HashSet::new();
+                        let parent_pin = classic_sub_pins.get(&index).map(String::as_str).unwrap_or("");
                         read_classic_items(
                             sub,
                             menu,
@@ -3154,6 +3183,7 @@ unsafe fn execute_session(
                             &[],
                             Some(sendto),
                             classic_sub_icons.get(&index),
+                            parent_pin,
                             icon_size,
                             is_dark,
                             false,
