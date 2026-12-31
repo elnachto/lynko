@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Group {
     pub title: String,
@@ -19,6 +21,25 @@ pub struct Line {
     pub title: String,
     pub start: usize,
     pub count: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Shift {
+    pub x: f32,
+    pub y: f32,
+    pub fade: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Motion {
+    pub items: HashMap<usize, Shift>,
+    pub titles: HashSet<usize>,
+}
+
+impl Motion {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.titles.is_empty()
+    }
 }
 
 struct Band<'a> {
@@ -63,8 +84,7 @@ pub fn tall(groups: &[Group], shape: Shape) -> f32 {
     bands(groups, shape).last().map_or(0.0, |band| band.bottom(shape))
 }
 
-pub fn line(groups: &[Group], shape: Shape, at: usize) -> Line {
-    let bands = bands(groups, shape);
+fn line_from(bands: &[Band<'_>], shape: Shape, at: usize) -> Line {
     let Some(band) = bands.iter().rev().find(|band| band.first <= at) else {
         return Line::default();
     };
@@ -92,8 +112,11 @@ pub fn line(groups: &[Group], shape: Shape, at: usize) -> Line {
     }
 }
 
-pub fn line_at(groups: &[Group], shape: Shape, y: f32) -> usize {
-    let bands = bands(groups, shape);
+pub fn line(groups: &[Group], shape: Shape, at: usize) -> Line {
+    line_from(&bands(groups, shape), shape, at)
+}
+
+fn line_at_in(bands: &[Band<'_>], shape: Shape, y: f32) -> usize {
     let Some(band) = bands.iter().rev().find(|band| band.top <= y.max(0.0)) else {
         return 0;
     };
@@ -102,6 +125,10 @@ pub fn line_at(groups: &[Group], shape: Shape, y: f32) -> usize {
     }
     let row = ((y - band.body) / shape.cell.max(1.0)) as usize;
     band.first + band.headed() + row.min(band.rows.saturating_sub(1))
+}
+
+pub fn line_at(groups: &[Group], shape: Shape, y: f32) -> usize {
+    line_at_in(&bands(groups, shape), shape, y)
 }
 
 pub fn hit(groups: &[Group], shape: Shape, column: usize, y: f32) -> Option<usize> {
@@ -170,6 +197,91 @@ pub fn inside(groups: &[Group], shape: Shape, from: (f32, f32), to: (f32, f32)) 
         }
     }
     found
+}
+
+pub fn sort_motion(
+    old_groups: &[Group],
+    old_order: &[usize],
+    old_offset: f32,
+    new_groups: &[Group],
+    new_order: &[usize],
+    shape: Shape,
+    space: f32,
+    part: f32,
+    limit: f32,
+    previous: &Motion,
+    rest: f32,
+) -> Motion {
+    if new_order.is_empty() || space <= 0.0 {
+        return Motion::default();
+    }
+    let old_bands = bands(old_groups, shape);
+    let new_bands = bands(new_groups, shape);
+    let new_tall = new_bands.last().map_or(0.0, |band| band.bottom(shape));
+    let new_offset = old_offset.max(space - new_tall).min(0.0);
+    let mut old_items = HashMap::new();
+    let mut old_titles = Vec::new();
+    if !old_order.is_empty() {
+        let old_first = line_at_in(&old_bands, shape, -old_offset);
+        let old_last = line_at_in(&old_bands, shape, space - old_offset);
+        for at in old_first..=old_last {
+            let line = line_from(&old_bands, shape, at);
+            if !line.title.is_empty() {
+                old_titles.push((line.title, line.top + old_offset));
+                continue;
+            }
+            for column in 0..line.count {
+                let row = line.start + column;
+                let Some(&entry) = old_order.get(row) else { continue };
+                let (extra_x, extra_y) = if rest > 0.0 {
+                    previous
+                        .items
+                        .get(&row)
+                        .map_or((0.0, 0.0), |shift| (shift.x * rest, shift.y * rest))
+                } else {
+                    (0.0, 0.0)
+                };
+                old_items.insert(entry, (column as f32 * part + extra_x, line.top + old_offset + extra_y));
+            }
+        }
+    }
+    let new_first = line_at_in(&new_bands, shape, -new_offset);
+    let new_last = line_at_in(&new_bands, shape, space - new_offset);
+    let mut motion = Motion::default();
+    for at in new_first..=new_last {
+        let line = line_from(&new_bands, shape, at);
+        if !line.title.is_empty() {
+            let screen_y = line.top + new_offset;
+            let stayed = old_titles.iter().any(|(title, y)| *title == line.title && (y - screen_y).abs() < 0.5);
+            if !stayed {
+                motion.titles.insert(at);
+            }
+            continue;
+        }
+        for column in 0..line.count {
+            let row = line.start + column;
+            let Some(&entry) = new_order.get(row) else { continue };
+            let new_x = column as f32 * part;
+            let new_y = line.top + new_offset;
+            let shift = match old_items.get(&entry) {
+                Some(&(old_x, old_y)) => {
+                    let (dx, dy) = (old_x - new_x, old_y - new_y);
+                    let dist = dx.hypot(dy);
+                    if dist < 0.5 {
+                        continue;
+                    }
+                    if dist > limit {
+                        Shift { x: 0.0, y: 0.0, fade: true }
+                    } else {
+                        Shift { x: dx, y: dy, fade: false }
+                    }
+                }
+                None => Shift { x: 0.0, y: 0.0, fade: true },
+            };
+            motion.items.insert(row, shift);
+        }
+    }
+    motion
 }
 
 #[cfg(test)]
@@ -243,5 +355,74 @@ mod tests {
         assert_eq!(inside(&groups, GRID, (0.5, 0.0), (1.5, 20.0)), Vec::<usize>::new());
         assert_eq!(inside(&groups, GRID, (0.5, 140.0), (1.5, 270.0)), [3, 4, 5]);
         assert_eq!(inside(&groups, GRID, (-2.0, 0.0), (-1.0, 900.0)), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn sort_motion_matches_items_by_entry_in_table_and_grid() {
+        let list = Shape {
+            columns: 1,
+            cell: 34.0,
+            head: 38.0,
+        };
+        let groups = [group("", 0, 3)];
+        let motion = sort_motion(&groups, &[10, 20, 30], 0.0, &groups, &[30, 20, 10], list, 300.0, 500.0, 300.0, &Motion::default(), 0.0);
+        assert_eq!(motion.items.get(&0), Some(&Shift { x: 0.0, y: 68.0, fade: false }));
+        assert_eq!(motion.items.get(&1), None);
+        assert_eq!(motion.items.get(&2), Some(&Shift { x: 0.0, y: -68.0, fade: false }));
+
+        let grid_groups = [group("", 0, 6)];
+        let grid_motion = sort_motion(&grid_groups, &[0, 1, 2, 3, 4, 5], 0.0, &grid_groups, &[5, 4, 3, 2, 1, 0], GRID, 300.0, 150.0, 500.0, &Motion::default(), 0.0);
+        assert_eq!(grid_motion.items.get(&0), Some(&Shift { x: 300.0, y: 100.0, fade: false }));
+        assert_eq!(grid_motion.items.get(&5), Some(&Shift { x: -300.0, y: -100.0, fade: false }));
+    }
+
+    #[test]
+    fn sort_motion_fades_offscreen_and_long_jumps_and_ignores_offscreen_rows() {
+        let list = Shape {
+            columns: 1,
+            cell: 34.0,
+            head: 38.0,
+        };
+        let count = 20_000;
+        let groups = [group("", 0, count)];
+        let old_order: Vec<usize> = (0..count).collect();
+        let new_order: Vec<usize> = (0..count).rev().collect();
+        let motion = sort_motion(&groups, &old_order, 0.0, &groups, &new_order, list, 120.0, 500.0, 120.0, &Motion::default(), 0.0);
+        assert!(motion.items.len() <= 5);
+        for row in 0..motion.items.len() {
+            assert_eq!(motion.items.get(&row), Some(&Shift { x: 0.0, y: 0.0, fade: true }));
+        }
+        assert_eq!(motion.items.get(&1000), None);
+
+        let small = [group("", 0, 10)];
+        let order_a: Vec<usize> = (0..10).collect();
+        let order_b: Vec<usize> = (0..10).rev().collect();
+        let limited = sort_motion(&small, &order_a, 0.0, &small, &order_b, list, 400.0, 500.0, 150.0, &Motion::default(), 0.0);
+        assert_eq!(limited.items.get(&0), Some(&Shift { x: 0.0, y: 0.0, fade: true }));
+        assert_eq!(limited.items.get(&4), Some(&Shift { x: 0.0, y: 34.0, fade: false }));
+    }
+
+    #[test]
+    fn sort_motion_tracks_titles_clamped_offset_and_mid_flight_resort() {
+        let list = Shape {
+            columns: 1,
+            cell: 34.0,
+            head: 38.0,
+        };
+        let old_groups = [group("Folders", 0, 1), group("A", 1, 2)];
+        let new_groups = [group("Folders", 0, 1), group("Z", 1, 2)];
+        let first = sort_motion(&old_groups, &[0, 1, 2], 0.0, &new_groups, &[0, 2, 1], list, 300.0, 500.0, 300.0, &Motion::default(), 0.0);
+        assert!(!first.titles.contains(&0));
+        assert!(first.titles.contains(&2));
+        assert_eq!(first.items.get(&1), Some(&Shift { x: 0.0, y: 34.0, fade: false }));
+
+        let second = sort_motion(&new_groups, &[0, 2, 1], 0.0, &old_groups, &[0, 1, 2], list, 300.0, 500.0, 300.0, &first, 0.5);
+        assert_eq!(second.items.get(&1), Some(&Shift { x: 0.0, y: 17.0, fade: false }));
+        assert_eq!(second.items.get(&2), Some(&Shift { x: 0.0, y: -17.0, fade: false }));
+
+        let taller = [group("A", 0, 3), group("B", 3, 3)];
+        let shorter = [group("", 0, 6)];
+        let clamped = sort_motion(&taller, &[0, 1, 2, 3, 4, 5], -100.0, &shorter, &[0, 1, 2, 3, 4, 5], list, 180.0, 500.0, 300.0, &Motion::default(), 0.0);
+        assert_eq!(clamped.items.get(&5), None);
     }
 }

@@ -12,7 +12,7 @@ use crate::settings::{self, Settings};
 use crate::system::{self, Drive, Picture};
 use crate::theme::{self, Themes, Tone};
 use crate::work::{self, Change, Job, Outcome};
-use crate::{AppWindow, DriveInfo, Fact, Item, Line, Look, Nav, Place, Say, Shortcut, TabInfo, ThemeInfo, ToneInfo};
+use crate::{AppWindow, DriveInfo, Fact, Item, Line, Look, Nav, Place, Say, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
 use slint::platform::{Key as Pressed, WindowEvent};
 use slint::{Color, ComponentHandle, Image, Model, ModelNotify, ModelRc, ModelTracker, VecModel};
 use std::cell::{Cell, RefCell};
@@ -140,6 +140,7 @@ struct Explorer {
     lost: Cell<usize>,
     shown: RefCell<String>,
     groups: RefCell<Vec<Group>>,
+    motion: RefCell<layout::Motion>,
     plan: Cell<i32>,
     dragging: RefCell<drags::Dragging>,
     accepting: Cell<bool>,
@@ -664,6 +665,10 @@ impl Explorer {
     }
 
     fn arrange(&self, forget: bool) {
+        self.arrange_with(forget, false);
+    }
+
+    fn arrange_with(&self, forget: bool, glide: bool) {
         let Some(window) = self.window.upgrade() else { return };
         let kept = if forget { HashSet::new() } else { self.marked_paths() };
         let mode = self.mode();
@@ -699,6 +704,28 @@ impl Explorer {
                 |english, spanish| self.say(english, spanish),
             )
         };
+        let motion = if glide && window.global::<Look>().get_motion() && !window.get_at_home() {
+            let look = shape(&window.get_shape());
+            let space = window.get_view_height();
+            let limit = space.min(640.0 * window.global::<Look>().get_scale());
+            layout::sort_motion(
+                &self.groups.borrow(),
+                &self.items.order.borrow(),
+                window.get_offset(),
+                &groups,
+                &order,
+                look,
+                space,
+                window.get_cell_span(),
+                limit,
+                &self.motion.borrow(),
+                window.get_sort_rest(),
+            )
+        } else {
+            layout::Motion::default()
+        };
+        let moving = !motion.is_empty();
+        *self.motion.borrow_mut() = motion;
         *self.groups.borrow_mut() = groups;
         drop(entries);
         let count = order.len();
@@ -717,6 +744,11 @@ impl Explorer {
         };
         window.set_message(message.into());
         self.mark_paths(&kept);
+        if moving {
+            window.invoke_start_sort();
+        } else {
+            window.invoke_stop_sort();
+        }
     }
 
     fn cursor(&self) -> Option<usize> {
@@ -1881,6 +1913,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         lost: Cell::new(0),
         shown: RefCell::default(),
         groups: RefCell::default(),
+        motion: RefCell::default(),
         plan: Cell::new(0),
         dragging: RefCell::default(),
         accepting: Cell::new(false),
@@ -2079,16 +2112,29 @@ fn connect(window: &AppWindow) {
     window.on_tall_of(|look| with_groups(&look, 0.0, |groups, shape| layout::tall(groups, shape)));
     window.on_line_at(|look, y| with_groups(&look, 0, |groups, shape| layout::line_at(groups, shape, y) as i32));
     window.on_line(|look, at| {
-        with_groups(&look, Line::default(), |groups, shape| {
-            let line = layout::line(groups, shape, at.max(0) as usize);
-            Line {
-                top: line.top,
-                height: line.height,
-                title: line.title.into(),
-                start: line.start as i32,
-                count: line.count as i32,
-            }
-        })
+        let explorer = EXPLORER.with(|explorer| explorer.borrow().clone());
+        let Some(explorer) = explorer else { return Line::default() };
+        let at = at.max(0) as usize;
+        let line = layout::line(&explorer.groups.borrow(), shape(&look), at);
+        let fade = explorer.motion.borrow().titles.contains(&at);
+        Line {
+            top: line.top,
+            height: line.height,
+            title: line.title.into(),
+            start: line.start as i32,
+            count: line.count as i32,
+            fade,
+        }
+    });
+    window.on_shift_of(|_, i| {
+        let explorer = EXPLORER.with(|explorer| explorer.borrow().clone());
+        explorer
+            .and_then(|explorer| explorer.motion.borrow().items.get(&(i.max(0) as usize)).copied())
+            .map_or_else(Shift::default, |shift| Shift {
+                x: shift.x,
+                y: shift.y,
+                fade: shift.fade,
+            })
     });
     window.on_find(|look, column, y| {
         with_groups(&look, -1, |groups, shape| {

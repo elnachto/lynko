@@ -14,7 +14,8 @@ export struct DriveInfo { name: string, icon: image, format: string, free: strin
 export { Block }
 export struct Saving { name: string, icon: image, size: string, empties: bool, active: bool }
 export struct Shaped { plan: int, columns: int, cell: float, head: float }
-export struct Line { top: float, height: float, title: string, start: int, count: int }
+export struct Line { top: float, height: float, title: string, start: int, count: int, fade: bool }
+export struct Shift { x: float, y: float, fade: bool }
 export struct Fact { name: string, value: string }
 export struct Shortcut { name: string, keys: [string] }
 export struct ToneInfo { name: string, tone: color }
@@ -45,6 +46,8 @@ export component AppWindow inherits Window {
     in property <string> saving-title;
     in property <bool> can-restore;
     out property <float> content-width: (content.width - 40px) / 1px;
+    out property <float> view-height: content.space / 1px;
+    out property <float> cell-span: content.part / 1px;
     property <bool> scoped: filter != "" && ((mode == 0 && !at-home) || (mode == 4 && can-narrow));
     property <bool> placed: mode == 1 || mode == 2 || mode == 4;
     property <bool> plain-folder: !at-home && mode == 0;
@@ -106,6 +109,7 @@ export component AppWindow inherits Window {
     pure callback tall-of(Shaped) -> float;
     pure callback line-at(Shaped, float) -> int;
     pure callback line(Shaped, int) -> Line;
+    pure callback shift-of(Shaped, int) -> Shift;
     pure callback find(Shaped, int, float) -> int;
     pure callback top-of(Shaped, int) -> float;
     pure callback lead(Shaped, int) -> float;
@@ -211,6 +215,11 @@ export component AppWindow inherits Window {
     property <length> from-x;
     property <length> from-y;
     property <duration> clock: moving ? animation-tick() - started : 1s;
+    property <bool> sort-moving;
+    property <duration> sort-started;
+    property <float> sort-part: sort-moving && Look.motion ? clamp((animation-tick() - sort-started) / max(1ms, Look.soft), 0, 1) : 1;
+    out property <float> sort-rest: sort-moving && Look.motion ? (1 - sort-part) * (1 - sort-part) * (1 - sort-part) : 0;
+    changed sort-part => { if (root.sort-part >= 1) { root.sort-moving = false; } }
 
     changed system-dark => { root.system-changed(); }
 
@@ -228,6 +237,7 @@ export component AppWindow inherits Window {
 
     public function enter(x: length, y: length) {
         root.offset = 0;
+        root.sort-moving = false;
         root.end-lasso();
         if (Look.motion && (x != 0px || y != 0px)) {
             root.from-x = x;
@@ -237,6 +247,17 @@ export component AppWindow inherits Window {
             settle.running = false;
             settle.running = true;
         }
+    }
+
+    public function start-sort() {
+        root.moving = false;
+        settle.running = false;
+        root.sort-started = animation-tick();
+        root.sort-moving = Look.motion;
+    }
+
+    public function stop-sort() {
+        root.sort-moving = false;
     }
 
     function close-menu() {
@@ -1009,18 +1030,19 @@ export component AppWindow inherits Window {
                                 x: 0px;
                                 y: line.top * 1px;
                                 height: line.height * 1px;
-                                if line.title != "": GroupTitle { x: 0px; width: content.wide; height: parent.height; text: line.title; }
+                                if line.title != "": GroupTitle { x: 0px; width: content.wide; height: parent.height; text: line.title; opacity: root.sort-moving && line.fade ? 1 - root.sort-rest : 1; }
                                 property <float> rest: (1 - root.arrival(i)) * (1 - root.arrival(i)) * (1 - root.arrival(i));
+                                property <Shift> shift: root.sort-moving && line.count > 0 ? root.shift-of(root.shape, i) : { x: 0, y: 0, fade: false };
                                 Rectangle {
-                                    x: root.from-x * rest;
-                                    y: root.from-y * rest;
+                                    x: root.from-x * rest + shift.x * 1px * root.sort-rest;
+                                    y: root.from-y * rest + shift.y * 1px * root.sort-rest;
                                     width: content.wide;
                                     height: Look.row - 1px;
                                     border-radius: 8px;
                                     border-width: root.drop-kind == 2 && root.drop-index == i ? 2px : 0px;
                                     border-color: Look.accent;
                                     visible: line.count > 0;
-                                    opacity: 1 - rest;
+                                    opacity: (1 - rest) * (shift.fade ? 1 - root.sort-rest : 1);
                                     background: item.marked ? Look.selected : content.hovered == i ? Look.hover : transparent;
                                     accessible-role: list-item;
                                     accessible-label: item.name;
@@ -1049,19 +1071,20 @@ export component AppWindow inherits Window {
                                 x: 0px;
                                 y: line.top * 1px;
                                 height: line.height * 1px;
-                                if line.title != "": GroupTitle { x: 0px; width: content.wide; height: parent.height; text: line.title; }
+                                if line.title != "": GroupTitle { x: 0px; width: content.wide; height: parent.height; text: line.title; opacity: root.sort-moving && line.fade ? 1 - root.sort-rest : 1; }
                                 property <length> part: content.part;
                                 for column in line.count: Rectangle {
                                     property <int> i: line.start + column;
                                     property <bool> real: i < root.count;
                                     property <Item> item: root.items[i];
                                     property <float> rest: (1 - root.arrival(i)) * (1 - root.arrival(i)) * (1 - root.arrival(i));
-                                    x: column * parent.part + root.from-x * rest;
-                                    y: root.from-y * rest;
+                                    property <Shift> shift: root.sort-moving && real ? root.shift-of(root.shape, i) : { x: 0, y: 0, fade: false };
+                                    x: column * parent.part + root.from-x * rest + shift.x * 1px * root.sort-rest;
+                                    y: root.from-y * rest + shift.y * 1px * root.sort-rest;
                                     width: parent.part - 4px;
                                     height: root.cell-height - 4px;
                                     visible: real;
-                                    opacity: 1 - rest;
+                                    opacity: (1 - rest) * (shift.fade ? 1 - root.sort-rest : 1);
                                     border-radius: 10px;
                                     border-width: root.drop-kind == 2 && root.drop-index == i ? 2px : 0px;
                                     border-color: Look.accent;

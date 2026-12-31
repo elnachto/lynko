@@ -190,18 +190,26 @@ impl Explorer {
     }
 
     pub(super) fn sort_by(&self, sort: Option<i32>, descending: Option<bool>) {
+        if self.naming.borrow_mut().take().is_some() {
+            self.stop_naming();
+        }
         let (old_sort, old_descending) = self.sorting();
         let (sort, descending) = (sort.unwrap_or(old_sort), descending.unwrap_or(old_descending));
+        if (sort, descending) == (old_sort, old_descending) {
+            return;
+        }
         if self.mode() == 0 {
-            self.change(|settings| {
+            {
+                let mut settings = self.settings.borrow_mut();
                 settings.sort = sort;
                 settings.descending = descending;
-            });
+            }
+            self.save_soon();
         } else {
             self.other_sort.set((sort, descending));
-            self.show_mode();
         }
-        self.arrange(false);
+        self.show_mode();
+        self.arrange_with(false, true);
     }
 
     fn show_permit(&self) {
