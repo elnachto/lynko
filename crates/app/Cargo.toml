@@ -7,6 +7,7 @@ build = "build.rs"
 [dependencies]
 arboard = { version = "3", default-features = false }
 dirs = "6"
+lynko-core = { path = "../core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 slint = { version = "1.19", default-features = false, features = [
@@ -28,11 +29,16 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_Kernel",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_Time",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",

@@ -2424,6 +2424,7 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "dirs",
+ "lynko-core",
  "serde",
  "serde_json",
  "slint",

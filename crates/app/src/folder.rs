@@ -3,8 +3,17 @@ use std::cmp::Ordering;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum State {
+    #[default]
+    Here,
+    Recycled,
+    Gone,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
+    pub state: State,
     pub name: String,
     pub path: String,
     pub folder: bool,
@@ -39,6 +48,7 @@ pub fn list(folder: &str) -> std::io::Result<Vec<Entry>> {
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |time| time.as_secs() as i64);
         entries.push(Entry {
+            state: State::Here,
             name: item.file_name().to_string_lossy().into_owned(),
             path: item.path().to_string_lossy().into_owned(),
             folder: is_folder,
@@ -55,6 +65,7 @@ pub fn arrange(
     filter: &str,
     sort: Sort,
     descending: bool,
+    folders_first: bool,
     mut kind: impl FnMut(&Entry) -> String,
 ) -> Vec<usize> {
     let words: Vec<String> = filter.to_lowercase().split_whitespace().map(String::from).collect();
@@ -77,9 +88,8 @@ pub fn arrange(
             Sort::Size => first.size.cmp(&second.size),
         };
         let compared = if descending { compared.reverse() } else { compared };
-        second
-            .folder
-            .cmp(&first.folder)
+        (folders_first && second.folder)
+            .cmp(&(folders_first && first.folder))
             .then(compared)
             .then_with(|| natural(a_name, b_name))
     });
@@ -147,6 +157,21 @@ pub fn parent(path: &str) -> Option<String> {
         .filter(|parent| !parent.is_empty())
 }
 
+pub fn outer(path: &str) -> Option<String> {
+    let path = path.trim_end_matches(['\\', '/']);
+    let cut = path.rfind(['\\', '/'])?;
+    let whole = cut == 0 || path[..cut].ends_with(':');
+    Some(path[..cut + usize::from(whole)].to_string())
+}
+
+pub fn last_name(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    match trimmed.rsplit(['\\', '/']).next() {
+        Some(name) if !name.is_empty() => name.to_string(),
+        _ => path.to_string(),
+    }
+}
+
 pub fn size(bytes: u64, spanish: bool) -> String {
     let units = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
@@ -193,6 +218,7 @@ mod tests {
 
     fn entry(name: &str, folder: bool, size: u64) -> Entry {
         Entry {
+            state: State::Here,
             name: name.to_string(),
             path: name.to_string(),
             folder,
@@ -214,9 +240,9 @@ mod tests {
             entry("zoo", true, 0),
             entry("File1.txt", false, 2),
         ];
-        let order = arrange(&entries, "", Sort::Name, false, |_| String::new());
+        let order = arrange(&entries, "", Sort::Name, false, true, |_| String::new());
         assert_eq!(names(&entries, order), ["zoo", "File1.txt", "file2.txt", "file10.txt"]);
-        let order = arrange(&entries, "", Sort::Size, true, |_| String::new());
+        let order = arrange(&entries, "", Sort::Size, true, true, |_| String::new());
         assert_eq!(names(&entries, order), ["zoo", "file2.txt", "File1.txt", "file10.txt"]);
     }
 
@@ -231,8 +257,17 @@ mod tests {
     #[test]
     fn filters_by_every_word() {
         let entries = [entry("Thesis final.docx", false, 1), entry("Thesis draft.docx", false, 1)];
-        let order = arrange(&entries, "FINAL thes", Sort::Name, false, |_| String::new());
+        let order = arrange(&entries, "FINAL thes", Sort::Name, false, true, |_| String::new());
         assert_eq!(names(&entries, order), ["Thesis final.docx"]);
+    }
+
+    #[test]
+    fn walks_up_from_any_path() {
+        assert_eq!(outer("C:\\Users\\me").as_deref(), Some("C:\\Users"));
+        assert_eq!(outer("C:\\Users").as_deref(), Some("C:\\"));
+        assert_eq!(outer("C:\\"), None);
+        assert_eq!(last_name("C:\\Users\\me.txt"), "me.txt");
+        assert_eq!(last_name("C:\\"), "C:");
     }
 
     #[test]

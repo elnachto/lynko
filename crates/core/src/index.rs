@@ -643,6 +643,41 @@ impl Index {
         top_by_size(children, limit)
     }
 
+    pub fn folders_named(&self, wanted: impl Fn(&str) -> bool + Sync) -> Vec<u32> {
+        let mut found: Vec<(u32, String)> = self
+            .entries
+            .par_iter()
+            .enumerate()
+            .filter(|(i, e)| {
+                e.record >= RESERVED
+                    && e.record != NONE
+                    && self.folder[e.record as usize]
+                    && self.primary[e.record as usize] == *i as u32
+                    && std::str::from_utf8(self.folded_name(*i)).is_ok_and(&wanted)
+            })
+            .map(|(i, _)| (i as u32, format!("{}\\", self.path(i as u32))))
+            .collect();
+        found.sort_by(|a, b| a.1.cmp(&b.1));
+        let mut last = String::from("\0");
+        found.retain(|(_, path)| {
+            let outer = !path.starts_with(&last);
+            if outer {
+                last.clone_from(path);
+            }
+            outer
+        });
+        found.into_iter().map(|(i, _)| i).collect()
+    }
+
+    pub fn has_child(&self, folder: u32, name: &str) -> bool {
+        let parent = self.entries[folder as usize].record;
+        let wanted = folded(name);
+        self.entries
+            .par_iter()
+            .enumerate()
+            .any(|(i, e)| e.parent == parent && e.record != NONE && self.folded_name(i) == wanted)
+    }
+
     pub fn largest_files(&self, limit: usize) -> Vec<(u32, u64)> {
         let files = self
             .entries

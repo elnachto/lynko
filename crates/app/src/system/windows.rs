@@ -3,7 +3,9 @@ use std::fs::Metadata;
 use std::mem::{size_of, zeroed};
 use std::os::windows::fs::MetadataExt;
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{FILETIME, SIZE, SYSTEMTIME};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Mutex, OnceLock};
+use windows::Win32::Foundation::{FILETIME, HANDLE, HWND, LPARAM, SIZE, SYSTEMTIME, WPARAM};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
@@ -11,21 +13,25 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_NORMAL,
 };
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Diagnostics::Debug::{MiniDumpNormal, MiniDumpWriteDump};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Time::{
     FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::Shell::{
     AssocQueryStringW, IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW,
-    ShellExecuteW, ASSOCF_NONE, ASSOCSTR_FRIENDLYAPPNAME, SHFILEINFOW, SHGFI_TYPENAME,
+    ShellExecuteW, ASSOCF_NONE, ASSOCSTR, ASSOCSTR_FRIENDLYAPPNAME, SHFILEINFOW, SHGFI_TYPENAME,
     SHGFI_USEFILEATTRIBUTES, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW, SystemParametersInfoW,
+    TranslateMessage, MSG, PM_NOREMOVE, PM_REMOVE, SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_NULL,
 };
 
 const REMOVABLE: u32 = 2;
@@ -117,6 +123,71 @@ pub fn local_time(seconds: i64) -> i64 {
     (ticks / 10_000_000) as i64 - EPOCH_GAP
 }
 
+type Task = Box<dyn FnOnce() + Send>;
+
+static HOST: OnceLock<(Mutex<Sender<Task>>, u32)> = OnceLock::new();
+
+pub fn start_host() {
+    let (tasks, waiting) = channel::<Task>();
+    let (ready, started) = channel();
+    std::thread::spawn(move || {
+        prepare_thread();
+        let mut message = MSG::default();
+        unsafe {
+            let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+            let _ = ready.send(GetCurrentThreadId());
+            while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+                while let Ok(task) = waiting.try_recv() {
+                    task();
+                }
+            }
+        }
+    });
+    if let Ok(thread) = started.recv() {
+        let _ = HOST.set((Mutex::new(tasks), thread));
+    }
+}
+
+pub fn on_host(task: impl FnOnce() + Send + 'static) {
+    let Some((tasks, thread)) = HOST.get() else { return };
+    if tasks.lock().is_ok_and(|tasks| tasks.send(Box::new(task)).is_ok()) {
+        let _ = unsafe { PostThreadMessageW(*thread, WM_NULL, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+pub fn wake_window(owner: isize) {
+    let _ = unsafe { EnableWindow(HWND(owner as *mut _), true) };
+}
+
+pub fn finish_thread() {
+    let mut message = MSG::default();
+    unsafe {
+        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        CoUninitialize();
+    }
+}
+
+pub fn photograph(path: &std::path::Path) {
+    use std::os::windows::io::AsRawHandle;
+    let Ok(file) = std::fs::File::create(path) else { return };
+    unsafe {
+        let _ = MiniDumpWriteDump(
+            GetCurrentProcess(),
+            GetCurrentProcessId(),
+            HANDLE(file.as_raw_handle()),
+            MiniDumpNormal,
+            None,
+            None,
+            None,
+        );
+    }
+}
+
 pub fn prepare_thread() {
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
 }
@@ -187,21 +258,35 @@ unsafe fn pixels(bitmap: HBITMAP) -> Option<Picture> {
     })
 }
 
-pub fn kind(extension: &str, folder: bool) -> Option<String> {
+fn association(extension: &str, wanted: ASSOCSTR) -> Option<String> {
+    if extension.is_empty() {
+        return None;
+    }
+    let mut buffer = [0u16; 260];
+    let mut length = buffer.len() as u32;
+    let found = unsafe {
+        AssocQueryStringW(
+            ASSOCF_NONE,
+            wanted,
+            &HSTRING::from(format!(".{extension}")),
+            PCWSTR::null(),
+            Some(PWSTR(buffer.as_mut_ptr())),
+            &mut length,
+        )
+    };
+    found.is_ok().then(|| text(&buffer)).filter(|name| !name.is_empty())
+}
+
+pub fn kind(extension: &str) -> Option<String> {
     let sample = match extension {
         "" => HSTRING::from("file"),
         extension => HSTRING::from(format!("file.{extension}")),
-    };
-    let attributes = if folder {
-        FILE_ATTRIBUTE_DIRECTORY
-    } else {
-        FILE_ATTRIBUTE_NORMAL
     };
     unsafe {
         let mut info: SHFILEINFOW = zeroed();
         let found = SHGetFileInfoW(
             &sample,
-            attributes,
+            FILE_ATTRIBUTE_NORMAL,
             Some(&mut info),
             size_of::<SHFILEINFOW>() as u32,
             SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES,
@@ -212,27 +297,13 @@ pub fn kind(extension: &str, folder: bool) -> Option<String> {
 }
 
 pub fn opens_with(extension: &str) -> Option<String> {
-    if extension.is_empty() {
-        return None;
-    }
-    let mut buffer = [0u16; 260];
-    let mut length = buffer.len() as u32;
-    let found = unsafe {
-        AssocQueryStringW(
-            ASSOCF_NONE,
-            ASSOCSTR_FRIENDLYAPPNAME,
-            &HSTRING::from(format!(".{extension}")),
-            PCWSTR::null(),
-            Some(PWSTR(buffer.as_mut_ptr())),
-            &mut length,
-        )
-    };
-    found.is_ok().then(|| text(&buffer)).filter(|name| !name.is_empty())
+    association(extension, ASSOCSTR_FRIENDLYAPPNAME)
 }
 
 pub fn open(path: &str) {
     let folder = crate::folder::parent(path).unwrap_or_default();
-    unsafe {
+    let path = path.to_string();
+    on_host(move || unsafe {
         ShellExecuteW(
             None,
             w!("open"),
@@ -241,17 +312,18 @@ pub fn open(path: &str) {
             &HSTRING::from(folder),
             SW_SHOWNORMAL,
         );
-    }
+    });
 }
 
 pub fn open_terminal(folder: &str) {
-    let folder = HSTRING::from(folder);
-    unsafe {
+    let folder = folder.to_string();
+    on_host(move || unsafe {
+        let folder = HSTRING::from(folder);
         let started = ShellExecuteW(None, w!("open"), w!("wt.exe"), w!("-d ."), &folder, SW_SHOWNORMAL);
         if started.0 as isize <= 32 {
             ShellExecuteW(None, w!("open"), w!("cmd.exe"), None, &folder, SW_SHOWNORMAL);
         }
-    }
+    });
 }
 
 pub fn animations() -> bool {

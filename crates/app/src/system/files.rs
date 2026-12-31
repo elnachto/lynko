@@ -1,8 +1,10 @@
+use super::windows::{finish_thread, on_host};
 use crate::folder::parent;
-use crate::work::{name_of, Change, Job, Outcome};
+use crate::work::{bin_record, name_of, Binned, Change, Job, Outcome};
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
 use std::rc::Rc;
+use std::sync::Mutex;
 use windows::core::{implement, w, Ref, Result, GUID, HRESULT, HSTRING, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, WAIT_OBJECT_0,
@@ -13,7 +15,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_SIZE,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL,
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::DataExchange::{
@@ -24,9 +26,11 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, Global
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    BHID_SFUIObject, DragQueryFileW, FileOperation, IContextMenu, IFileOperation,
+    BHID_EnumItems, BHID_SFUIObject, DragQueryFileW, FOLDERID_RecycleBinFolder, FileOperation,
+    IContextMenu, IEnumShellItems, IFileOperation,
     IFileOperationProgressSink, IFileOperationProgressSink_Impl, ILGetSize, IShellItem,
-    SHCreateItemFromIDList, SHCreateItemFromParsingName, SHGetIDListFromObject,
+    SHCreateItemFromIDList, SHCreateItemFromParsingName, SHEmptyRecycleBinW, SHGetIDListFromObject, SHQueryRecycleBinW, SHQUERYRBINFO,
+    SHGetKnownFolderItem, KF_FLAG_DEFAULT,
     SHObjectProperties, CMINVOKECOMMANDINFO, DROPFILES, FILEOPERATION_FLAGS, FOFX_RECYCLEONDELETE,
     FOFX_SHOWELEVATIONPROMPT, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR, FOF_RENAMEONCOLLISION,
     FOF_WANTNUKEWARNING, HDROP, SHOP_FILEPATH, SIGDN_FILESYSPATH,
@@ -271,6 +275,66 @@ fn restore(change: &Change, owner: HWND) -> Result<()> {
     }
 }
 
+fn binned(item: &IShellItem) -> Option<Binned> {
+    let kept = path_of(item);
+    let (folder, name) = kept.rsplit_once('\\')?;
+    let note = format!("{folder}\\$I{}", name.strip_prefix("$R")?);
+    let (path, size, date) = bin_record(&std::fs::read(note).ok()?)?;
+    Some(Binned {
+        path,
+        folder: std::fs::symlink_metadata(&kept).is_ok_and(|data| data.is_dir()),
+        size,
+        date,
+        trace: identity(item),
+    })
+}
+
+static READING: Mutex<()> = Mutex::new(());
+
+pub fn bin() -> Vec<Binned> {
+    let _alone = READING.lock();
+    let list = || -> Result<Vec<Binned>> {
+        let mut found = Vec::new();
+        unsafe {
+            let bin: IShellItem = SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)?;
+            let items: IEnumShellItems = bin.BindToHandler(None, &BHID_EnumItems)?;
+            loop {
+                let mut next = [None];
+                let mut count = 0;
+                items.Next(&mut next, Some(&mut count))?;
+                let [Some(item)] = next else { break };
+                found.extend(binned(&item));
+            }
+        }
+        Ok(found)
+    };
+    let started = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let found = list().unwrap_or_default();
+    if started.is_ok() {
+        finish_thread();
+    }
+    found
+}
+
+pub fn bin_size() -> u64 {
+    let mut info = SHQUERYRBINFO {
+        cbSize: size_of::<SHQUERYRBINFO>() as u32,
+        ..Default::default()
+    };
+    let read = unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info) };
+    read.map_or(0, |()| info.i64Size.max(0) as u64)
+}
+
+pub fn empty_bin(owner: isize) {
+    unsafe {
+        let started = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _ = SHEmptyRecycleBinW(Some(HWND(owner as *mut _)), None, 0);
+        if started.is_ok() {
+            finish_thread();
+        }
+    }
+}
+
 pub fn perform(job: &Job, owner: isize) -> Outcome {
     let owner = HWND(owner as *mut _);
     let started = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
@@ -280,7 +344,7 @@ pub fn perform(job: &Job, owner: isize) -> Outcome {
         operate(job, owner)
     };
     if started.is_ok() {
-        unsafe { CoUninitialize() };
+        finish_thread();
     }
     outcome
 }
@@ -452,14 +516,15 @@ pub fn clipboard_turn() -> u32 {
 }
 
 pub fn properties(path: &str, owner: isize) {
-    unsafe {
+    let path = path.to_string();
+    on_host(move || unsafe {
         let _ = SHObjectProperties(
             Some(HWND(owner as *mut _)),
             SHOP_FILEPATH,
             &HSTRING::from(path),
             PCWSTR::null(),
         );
-    }
+    });
 }
 
 pub struct Watch(isize);

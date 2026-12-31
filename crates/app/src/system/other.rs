@@ -1,5 +1,6 @@
 use super::{Drive, Picture};
-use crate::work::{free_name, join, name_of, Change, Job, Outcome};
+use crate::engine::{Reader, Writer};
+use crate::work::{free_name, join, name_of, Binned, Change, Job, Outcome};
 use std::fs::Metadata;
 use std::sync::Mutex;
 
@@ -13,6 +14,15 @@ pub fn drives() -> Vec<Drive> {
         total: total << 30,
         free: free << 30,
     };
+    if std::env::var_os("LYNKO_DRIVES").is_some() {
+        return vec![
+            Drive {
+                system: true,
+                ..drive("Windows (C:)", "C:\\", false, "NTFS", 931, 194)
+            },
+            drive("Datos (D:)", "D:\\", false, "NTFS", 465, 310),
+        ];
+    }
     vec![
         drive("Disk (/)", "/", false, "NTFS", 931, 194),
         drive("Kingston (/tmp)", "/tmp", true, "exFAT", 58, 40),
@@ -33,11 +43,19 @@ pub fn local_time(seconds: i64) -> i64 {
 
 pub fn prepare_thread() {}
 
+pub fn start_host() {}
+
+pub fn wake_window(_owner: isize) {}
+
+pub fn photograph(path: &std::path::Path) {
+    let _ = std::fs::write(path, []);
+}
+
 pub fn picture(_path: &str, _size: u32, _thumbnail: bool) -> Option<Picture> {
     None
 }
 
-pub fn kind(_extension: &str, _folder: bool) -> Option<String> {
+pub fn kind(_extension: &str) -> Option<String> {
     None
 }
 
@@ -68,6 +86,7 @@ pub fn dark() -> Option<bool> {
     None
 }
 
+static BIN: Mutex<Vec<Binned>> = Mutex::new(Vec::new());
 static CLIPBOARD: Mutex<Option<(Vec<String>, bool)>> = Mutex::new(None);
 
 fn copy(from: &str, to: &str) -> std::io::Result<()> {
@@ -114,6 +133,15 @@ pub fn perform(job: &Job, _owner: isize) -> Outcome {
                 let target = join(&bin, &free_name(&bin, &name_of(path)));
                 let result = std::fs::rename(path, &target);
                 let trace = if *forever { Vec::new() } else { target.into_bytes() };
+                if !*forever {
+                    BIN.lock().unwrap().push(Binned {
+                        path: path.clone(),
+                        folder: false,
+                        size: 2 << 20,
+                        date: std::time::UNIX_EPOCH.elapsed().map_or(0, |time| time.as_secs() as i64),
+                        trace: trace.clone(),
+                    });
+                }
                 note(path, String::new(), trace, result);
             }
         }
@@ -137,6 +165,7 @@ pub fn perform(job: &Job, _owner: isize) -> Outcome {
             for change in changes {
                 let kept = String::from_utf8_lossy(&change.trace).into_owned();
                 let result = std::fs::rename(kept, &change.from);
+                BIN.lock().unwrap().retain(|binned| binned.path != change.from);
                 note(&change.from, change.from.clone(), Vec::new(), result);
             }
         }
@@ -171,4 +200,33 @@ pub struct Watch;
 
 pub fn watch(_folder: &str, _changed: impl Fn() + Send + 'static) -> Option<Watch> {
     None
+}
+
+pub fn bin() -> Vec<Binned> {
+    BIN.lock().unwrap().clone()
+}
+
+pub fn bin_size() -> u64 {
+    bin().iter().map(|binned| binned.size).sum()
+}
+
+pub fn empty_bin(_owner: isize) {
+    BIN.lock().unwrap().clear();
+}
+
+pub fn start_engine(_owner: isize) -> std::io::Result<(Reader, Writer)> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(std::env::current_exe()?)
+        .args(["--engine", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let missing = || std::io::Error::other("no engine");
+    let reader = child.stdout.take().ok_or_else(missing)?;
+    let writer = child.stdin.take().ok_or_else(missing)?;
+    Ok((Box::new(reader), Box::new(writer)))
+}
+
+pub fn join_window(_line: &str) -> std::io::Result<(Reader, Writer)> {
+    Ok((Box::new(std::io::stdin()), Box::new(std::io::stdout())))
 }

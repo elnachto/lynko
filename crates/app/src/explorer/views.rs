@@ -1,0 +1,669 @@
+use super::{current, model, paint, Explorer, DELETED, FOUND, SPACE, STEP};
+use crate::blocks;
+use crate::engine::{self, Answer, Ask, Engine, Row};
+use crate::folder::{self, Entry, State};
+use crate::system;
+use crate::work::{Binned, Change, Job};
+use crate::{Block, Saving};
+use slint::Color;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+const MOST: usize = 3000;
+const SHOWN_BLOCKS: usize = 14;
+const LARGE: &str = "large";
+const MODULES: &str = "modules";
+const INSTALLERS: &str = "installers";
+const BIN: &str = "bin";
+const SAVINGS: [&str; 4] = [BIN, INSTALLERS, MODULES, LARGE];
+
+#[derive(Default)]
+pub enum Permit {
+    #[default]
+    Missing,
+    Waiting,
+    Given(Engine),
+}
+
+#[derive(Clone, Default)]
+pub struct Savings {
+    sizes: HashMap<&'static str, u64>,
+}
+
+fn entry(row: Row, state: State) -> Entry {
+    Entry {
+        state,
+        name: folder::last_name(&row.path),
+        path: row.path,
+        folder: row.folder,
+        online: false,
+        size: row.size,
+        modified: row.date,
+    }
+}
+
+fn key(path: &str) -> String {
+    path.to_lowercase()
+}
+
+fn gather(answer: Answer, bin: Vec<Binned>, text: &str) -> (Vec<Entry>, usize) {
+    let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
+    let kept: HashSet<String> = bin.iter().map(|binned| key(&binned.path)).collect();
+    let folders: Vec<String> = bin
+        .iter()
+        .filter(|binned| binned.folder)
+        .map(|binned| format!("{}\\", key(&binned.path)))
+        .collect();
+    let mut known = HashSet::new();
+    let mut entries = Vec::new();
+    let mut count = answer.count;
+    for row in answer.rows {
+        let path = key(&row.path);
+        if std::fs::symlink_metadata(&row.path).is_ok() {
+            count = count.saturating_sub(1);
+            continue;
+        }
+        let recycled = kept.contains(&path) || folders.iter().any(|folder| path.starts_with(folder));
+        known.insert(path);
+        entries.push(entry(row, if recycled { State::Recycled } else { State::Gone }));
+    }
+    for binned in bin {
+        let path = key(&binned.path);
+        if known.contains(&path) || !words.iter().all(|word| path.contains(word.as_str())) {
+            continue;
+        }
+        count += 1;
+        let row = Row {
+            path: binned.path,
+            folder: binned.folder,
+            size: binned.size,
+            date: binned.date,
+        };
+        entries.push(entry(row, State::Recycled));
+    }
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.modified));
+    (entries, count)
+}
+
+fn matching(bin: &[Binned], entry: &Entry) -> Option<Change> {
+    let path = key(&entry.path);
+    bin.iter()
+        .filter(|binned| key(&binned.path) == path)
+        .min_by_key(|binned| (binned.date - entry.modified).abs())
+        .map(|binned| Change {
+            from: binned.path.clone(),
+            to: String::new(),
+            trace: binned.trace.clone(),
+        })
+}
+
+#[track_caller]
+fn back(action: impl FnOnce(&std::rc::Rc<Explorer>) + Send + 'static) {
+    let _ = slint::invoke_from_event_loop(move || {
+        current(action);
+    });
+}
+
+impl Explorer {
+    pub(super) fn view_name(&self, path: &str) -> Option<String> {
+        if path == DELETED {
+            return Some(self.say("Deleted", "Borrados"));
+        }
+        if path == SPACE {
+            return Some(self.say("Space", "Espacio"));
+        }
+        if let Some(name) = path.strip_prefix(FOUND) {
+            return Some(self.saving_name(name));
+        }
+        let path = path.strip_prefix(SPACE)?.strip_prefix(':')?;
+        let drives = self.drives.borrow();
+        let drive = drives.iter().find(|drive| drive.path == path);
+        Some(drive.map_or_else(|| folder::last_name(path), |drive| drive.label.clone()))
+    }
+
+    fn saving_name(&self, name: &str) -> String {
+        match name {
+            BIN => self.say("Recycle Bin", "Papelera de reciclaje"),
+            INSTALLERS => self.say("Installers in Downloads", "Instaladores en Descargas"),
+            MODULES => self.say("Project build folders", "Carpetas node_modules y target"),
+            _ => self.say("Largest files", "Archivos más grandes"),
+        }
+    }
+
+    pub(super) fn view_above(&self, path: &str) -> Option<String> {
+        if path == DELETED || path == SPACE {
+            return Some(String::new());
+        }
+        if path.starts_with(FOUND) {
+            return Some(SPACE.to_string());
+        }
+        let inside = path.strip_prefix(SPACE)?.strip_prefix(':')?;
+        if self.drives.borrow().iter().any(|drive| drive.path == inside) {
+            return Some(SPACE.to_string());
+        }
+        Some(folder::outer(inside).map_or_else(|| SPACE.to_string(), |outer| format!("{SPACE}:{outer}")))
+    }
+
+    pub(super) fn mode(&self) -> i32 {
+        let location = self.location();
+        if location == DELETED {
+            1
+        } else if location.starts_with(FOUND) {
+            2
+        } else if location.starts_with(SPACE) && location != SPACE {
+            3
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn show_mode(&self) {
+        let Some(window) = self.window.upgrade() else { return };
+        let mode = self.mode();
+        window.set_mode(mode);
+        let (sort, descending) = self.sorting();
+        let view = self.settings.borrow().view.clamp(0, 4);
+        window.set_view(if mode == 0 { view } else { 4 });
+        window.set_sort(sort);
+        window.set_descending(descending);
+        self.show_permit();
+        if mode != 3 {
+            window.set_blocks(model(Vec::new()));
+        }
+        if mode != 1 {
+            self.pulse.stop();
+        }
+    }
+
+    pub(super) fn sorting(&self) -> (i32, bool) {
+        if self.mode() != 0 {
+            return self.other_sort.get();
+        }
+        let settings = self.settings.borrow();
+        (settings.sort.clamp(0, 3), settings.descending)
+    }
+
+    pub(super) fn sort_by(&self, sort: Option<i32>, descending: Option<bool>) {
+        let (old_sort, old_descending) = self.sorting();
+        let (sort, descending) = (sort.unwrap_or(old_sort), descending.unwrap_or(old_descending));
+        if self.mode() == 0 {
+            self.change(|settings| {
+                settings.sort = sort;
+                settings.descending = descending;
+            });
+        } else {
+            self.other_sort.set((sort, descending));
+            self.show_mode();
+        }
+        self.arrange(false);
+    }
+
+    fn show_permit(&self) {
+        let Some(window) = self.window.upgrade() else { return };
+        let permit = match *self.permit.borrow() {
+            Permit::Missing => 0,
+            Permit::Waiting => 1,
+            Permit::Given(_) => 2,
+        };
+        window.set_permit(permit);
+    }
+
+    pub(super) fn ask_permit(&self) {
+        if !matches!(*self.permit.borrow(), Permit::Missing) {
+            return;
+        }
+        *self.permit.borrow_mut() = Permit::Waiting;
+        self.show_permit();
+        let engine = Engine::start(
+            self.owner(),
+            |first| back(move |explorer| explorer.permitted(first)),
+            || back(|explorer| explorer.engine_lost()),
+        );
+        *self.starting.borrow_mut() = Some(engine);
+    }
+
+    fn permitted(&self, first: Result<Answer, String>) {
+        let engine = self.starting.borrow_mut().take();
+        match (first, engine) {
+            (Ok(first), Some(engine)) => {
+                *self.permit.borrow_mut() = Permit::Given(engine);
+                if !first.problems.is_empty() {
+                    *self.notice.borrow_mut() = Some(first.problems.join(". "));
+                }
+            }
+            (Err(error), _) => {
+                *self.permit.borrow_mut() = Permit::Missing;
+                let start = self.say("Lynko could not read your drives", "Lynko no pudo leer tus discos");
+                *self.notice.borrow_mut() = Some(format!("{start}. {error}"));
+            }
+            _ => *self.permit.borrow_mut() = Permit::Missing,
+        }
+        self.show_permit();
+        if self.location() == SPACE || self.mode() != 0 {
+            self.load(0.0, 0.0, false);
+        }
+    }
+
+    fn engine_lost(&self) {
+        *self.permit.borrow_mut() = Permit::Missing;
+        self.show_permit();
+    }
+
+    fn ask(&self, ask: Ask, done: impl FnOnce(Answer) + Send + 'static) -> bool {
+        match &*self.permit.borrow() {
+            Permit::Given(engine) => {
+                engine.ask(ask, done);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn query(&self, turn: u64, x: f32, y: f32, fresh: bool) {
+        let location = self.location();
+        if location == DELETED {
+            return self.query_deleted(turn, x, y, fresh);
+        }
+        let finish = move |answer: Answer| {
+            back(move |explorer| explorer.answered(turn, answer, x, y, fresh));
+        };
+        if location == format!("{FOUND}{INSTALLERS}") {
+            let downloads = self.downloads();
+            std::thread::spawn(move || finish(engine::installers(&downloads)));
+            return;
+        }
+        let ask = match location.strip_prefix(FOUND) {
+            Some(MODULES) => Ask::Modules,
+            Some(_) => Ask::Large,
+            None => Ask::Folder {
+                path: location[SPACE.len() + 1..].to_string(),
+            },
+        };
+        if !self.ask(ask, finish) {
+            self.answered(turn, Answer::default(), x, y, fresh);
+        }
+    }
+
+    fn query_deleted(&self, turn: u64, x: f32, y: f32, fresh: bool) {
+        let text = self.window.upgrade().map(|window| window.get_filter().to_string()).unwrap_or_default();
+        let words = text.clone();
+        let finish = move |answer: Answer| {
+            std::thread::spawn(move || {
+                let newest = answer.newest;
+                let (entries, count) = gather(answer, system::bin(), &words);
+                back(move |explorer| {
+                    if turn == explorer.turn.get() {
+                        explorer.total.set(count);
+                        explorer.newest.set(newest);
+                        explorer.follow_deletions();
+                    }
+                    explorer.loaded(turn, Ok(entries), x, y, fresh);
+                });
+            });
+        };
+        let ask = Ask::Deleted {
+            text: text.clone(),
+            limit: MOST,
+        };
+        if !matches!(*self.permit.borrow(), Permit::Given(_)) {
+            finish(engine::remembered(&text, MOST));
+        } else {
+            self.ask(ask, finish);
+        }
+    }
+
+    fn follow_deletions(&self) {
+        if !matches!(*self.permit.borrow(), Permit::Given(_)) || self.pulse.running() {
+            return;
+        }
+        self.pulse.start(slint::TimerMode::Repeated, Duration::from_secs(2), || {
+            current(|explorer| {
+                if explorer.asking.get() || !explorer.focused.get() {
+                    return;
+                }
+                explorer.asking.set(true);
+                explorer.ask(Ask::Pulse, |answer| {
+                    back(move |explorer| {
+                        explorer.asking.set(false);
+                        let stamp = (answer.count, answer.newest);
+                        if explorer.stamp.replace(stamp) != stamp && explorer.mode() == 1 {
+                            explorer.load(0.0, 0.0, false);
+                        }
+                    });
+                });
+            });
+        });
+    }
+
+    fn answered(&self, turn: u64, answer: Answer, x: f32, y: f32, fresh: bool) {
+        if turn != self.turn.get() {
+            return;
+        }
+        let allowed = matches!(*self.permit.borrow(), Permit::Given(_)) || self.free_view();
+        self.total.set(answer.count);
+        if self.mode() == 3 {
+            self.show_blocks(&answer);
+        }
+        let missing = answer.missing;
+        let entries = answer.rows.into_iter().map(|row| entry(row, State::Here)).collect();
+        self.loaded(turn, Ok(entries), x, y, fresh);
+        let Some(window) = self.window.upgrade() else { return };
+        if !allowed {
+            window.set_message(Default::default());
+            window.set_status(Default::default());
+        } else if missing {
+            window.set_message(
+                self.say(
+                    "Lynko can only measure drives with the NTFS format",
+                    "Lynko solo puede medir discos con formato NTFS",
+                )
+                .into(),
+            );
+        }
+    }
+
+    fn free_view(&self) -> bool {
+        self.location() == format!("{FOUND}{INSTALLERS}")
+    }
+
+    fn downloads(&self) -> String {
+        let known = self.known.iter().find(|known| known.icon == "downloads");
+        known.map(|known| known.path.clone()).unwrap_or_default()
+    }
+
+    fn block(&self, i: usize, name: String, size: u64, icon: &str, [x, y, width, height]: [f32; 4]) -> Block {
+        let tone = self.tone();
+        let light = 0.53 + 0.03 * i.min(12) as f32;
+        let ink = if light < 0.6 { Color::from_rgb_u8(255, 255, 255) } else { paint(tone.shade(0.22, 0.3)) };
+        Block {
+            name: name.into(),
+            size: folder::size(size, self.spanish).into(),
+            icon: self.icon(icon),
+            tone: paint(tone.shade(light, 0.85)),
+            ink,
+            x,
+            y,
+            across: width,
+            down: height,
+            opens: true,
+        }
+    }
+
+    fn ratio(&self, height: f32) -> f32 {
+        let width = self.window.upgrade().map_or(800.0, |window| window.get_content_width());
+        (width / height).clamp(0.5, 12.0)
+    }
+
+    fn show_blocks(&self, answer: &Answer) {
+        let Some(window) = self.window.upgrade() else { return };
+        let rows: Vec<&Row> = answer.rows.iter().filter(|row| row.size > 0).take(SHOWN_BLOCKS).collect();
+        let mut sizes: Vec<u64> = rows.iter().map(|row| row.size).collect();
+        let rest = answer.total.saturating_sub(sizes.iter().sum());
+        if rest > 0 && answer.rows.len() > rows.len() {
+            sizes.push(rest);
+        }
+        let places = blocks::layout(&sizes, self.ratio(240.0));
+        let shown = places.into_iter().enumerate().map(|(i, place)| match rows.get(i) {
+            Some(row) => {
+                let icon = if row.folder { "folder" } else { "text" };
+                let mut block = self.block(i, folder::last_name(&row.path), row.size, icon, place);
+                let entry = entry((*row).clone(), State::Here);
+                block.icon = self.file_icon(&entry, 48);
+                block
+            }
+            None => {
+                let mut block = self.block(12, self.say("Everything else", "Todo lo demás"), rest, "folder", place);
+                block.opens = false;
+                block
+            }
+        });
+        window.set_blocks(model(shown.collect()));
+    }
+
+    pub(super) fn open_block(&self, i: usize) {
+        if self.location() == SPACE {
+            let path = self.fixed_drives().get(i).map(|(path, ..)| format!("{SPACE}:{path}"));
+            if let Some(path) = path {
+                self.go(&path, STEP, 0.0);
+            }
+            return;
+        }
+        let name = self.window.upgrade().and_then(|window| {
+            use slint::Model;
+            window.get_blocks().row_data(i).map(|block| block.name.to_string())
+        });
+        let entries = self.items.entries.borrow();
+        let found = entries.iter().find(|entry| Some(&entry.name) == name.as_ref()).cloned();
+        drop(entries);
+        if let Some(entry) = found {
+            self.open_entry(&entry);
+        }
+    }
+
+    fn fixed_drives(&self) -> Vec<(String, String, &'static str, u64)> {
+        let drives = self.drives.borrow();
+        let mut found: Vec<_> = drives
+            .iter()
+            .filter(|drive| !drive.removable && drive.total > 0)
+            .map(|drive| {
+                let used = drive.total.saturating_sub(drive.free);
+                (drive.path.clone(), drive.label.clone(), super::drive_icon(drive), used)
+            })
+            .collect();
+        found.sort_by_key(|(.., used)| std::cmp::Reverse(*used));
+        found
+    }
+
+    pub(super) fn show_drives(&self) {
+        let Some(window) = self.window.upgrade() else { return };
+        let drives = self.fixed_drives();
+        let sizes: Vec<u64> = drives.iter().map(|(.., used)| *used).collect();
+        let places = blocks::layout(&sizes, self.ratio(200.0));
+        let shown = places.into_iter().zip(drives).enumerate();
+        window.set_blocks(model(
+            shown.map(|(i, (place, (_, label, icon, used)))| self.block(i * 3, label, used, icon, place)).collect(),
+        ));
+    }
+
+    pub(super) fn show_overview(&self) {
+        self.show_drives();
+        self.show_savings();
+        if let Some(notice) = self.notice.borrow_mut().take() {
+            self.tell(notice);
+        }
+        if self.measuring.replace(true) {
+            return;
+        }
+        let downloads = self.downloads();
+        std::thread::spawn(move || {
+            let sizes = [(BIN, system::bin_size()), (INSTALLERS, engine::installers(&downloads).total)];
+            back(move |explorer| {
+                explorer.measuring.set(false);
+                explorer.saved(&sizes);
+            });
+        });
+        for (ask, name) in [(Ask::Modules, MODULES), (Ask::Large, LARGE)] {
+            self.ask(ask, move |answer| {
+                back(move |explorer| explorer.saved(&[(name, answer.total)]));
+            });
+        }
+    }
+
+    fn saved(&self, sizes: &[(&'static str, u64)]) {
+        self.savings.borrow_mut().sizes.extend(sizes.iter().copied());
+        if self.location() == SPACE {
+            self.show_savings();
+        }
+    }
+
+    pub(super) fn show_savings(&self) {
+        let Some(window) = self.window.upgrade() else { return };
+        let sizes = self.savings.borrow().sizes.clone();
+        let icons = ["deleted", "application", "code", "duplicates"];
+        window.set_savings(model(
+            SAVINGS
+                .iter()
+                .zip(icons)
+                .map(|(name, icon)| Saving {
+                    name: self.saving_name(name).into(),
+                    icon: self.icon(icon),
+                    size: sizes.get(name).map(|size| folder::size(*size, self.spanish)).unwrap_or_default().into(),
+                    empties: *name == BIN,
+                    active: sizes.get(name).is_none_or(|size| *size > 0),
+                })
+                .collect(),
+        ));
+        let total: u64 = SAVINGS.iter().filter(|name| **name != LARGE).filter_map(|name| sizes.get(name)).sum();
+        let total = folder::size(total, self.spanish);
+        window.set_saving_title(
+            self.say(&format!("You can free up to {total}"), &format!("Puedes liberar hasta {total}")).into(),
+        );
+    }
+
+    pub(super) fn review(&self, i: usize) {
+        match SAVINGS.get(i) {
+            Some(&BIN) => {
+                let owner = self.owner();
+                self.working.set(self.working.get() + 1);
+                std::thread::spawn(move || {
+                    system::empty_bin(owner);
+                    back(|explorer| {
+                        explorer.worked();
+                        explorer.refresh();
+                    });
+                });
+            }
+            Some(name) => self.go(&format!("{FOUND}{name}"), STEP, 0.0),
+            None => {}
+        }
+    }
+
+    pub(super) fn open_entry(&self, entry: &Entry) {
+        if self.mode() == 3 && entry.folder {
+            return self.go(&format!("{SPACE}:{}", entry.path), STEP, 0.0);
+        }
+        self.locate(&entry.path);
+    }
+
+    pub(super) fn locate(&self, path: &str) {
+        let Some(outer) = folder::outer(path) else { return };
+        if !std::path::Path::new(&outer).is_dir() {
+            return self.tell(self.say("That folder no longer exists", "Esa carpeta ya no existe"));
+        }
+        *self.wanted.borrow_mut() = HashSet::from([path.to_string()]);
+        self.go(&outer, STEP, 0.0);
+    }
+
+    pub(super) fn restore(&self) {
+        let marked = self.items.marked_entries();
+        if self.mode() != 1 || marked.is_empty() {
+            return;
+        }
+        std::thread::spawn(move || {
+            let bin = system::bin();
+            let changes: Vec<Change> = marked.iter().filter_map(|entry| matching(&bin, entry)).collect();
+            let inside = marked.iter().find_map(|entry| {
+                let path = key(&entry.path);
+                let holds = |binned: &&Binned| path.starts_with(&format!("{}\\", key(&binned.path)));
+                bin.iter().find(holds).map(|binned| folder::last_name(&binned.path))
+            });
+            back(move |explorer| match (changes.is_empty(), inside) {
+                (false, _) => explorer.run(Job::Restore(changes), false),
+                (true, Some(name)) => explorer.tell(explorer.say(
+                    &format!("It was deleted inside {name}. Restore that folder to get it back"),
+                    &format!("Se borró dentro de {name}. Restaura esa carpeta para recuperarlo"),
+                )),
+                _ => explorer.tell(explorer.say(
+                    "It is no longer in the Recycle Bin",
+                    "Ya no está en la Papelera",
+                )),
+            });
+        });
+    }
+
+    pub(super) fn forget(&self, changes: &[Change]) {
+        let gone: HashSet<String> = changes.iter().map(|change| key(&change.from)).collect();
+        self.items.entries.borrow_mut().retain(|entry| !gone.contains(&key(&entry.path)));
+        self.arrange(true);
+        let location = self.location();
+        slint::Timer::single_shot(Duration::from_millis(1500), move || {
+            current(|explorer| {
+                if explorer.location() == location {
+                    explorer.load(0.0, 0.0, false);
+                }
+            });
+        });
+    }
+
+    pub(super) fn view_status(&self, count: usize) -> Option<String> {
+        if self.mode() == 0 {
+            return None;
+        }
+        let entries = self.items.entries.borrow();
+        let size: u64 = entries.iter().map(|entry| entry.size).sum();
+        let size = folder::size(size, self.spanish);
+        let total = self.total.get();
+        Some(match (self.mode(), total > count && total > MOST) {
+            (1, true) => self.say(&format!("Latest {count} of {total}"), &format!("Los últimos {count} de {total}")),
+            (1, false) if count == 1 => self.say("1 deleted item", "1 elemento borrado"),
+            (1, false) => self.say(&format!("{count} deleted items"), &format!("{count} elementos borrados")),
+            _ if count == 1 => self.say(&format!("1 item, {size}"), &format!("1 elemento, {size}")),
+            _ => self.say(&format!("{count} items, {size}"), &format!("{count} elementos, {size}")),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn binned(path: &str, folder: bool, date: i64) -> Binned {
+        Binned {
+            path: path.into(),
+            folder,
+            size: 1,
+            date,
+            trace: vec![date as u8],
+        }
+    }
+
+    #[test]
+    fn joins_what_it_remembers_with_the_recycle_bin() {
+        let row = |path: &str, date| Row {
+            path: path.into(),
+            date,
+            ..Default::default()
+        };
+        let answer = Answer {
+            rows: vec![row("C:\\a.txt", 5), row("C:\\Trip\\1.jpg", 4), row("C:\\old.txt", 3)],
+            count: 3,
+            ..Default::default()
+        };
+        let bin = vec![binned("C:\\A.txt", false, 5), binned("C:\\trip", true, 4), binned("D:\\new.txt", false, 9)];
+        let (entries, count) = gather(answer, bin.clone(), "");
+        let states: Vec<_> = entries.iter().map(|entry| (entry.path.as_str(), entry.state)).collect();
+        assert_eq!(
+            states,
+            [
+                ("D:\\new.txt", State::Recycled),
+                ("C:\\a.txt", State::Recycled),
+                ("C:\\Trip\\1.jpg", State::Recycled),
+                ("C:\\trip", State::Recycled),
+                ("C:\\old.txt", State::Gone),
+            ]
+        );
+        assert_eq!(count, 5);
+        assert_eq!(gather(Answer::default(), bin, "new").1, 1);
+    }
+
+    #[test]
+    fn restores_the_closest_copy_in_time() {
+        let bin = [binned("C:\\a.txt", false, 10), binned("C:\\a.txt", false, 90)];
+        let row = Row {
+            path: "c:\\A.TXT".into(),
+            date: 88,
+            ..Default::default()
+        };
+        assert_eq!(matching(&bin, &entry(row, State::Recycled)).unwrap().trace, [90]);
+    }
+}

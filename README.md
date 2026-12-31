@@ -93,6 +93,7 @@ How far back it can look after being closed depends on the size of the Windows c
 
 - **Your files:** the search engine never touches them. The window only copies, moves, renames or deletes what you ask it to, using Windows' own file operations. Deleted items go to the Recycle Bin unless you choose to delete them for good.
 - **The change journal:** Lynko turns it on for each drive it indexes, or enlarges it to 256 MB if it is smaller. This is disk space, not memory, and it stays that way after closing Lynko. It is skipped if the drive has less than 2 GB free. Use `--no-adjust` to prevent it, and `fsutil usn queryjournal C:` to check it.
+- **Permission:** the window runs without administrator rights. Only when you ask it to measure your drives or watch deletions does it start a separate reader with your permission, which can read the index but never changes your files, and it closes with the window.
 - **Its own data:** the index and the deletion history live in `%LOCALAPPDATA%\Lynko`. They contain the names of the files on your drives, and Lynko never sends them anywhere.
 
 ## Limitations

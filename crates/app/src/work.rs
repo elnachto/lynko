@@ -26,6 +26,33 @@ pub struct Outcome {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Binned {
+    pub path: String,
+    pub folder: bool,
+    pub size: u64,
+    pub date: i64,
+    pub trace: Vec<u8>,
+}
+
+#[cfg(any(windows, test))]
+pub fn bin_record(bytes: &[u8]) -> Option<(String, u64, i64)> {
+    let number = |at: usize| Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?));
+    let start = match number(0)? {
+        1 => 24,
+        2 => 28,
+        _ => return None,
+    };
+    let units: Vec<u16> = bytes
+        .get(start..)?
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .take_while(|unit| *unit != 0)
+        .collect();
+    let path = String::from_utf16(&units).ok().filter(|path| !path.is_empty())?;
+    Some((path, number(8)?, number(16)? as i64 / 10_000_000 - 11_644_473_600))
+}
+
 pub fn name_of(path: &str) -> String {
     Path::new(path)
         .file_name()
@@ -100,6 +127,35 @@ impl Job {
             }
             _ => None,
         }
+    }
+}
+
+pub fn protected(path: &str) -> bool {
+    let path = path.trim_end_matches(['\\', '/']).to_lowercase();
+    let mut parts = path.split(['\\', '/']);
+    if !parts.next().is_some_and(|drive| drive.ends_with(':')) {
+        return false;
+    }
+    let (Some(first), second, third) = (parts.next(), parts.next(), parts.next()) else {
+        return true;
+    };
+    let names = [
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "users",
+        "recovery",
+        "system volume information",
+        "$recycle.bin",
+        "pagefile.sys",
+        "hiberfil.sys",
+        "swapfile.sys",
+    ];
+    match (second, third) {
+        (None, _) => names.contains(&first),
+        (Some(_), None) => first == "users",
+        (Some(_), Some(third)) => first == "users" && third == "appdata" && path.ends_with("\\appdata"),
     }
 }
 
@@ -199,6 +255,28 @@ mod tests {
             change("C:\\Fotos", "D:\\Fotos", &[]),
         ];
         assert_eq!(job.own_changes(changes).len(), 1);
+    }
+
+    #[test]
+    fn reads_what_the_recycle_bin_wrote() {
+        let path: Vec<u8> = "D:\\Año.txt\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let date = (1_700_000_000_u64 + 11_644_473_600) * 10_000_000;
+        let mut bytes = [2_u64.to_le_bytes(), 9_u64.to_le_bytes(), date.to_le_bytes()].concat();
+        bytes.extend(11_u32.to_le_bytes());
+        bytes.extend(&path);
+        assert_eq!(bin_record(&bytes), Some(("D:\\Año.txt".to_string(), 9, 1_700_000_000)));
+        assert_eq!(bin_record(&bytes[..20]), None);
+        assert_eq!(bin_record(&[0; 64]), None);
+    }
+
+    #[test]
+    fn protects_what_windows_needs() {
+        for path in ["C:\\", "C:\\Windows", "c:\\USERS\\", "C:\\Users\\me", "C:\\pagefile.sys", "C:\\Users\\me\\AppData"] {
+            assert!(protected(path), "{path}");
+        }
+        for path in ["C:\\Users\\me\\Windows", "D:\\Photos", "C:\\Windows.old", "C:\\Users\\me\\AppData\\Local", "/home/me"] {
+            assert!(!protected(path), "{path}");
+        }
     }
 
     #[test]

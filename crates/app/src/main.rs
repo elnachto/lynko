@@ -1,8 +1,12 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod address;
+mod blocks;
+mod engine;
 mod explorer;
 mod folder;
+mod guard;
+mod names;
 mod pictures;
 mod settings;
 mod system;
@@ -28,6 +32,13 @@ fn frame(attributes: WindowAttributes) -> WindowAttributes {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    let mut words = std::env::args().skip(1);
+    if let (Some("--engine"), Some(line)) = (words.next().as_deref(), words.next()) {
+        let _ = engine::run(&line);
+        return Ok(());
+    }
+    system::start_host();
+    guard::start();
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("software".into())

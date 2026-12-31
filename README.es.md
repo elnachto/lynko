@@ -93,6 +93,7 @@ Hasta dónde puede mirar atrás después de estar cerrado depende del tamaño de
 
 - **Tus archivos:** el motor de búsqueda nunca los toca. La ventana solo copia, mueve, renombra o borra lo que tú le pides, con las operaciones del propio Windows. Lo borrado va a la Papelera, salvo que elijas eliminarlo para siempre.
 - **El diario de cambios:** Lynko lo activa en cada disco que indexa, o lo amplía a 256 MB si es más pequeño. Es espacio en disco, no memoria, y se queda así al cerrar Lynko. No lo hace si quedan menos de 2 GB libres. Usa `--no-adjust` para evitarlo y `fsutil usn queryjournal C:` para ver cómo está.
+- **Permiso:** la ventana funciona sin permisos de administrador. Solo cuando le pides medir tus discos o seguir los borrados abre un lector aparte con tu permiso, que lee el índice pero nunca cambia tus archivos, y se cierra con la ventana.
 - **Sus propios datos:** el índice y el historial de borrados viven en `%LOCALAPPDATA%\Lynko`. Contienen los nombres de los archivos de tus discos, y Lynko nunca los envía a ningún lado.
 
 ## Limitaciones

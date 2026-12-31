@@ -1,5 +1,10 @@
+mod views;
+
 use crate::address;
-use crate::folder::{self, Entry, Sort};
+use crate::engine::Engine;
+use crate::folder::{self, Entry, Sort, State};
+use crate::guard;
+use crate::names::{Name, Names};
 use crate::pictures::{self, Key, Pictures};
 use crate::settings::{self, Settings};
 use crate::system::{self, Drive, Picture};
@@ -9,12 +14,15 @@ use crate::{AppWindow, DriveInfo, Fact, Item, Look, Nav, Place, Say, Shortcut, T
 use slint::platform::{Key as Pressed, WindowEvent};
 use slint::{Color, ComponentHandle, Image, Model, ModelNotify, ModelRc, ModelTracker, VecModel};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const HOME: &str = "";
 const COMPUTER: &str = ":computer";
+const DELETED: &str = ":deleted";
+const SPACE: &str = ":space";
+const FOUND: &str = ":found:";
 const STEP: f32 = 24.0;
 const LOGO: &str = include_str!("../../../docs/logo.svg");
 const SORTS: [Sort; 4] = [Sort::Name, Sort::Modified, Sort::Kind, Sort::Size];
@@ -102,7 +110,9 @@ struct Explorer {
     settings: RefCell<Settings>,
     themes: RefCell<Themes>,
     pictures: RefCell<Pictures>,
-    kinds: RefCell<HashMap<(String, bool), String>>,
+    names: RefCell<Names>,
+    measuring: Cell<bool>,
+    working: Cell<usize>,
     known: Vec<Known>,
     drives: RefCell<Vec<Drive>>,
     tabs: RefCell<Vec<Tab>>,
@@ -124,14 +134,28 @@ struct Explorer {
     notice: RefCell<Option<String>>,
     watch: RefCell<Option<(u64, system::Watch)>>,
     stale: Cell<bool>,
+    permit: RefCell<views::Permit>,
+    starting: RefCell<Option<Engine>>,
+    savings: RefCell<views::Savings>,
+    other_sort: Cell<(i32, bool)>,
+    total: Cell<usize>,
+    newest: Cell<i64>,
+    stamp: Cell<(usize, i64)>,
+    asking: Cell<bool>,
+    focused: Cell<bool>,
+    pulse: slint::Timer,
     dark: Cell<bool>,
     unsaved: Cell<bool>,
     spanish: bool,
 }
 
+#[track_caller]
 fn current<T>(action: impl FnOnce(&Rc<Explorer>) -> T) -> Option<T> {
     let explorer = EXPLORER.with(|explorer| explorer.borrow().clone())?;
-    Some(action(&explorer))
+    let outer = guard::enter(std::panic::Location::caller());
+    let result = action(&explorer);
+    guard::leave(outer);
+    Some(result)
 }
 
 fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
@@ -151,13 +175,7 @@ fn drive_icon(drive: &Drive) -> &'static str {
 }
 
 fn virtual_place(path: &str) -> bool {
-    path == HOME || path == COMPUTER
-}
-
-fn last_name(path: &str) -> String {
-    std::path::Path::new(path)
-        .file_name()
-        .map_or_else(|| path.to_string(), |name| name.to_string_lossy().into_owned())
+    path == HOME || path.starts_with(':')
 }
 
 impl Explorer {
@@ -190,6 +208,13 @@ impl Explorer {
         if path == COMPUTER {
             return self.icon("computer");
         }
+        if path == DELETED {
+            return self.icon("deleted");
+        }
+        if path == SPACE || path.starts_with(FOUND) {
+            return self.icon("space");
+        }
+        let path = path.strip_prefix(":space:").unwrap_or(path);
         if let Some(known) = self.known.iter().find(|known| known.path == path) {
             return self.icon(known.icon);
         }
@@ -219,7 +244,7 @@ impl Explorer {
         if let Some(drive) = self.drives.borrow().iter().find(|drive| drive.path == path) {
             return drive.label.clone();
         }
-        last_name(path)
+        self.view_name(path).unwrap_or_else(|| folder::last_name(path))
     }
 
     fn file_icon(&self, entry: &Entry, pixels: u32) -> Image {
@@ -252,27 +277,35 @@ impl Explorer {
     }
 
     fn kind(&self, entry: &Entry) -> String {
-        let extension = folder::extension(&entry.name);
-        let key = (extension, entry.folder);
-        if let Some(kind) = self.kinds.borrow().get(&key) {
-            return kind.clone();
+        if entry.folder {
+            return self.say("Folder", "Carpeta");
         }
-        let kind = match (&key.0, entry.folder) {
-            (_, true) => self.say("Folder", "Carpeta"),
-            (extension, _) if extension == "lynkotheme" => self.say("Lynko theme", "Tema de Lynko"),
-            (extension, _) => system::kind(extension, false).unwrap_or_else(|| match extension.as_str() {
-                "" => self.say("File", "Archivo"),
-                extension if self.spanish => format!("Archivo {}", extension.to_uppercase()),
-                extension => format!("{} file", extension.to_uppercase()),
-            }),
-        };
-        self.kinds.borrow_mut().insert(key, kind.clone());
-        kind
+        let extension = folder::extension(&entry.name);
+        if extension == "lynkotheme" {
+            return self.say("Lynko theme", "Tema de Lynko");
+        }
+        let known = self.names.borrow_mut().get(&extension).kind;
+        known.unwrap_or_else(|| match extension.as_str() {
+            "" => self.say("File", "Archivo"),
+            extension if self.spanish => format!("Archivo {}", extension.to_uppercase()),
+            extension => format!("{} file", extension.to_uppercase()),
+        })
+    }
+
+    fn named(&self, found: Vec<(String, Name)>) {
+        self.names.borrow_mut().put(found);
+        if self.mode() == 0 && self.sorting().0 == 2 {
+            self.arrange(false);
+        } else {
+            self.items.notify.reset();
+            self.show_facts();
+        }
     }
 
     fn icon_pixels(&self) -> u32 {
         let scale = self.window.upgrade().map_or(1.0, |window| window.window().scale_factor());
-        let side = [128.0, 88.0, 52.0, 22.0, 22.0][self.settings.borrow().view.clamp(0, 4) as usize];
+        let view = if self.mode() == 0 { self.settings.borrow().view.clamp(0, 4) } else { 4 };
+        let side = [128.0, 88.0, 52.0, 22.0, 22.0][view as usize];
         ((side * scale).ceil() as u32).clamp(16, 256)
     }
 
@@ -283,8 +316,13 @@ impl Explorer {
             name: entry.name.as_str().into(),
             icon: self.file_icon(entry, self.icon_pixels()),
             modified: folder::date(entry.modified, self.spanish).into(),
-            kind: self.kind(entry).into(),
-            size: if entry.folder {
+            kind: match self.mode() {
+                0 | 3 => self.kind(entry),
+                _ => folder::outer(&entry.path).unwrap_or_default(),
+            }
+            .into(),
+            gone: entry.state == State::Gone,
+            size: if entry.size == 0 && (entry.folder || entry.state != State::Here) {
                 Default::default()
             } else {
                 folder::size(entry.size, self.spanish).into()
@@ -303,6 +341,8 @@ impl Explorer {
         }
         paths.push(COMPUTER.to_string());
         paths.extend(self.drives.borrow().iter().map(|drive| drive.path.clone()));
+        paths.push(DELETED.to_string());
+        paths.push(SPACE.to_string());
         paths
     }
 
@@ -317,6 +357,7 @@ impl Explorer {
         window.set_can_up(location != HOME);
         let paths = self.sidebar();
         let computer = paths.iter().position(|path| path == COMPUTER).unwrap_or(0);
+        let deleted = paths.len() - 2;
         window.set_places(model(
             paths
                 .iter()
@@ -324,13 +365,14 @@ impl Explorer {
                 .map(|(i, path)| Place {
                     name: self.folder_name(path).into(),
                     icon: self.folder_icon(path),
-                    section: if i >= computer { 2 } else { i32::from(i > 0) },
-                    starts: i == 1 || i == computer,
+                    section: if i >= deleted { 3 } else if i >= computer { 2 } else { i32::from(i > 0) },
+                    starts: i == 1 || i == computer || i == deleted,
                     pinned: i > self.known.len() && i < computer,
                 })
                 .collect(),
         ));
-        window.set_place(paths.iter().position(|path| *path == location).map_or(-1, |i| i as i32));
+        let within = if location.starts_with(SPACE) || location.starts_with(FOUND) { SPACE } else { location.as_str() };
+        window.set_place(paths.iter().position(|path| *path == within).map_or(-1, |i| i as i32));
         window.set_location_icon(self.folder_icon(&location));
         window.set_crumbs(model(self.trail().iter().map(|path| self.folder_name(path).into()).collect()));
         window.set_address(if virtual_place(&location) { Default::default() } else { location.as_str().into() });
@@ -391,6 +433,9 @@ impl Explorer {
         if path == COMPUTER {
             return Some(HOME.to_string());
         }
+        if path.starts_with(':') {
+            return self.view_above(path);
+        }
         Some(folder::parent(path).unwrap_or_else(|| COMPUTER.to_string()))
     }
 
@@ -407,20 +452,35 @@ impl Explorer {
         }
         let location = self.location();
         self.show_frame();
+        if fresh {
+            self.other_sort.set(if location == DELETED { (1, true) } else { (3, true) });
+        }
+        if self.mode() != 0 {
+            self.watch.take();
+            if fresh {
+                self.wait_a_little(turn);
+            }
+            return self.query(turn, x, y, fresh);
+        }
         if virtual_place(&location) {
             self.watch.take();
+            self.show_mode();
+            window.set_show_space(location == SPACE);
             window.set_at_home(true);
             window.set_show_quick(location == HOME);
             self.items.entries.borrow_mut().clear();
             self.arrange(true);
             window.set_status(self.folder_name(&location).into());
-            window.invoke_enter(x, y);
+            if fresh {
+                window.invoke_enter(x, y);
+            }
+            if location == SPACE {
+                self.show_overview();
+            }
             return;
         }
         if fresh {
-            slint::Timer::single_shot(Duration::from_millis(250), move || {
-                current(|explorer| explorer.still_loading(turn));
-            });
+            self.wait_a_little(turn);
         }
         std::thread::spawn(move || {
             let found = folder::list(&location);
@@ -430,11 +490,18 @@ impl Explorer {
         });
     }
 
+    fn wait_a_little(&self, turn: u64) {
+        slint::Timer::single_shot(Duration::from_millis(250), move || {
+            current(|explorer| explorer.still_loading(turn));
+        });
+    }
+
     fn still_loading(&self, turn: u64) {
         let Some(window) = self.window.upgrade() else { return };
         if turn != self.turn.get() || self.arrived.get() == turn {
             return;
         }
+        self.show_mode();
         window.set_at_home(false);
         self.items.entries.borrow_mut().clear();
         self.arrange(true);
@@ -447,8 +514,9 @@ impl Explorer {
             return;
         }
         self.arrived.set(turn);
+        self.show_mode();
         window.set_at_home(false);
-        if fresh && found.is_ok() {
+        if fresh && found.is_ok() && self.mode() == 0 {
             self.look_after(&self.location());
         }
         let same = found.as_ref().is_ok_and(|found| *found == *self.items.entries.borrow());
@@ -494,20 +562,25 @@ impl Explorer {
     fn arrange(&self, forget: bool) {
         let Some(window) = self.window.upgrade() else { return };
         let kept = if forget { HashSet::new() } else { self.marked_paths() };
-        let (sort, descending) = {
-            let settings = self.settings.borrow();
-            (SORTS[settings.sort.clamp(0, 3) as usize], settings.descending)
-        };
+        let mode = self.mode();
+        let (sort, descending) = self.sorting();
+        let sort = SORTS[sort.clamp(0, 3) as usize];
         let filter = window.get_filter();
-        let order = folder::arrange(&self.items.entries.borrow(), &filter, sort, descending, |entry| {
-            self.kind(entry)
+        let words = if mode == 1 { "" } else { filter.as_str() };
+        let entries = self.items.entries.borrow();
+        let order = folder::arrange(&entries, words, sort, descending, mode == 0, |entry| match mode {
+            0 | 3 => self.kind(entry),
+            _ => folder::outer(&entry.path).unwrap_or_default().to_lowercase(),
         });
+        drop(entries);
         let count = order.len();
         *self.items.order.borrow_mut() = order;
         self.items.marked.borrow_mut().clear();
         window.set_count(count as i32);
         self.items.notify.reset();
         let message = match (count, filter.is_empty()) {
+            (0, true) if mode == 1 => self.say("Nothing deleted yet", "Todavía no hay nada borrado"),
+            (0, true) if mode == 2 => self.say("Nothing to review here", "No hay nada que revisar aquí"),
             (0, true) => self.say("This folder is empty", "Esta carpeta está vacía"),
             (0, false) => self.say("Nothing with that name", "Nada con ese nombre"),
             _ => String::new(),
@@ -644,18 +717,35 @@ impl Explorer {
         match &entry {
             Some(entry) => {
                 add("Type", "Tipo", self.kind(entry));
-                if !entry.folder {
+                if entry.size > 0 || (!entry.folder && entry.state == State::Here) {
                     add("Size", "Tamaño", folder::size(entry.size, self.spanish));
+                }
+                if !entry.folder {
                     let extension = folder::extension(&entry.name);
                     let program = if extension == "lynkotheme" {
                         Some("Lynko".to_string())
                     } else {
-                        system::opens_with(&extension)
+                        self.names.borrow_mut().get(&extension).program
                     };
                     add("Opens with", "Se abre con", program.unwrap_or_default());
                 }
-                add("Location", "Ubicación", location.clone());
-                add("Modified", "Modificado", folder::date(entry.modified, self.spanish));
+                if virtual_place(&location) {
+                    add("Location", "Ubicación", folder::outer(&entry.path).unwrap_or_default());
+                } else {
+                    add("Location", "Ubicación", location.clone());
+                }
+                let date = folder::date(entry.modified, self.spanish);
+                match entry.state {
+                    State::Here => add("Modified", "Modificado", date),
+                    State::Recycled => {
+                        add("Deleted", "Borrado", date);
+                        add("Status", "Estado", self.say("In the Recycle Bin", "En la Papelera"));
+                    }
+                    State::Gone => {
+                        add("Deleted", "Borrado", date);
+                        add("Status", "Estado", self.say("No longer exists", "Ya no existe"));
+                    }
+                }
                 window.set_fact_icon(self.file_icon(entry, 256));
                 window.set_fact_name(entry.name.as_str().into());
             }
@@ -664,6 +754,7 @@ impl Explorer {
                 let folders = marked.iter().filter(|entry| entry.folder).count();
                 let number = |count: usize| if count > 0 { count.to_string() } else { String::new() };
                 let size = if bytes > 0 { folder::size(bytes, self.spanish) } else { String::new() };
+                let location = if virtual_place(&location) { String::new() } else { location.clone() };
                 add("Folders", "Carpetas", number(folders));
                 add("Files", "Archivos", number(count - folders));
                 add("Size", "Tamaño", size.clone());
@@ -676,14 +767,16 @@ impl Explorer {
                 }
             }
             None => {
+                let place = location.strip_prefix(":space:").unwrap_or(&location);
                 add("Content", "Contenido", many.clone());
-                add("Location", "Ubicación", location.clone());
+                add("Location", "Ubicación", if place.starts_with(':') { String::new() } else { place.to_string() });
                 window.set_fact_icon(self.folder_icon(&location));
                 window.set_fact_name(self.folder_name(&location).into());
             }
         }
         window.set_facts(model(facts));
         window.set_marked(marked.len() as i32);
+        window.set_can_restore(marked.iter().any(|entry| entry.state == State::Recycled));
         window.set_selected_pinned(
             !marked.is_empty() && marked.iter().all(|entry| self.settings.borrow().pinned.contains(&entry.path)),
         );
@@ -693,7 +786,9 @@ impl Explorer {
         window.set_folder_tone(folder_color.map_or(-1, |color| {
             theme::PRESETS.iter().position(|(id, ..)| *id == color).map_or(-1, |i| i as i32)
         }));
-        if !virtual_place(&location) {
+        if self.mode() != 0 && marked.len() < 2 {
+            window.set_status(self.view_status(count).unwrap_or_default().into());
+        } else if self.mode() != 0 || !virtual_place(&location) {
             window.set_status(many.into());
         }
     }
@@ -782,12 +877,13 @@ impl Explorer {
             .replace("#2CC58C", &hex(tone.shade(tone.light, 1.0)));
         window.set_logo(Image::load_from_svg_data(logo.as_bytes()).unwrap_or_default());
         window.set_program_icons(settings.program_icons);
-        window.set_view(settings.view.clamp(0, 4));
-        window.set_sort(settings.sort.clamp(0, 3));
-        window.set_descending(settings.descending);
         window.set_details(settings.details);
         drop(themes);
+        self.show_mode();
         self.show_frame();
+        if self.location() == SPACE {
+            self.show_overview();
+        }
         self.items.notify.reset();
         self.show_facts();
     }
@@ -863,7 +959,9 @@ impl Explorer {
         let Some(entry) = usize::try_from(row).ok().and_then(|row| self.items.entry(row)) else {
             return;
         };
-        if entry.folder {
+        if self.mode() != 0 {
+            self.open_entry(&entry);
+        } else if entry.folder {
             self.go(&entry.path, STEP, 0.0);
         } else if folder::extension(&entry.name) == "lynkotheme" {
             self.apply_theme(&entry.path);
@@ -1115,6 +1213,7 @@ impl Explorer {
 
     fn run(&self, job: Job, undoing: bool) {
         let owner = self.owner();
+        self.working.set(self.working.get() + 1);
         std::thread::spawn(move || {
             let occupied = job.occupied();
             let outcome = system::perform(&job, owner);
@@ -1124,7 +1223,15 @@ impl Explorer {
         });
     }
 
+    fn worked(&self) {
+        self.working.set(self.working.get().saturating_sub(1));
+        if self.working.get() == 0 {
+            system::wake_window(self.owner());
+        }
+    }
+
     fn done(&self, job: Job, occupied: HashSet<String>, outcome: Outcome, undoing: bool) {
+        self.worked();
         let changes = job.own_changes(outcome.changes);
         if !undoing {
             if let Some(undo) = job.undo(&changes, &occupied) {
@@ -1137,6 +1244,7 @@ impl Explorer {
         }
         self.show_undo();
         self.follow(&job, &changes);
+        let listed = self.mode() != 0;
         let here = self.location();
         *self.wanted.borrow_mut() = changes
             .iter()
@@ -1152,6 +1260,14 @@ impl Explorer {
         }
         *self.notice.borrow_mut() = self.report(&job, &changes, outcome.stopped, outcome.error, undoing);
         self.show_clipboard();
+        if listed {
+            if let Some(notice) = self.notice.borrow_mut().take() {
+                let gone = matches!(job, Job::Delete { .. } | Job::Restore(_) | Job::Move { .. });
+                self.forget(if gone { &changes } else { &[] });
+                self.tell(notice);
+                return;
+            }
+        }
         self.refresh();
     }
 
@@ -1223,6 +1339,7 @@ impl Explorer {
             Job::Move { .. } => ("moved", "movido"),
             Job::Delete { forever: true, .. } => ("deleted for good", "borrado para siempre"),
             Job::Delete { .. } if changes.iter().any(|change| change.trace.is_empty()) => ("deleted", "borrado"),
+            Job::Restore(_) => ("restored", "restaurado"),
             Job::Delete { .. } => ("deleted. Ctrl+Z to undo", "borrado. Ctrl+Z para deshacer"),
             _ => return None,
         };
@@ -1280,8 +1397,14 @@ impl Explorer {
     }
 
     fn grab(&self, cut: bool) {
+        if self.mode() == 1 {
+            return;
+        }
         let paths = self.marked_list();
         if paths.is_empty() {
+            return;
+        }
+        if cut && self.guarded(&paths) {
             return;
         }
         if !system::put_files(&paths, cut, self.owner()) {
@@ -1296,6 +1419,18 @@ impl Explorer {
         } else {
             self.say(&format!("{count} ready to copy"), &format!("{count} para copiar"))
         });
+    }
+
+    fn guarded(&self, paths: &[String]) -> bool {
+        let Some(path) = paths.iter().find(|path| work::protected(path)) else {
+            return false;
+        };
+        let name = folder::last_name(path);
+        self.tell(self.say(
+            &format!("{name} is part of the system, so Lynko does not touch it"),
+            &format!("{name} es parte del sistema, así que Lynko no lo toca"),
+        ));
+        true
     }
 
     fn paste(&self) {
@@ -1326,7 +1461,10 @@ impl Explorer {
 
     fn delete(&self, forever: bool) {
         let paths = self.marked_list();
-        if !paths.is_empty() {
+        if self.guarded(&paths) {
+            return;
+        }
+        if !paths.is_empty() && self.mode() != 1 {
             self.run(Job::Delete { paths, forever }, false);
         }
     }
@@ -1350,8 +1488,14 @@ impl Explorer {
 
     fn rename(&self) {
         let Some(window) = self.window.upgrade() else { return };
+        if self.mode() == 1 {
+            return;
+        }
         let marked = self.items.marked_entries();
         let ([entry], Some(row)) = (marked.as_slice(), self.cursor()) else { return };
+        if self.guarded(std::slice::from_ref(&entry.path)) {
+            return;
+        }
         *self.naming.borrow_mut() = Some(entry.path.clone());
         window.set_rename_wrong(false);
         window.set_rename_start(entry.name.as_str().into());
@@ -1445,6 +1589,13 @@ impl Explorer {
     fn awake(&self) {
         self.show_system();
         self.show_clipboard();
+        if self.mode() == 1 || self.location() == SPACE {
+            self.load(0.0, 0.0, false);
+        }
+        self.read_drives();
+    }
+
+    fn read_drives(&self) {
         std::thread::spawn(|| {
             let drives = system::drives();
             let _ = slint::invoke_from_event_loop(move || {
@@ -1452,6 +1603,9 @@ impl Explorer {
                     if *explorer.drives.borrow() != drives {
                         *explorer.drives.borrow_mut() = drives;
                         explorer.show_frame();
+                        if explorer.location() == SPACE {
+                            explorer.show_drives();
+                        }
                     }
                 });
             });
@@ -1459,7 +1613,7 @@ impl Explorer {
     }
 
     fn refresh(&self) {
-        *self.drives.borrow_mut() = system::drives();
+        self.read_drives();
         self.load(0.0, 0.0, false);
     }
 
@@ -1555,7 +1709,13 @@ pub fn run() -> Result<(), slint::PlatformError> {
                 current(|explorer| explorer.picture_ready(key, picture));
             });
         })),
-        kinds: RefCell::default(),
+        names: RefCell::new(Names::start(|found| {
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| explorer.named(found));
+            });
+        })),
+        measuring: Cell::new(false),
+        working: Cell::new(0),
         known: known(spanish),
         drives: RefCell::new(system::drives()),
         tabs: RefCell::new(vec![Tab::new(1, &start)]),
@@ -1577,6 +1737,16 @@ pub fn run() -> Result<(), slint::PlatformError> {
         notice: RefCell::default(),
         watch: RefCell::default(),
         stale: Cell::new(false),
+        permit: RefCell::default(),
+        starting: RefCell::default(),
+        savings: RefCell::default(),
+        other_sort: Cell::new((1, true)),
+        total: Cell::new(0),
+        newest: Cell::new(0),
+        stamp: Cell::default(),
+        asking: Cell::new(false),
+        focused: Cell::new(true),
+        pulse: slint::Timer::default(),
         dark: Cell::new(false),
         unsaved: Cell::new(false),
         spanish,
@@ -1603,9 +1773,16 @@ fn watch(window: &AppWindow) {
     use slint::winit_030::{EventResult, WinitWindowAccessor};
     window.window().on_winit_window_event(|window, event| {
         match event {
-            WindowEvent::Focused(true) => {
-                let _ = slint::invoke_from_event_loop(|| {
-                    current(|explorer| explorer.awake());
+            WindowEvent::Focused(on) => {
+                let on = *on;
+                let _ = slint::invoke_from_event_loop(move || {
+                    current(|explorer| {
+                        explorer.focused.set(on);
+                        guard::focus(on);
+                        if on {
+                            explorer.awake();
+                        }
+                    });
                 });
             }
             WindowEvent::Resized(_) => {
@@ -1631,6 +1808,7 @@ fn watch(window: &AppWindow) {
 }
 
 fn connect(window: &AppWindow) {
+    #[track_caller]
     fn with(action: impl FnOnce(&Rc<Explorer>)) {
         current(action);
     }
@@ -1730,9 +1908,31 @@ fn connect(window: &AppWindow) {
         })
     });
     window.on_choose(|i| with(|e| e.choose(i)));
-    window.on_filtered(|_| with(|e| e.arrange(false)));
+    window.on_filtered(|_| {
+        with(|e| {
+            if e.mode() == 1 {
+                e.load(0.0, 0.0, false);
+            } else {
+                e.arrange(false);
+            }
+        })
+    });
+    window.on_ask_permit(|| with(|e| e.ask_permit()));
+    window.on_open_block(|i| with(|e| e.open_block(i as usize)));
+    window.on_review(|i| with(|e| e.review(i as usize)));
+    window.on_restore(|| with(|e| e.restore()));
+    window.on_locate(|| {
+        with(|e| {
+            if let Some(entry) = e.selected() {
+                e.locate(&entry.path);
+            }
+        })
+    });
     window.on_set_view(|i| {
         with(|e| {
+            if e.mode() != 0 {
+                return;
+            }
             e.pictures.borrow_mut().forget_waiting();
             e.change(|settings| settings.view = i);
             if let Some(window) = e.window.upgrade() {
@@ -1741,16 +1941,10 @@ fn connect(window: &AppWindow) {
         })
     });
     window.on_set_sort(|i| {
-        with(|e| {
-            e.change(|settings| settings.sort = i);
-            e.arrange(false);
-        })
+        with(|e| e.sort_by(Some(i), None))
     });
     window.on_set_descending(|on| {
-        with(|e| {
-            e.change(|settings| settings.descending = on);
-            e.arrange(false);
-        })
+        with(|e| e.sort_by(None, Some(on)))
     });
     window.on_toggle_details(|| with(|e| e.change(|settings| settings.details = !settings.details)));
     window.on_set_appearance(|i| {
@@ -1799,7 +1993,9 @@ fn connect(window: &AppWindow) {
     window.on_terminal(|| {
         with(|e| {
             let folder = e.selected().filter(|entry| entry.folder).map_or_else(|| e.location(), |entry| entry.path);
-            system::open_terminal(&folder);
+            if !virtual_place(&folder) {
+                system::open_terminal(&folder);
+            }
         })
     });
     window.on_system_changed(|| with(|e| e.show_look()));

@@ -1,9 +1,11 @@
 #[cfg(windows)]
 mod files;
 #[cfg(windows)]
+mod pipe;
+#[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use {files::*, windows::*};
+pub use {files::*, pipe::*, windows::*};
 
 #[cfg(not(windows))]
 mod other;

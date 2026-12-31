@@ -40,7 +40,7 @@ export component Tool inherits Rectangle {
     height: Look.tool;
     width: text == "" ? Look.tool : row.preferred-width;
     border-radius: 8px;
-    opacity: enabled ? 1 : 0.35;
+    property <color> shade: enabled ? Look.ink : Look.ink.mix(Look.pane, 0.35);
     background: on ? Look.selected : touch.has-hover && enabled ? Look.nav : transparent;
     animate background { duration: Look.quick; }
     accessible-role: button;
@@ -52,12 +52,62 @@ export component Tool inherits Rectangle {
         padding-right: root.text == "" ? 0px : 11px;
         spacing: 8px;
         alignment: center;
-        VerticalLayout { alignment: center; Glyph { side: root.side; commands: root.shape; } }
-        if root.text != "": Text { text: root.text; color: Look.ink; font-weight: 600; vertical-alignment: center; }
-        if root.menu: VerticalLayout { alignment: center; Glyph { side: 13px; commands: "M6 8l4 4 4-4"; } }
+        VerticalLayout { alignment: center; Glyph { side: root.side; stroke: root.shade; commands: root.shape; } }
+        if root.text != "": Text { text: root.text; color: root.shade; font-weight: 600; vertical-alignment: center; }
+        if root.menu: VerticalLayout { alignment: center; Glyph { side: 13px; stroke: root.shade; commands: "M6 8l4 4 4-4"; } }
     }
     touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
     if root.stops: Reach { enabled: root.enabled; chosen => { root.clicked(); } }
+}
+
+export component Plain inherits Rectangle {
+    in property <string> text;
+    in property <string> label: text;
+    in property <bool> strong;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 32px * Look.scale;
+    border-radius: 8px;
+    opacity: enabled ? 1 : 0.6;
+    background: strong ? (touch.has-hover ? Look.accent.darker(0.1) : Look.accent) : touch.has-hover ? Look.selected : Look.nav;
+    animate background { duration: Look.quick; }
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-action-default => { root.clicked(); }
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        alignment: center;
+        Text { text: root.text; color: root.strong ? Look.pane : Look.ink; font-weight: 600; vertical-alignment: center; }
+    }
+    touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+    Reach { enabled: root.enabled; chosen => { root.clicked(); } }
+}
+
+export struct Block { name: string, size: string, icon: image, tone: color, ink: color, x: float, y: float, across: float, down: float, opens: bool }
+
+export component Blocks inherits Rectangle {
+    in property <[Block]> blocks;
+    callback opened(int);
+    for block[i] in root.blocks: tile := Rectangle {
+        x: block.x * root.width;
+        y: block.y * root.height;
+        width: max(1px, block.across * root.width - 5px);
+        height: max(1px, block.down * root.height - 5px);
+        border-radius: min(10px, min(self.width, self.height) / 4);
+        background: touch.has-hover && block.opens ? block.tone.brighter(0.12) : block.tone;
+        animate background { duration: Look.quick; }
+        clip: true;
+        accessible-role: button;
+        accessible-label: block.name + ", " + block.size;
+        accessible-action-default => { root.opened(i); }
+        property <bool> pictured: self.width > 130px && self.height > 50px;
+        if tile.pictured: Image { x: 12px; y: 12px; width: 26px; height: 26px; source: block.icon; }
+        if tile.width > 58px && tile.height > 24px: Text { x: tile.pictured ? 48px : 8px; y: tile.pictured ? 9px : 5px; width: tile.width - self.x - 6px; text: block.name; color: block.ink; font-weight: 700; overflow: elide; }
+        if tile.width > 58px && tile.height > 44px: Text { x: tile.pictured ? 48px : 8px; y: (tile.pictured ? 10px : 6px) + 17px * Look.scale; width: tile.width - self.x - 6px; text: block.size; color: block.ink; overflow: elide; }
+        touch := TouchArea { enabled: block.opens; clicked => { root.opened(i); } }
+    }
 }
 
 export component Choice inherits Rectangle {
@@ -70,7 +120,7 @@ export component Choice inherits Rectangle {
     in property <bool> first;
     in property <bool> by-key;
     callback clicked;
-    opacity: enabled ? 1 : 0.4;
+    property <color> shade: enabled ? Look.ink : Look.ink.mix(Look.menu, 0.4);
     height: 33px * Look.scale;
     border-radius: 7px;
     background: (touch.has-hover && root.enabled) || reach.has-focus ? Look.hover : transparent;
@@ -78,9 +128,9 @@ export component Choice inherits Rectangle {
     accessible-label: text;
     accessible-action-default => { root.clicked(); }
     if checkable && checked: Glyph { x: 11px; side: 17px; commands: "M4.5 10.5l3.5 3.5 7.5-8"; }
-    if shape != "": Glyph { x: root.checkable ? 40px : 12px; side: 18px; commands: root.shape; }
-    Text { x: (root.checkable ? 40px : 12px) + (root.shape != "" ? 30px : 0px); text: root.text; color: Look.ink; }
-    Text { x: parent.width - self.width - 12px; text: root.key; color: Look.muted; font-size: Look.small; }
+    if shape != "": Glyph { x: root.checkable ? 40px : 12px; side: 18px; stroke: root.shade; commands: root.shape; }
+    Text { x: (root.checkable ? 40px : 12px) + (root.shape != "" ? 30px : 0px); text: root.text; color: root.shade; }
+    Text { x: parent.width - self.width - 12px; text: root.key; color: root.enabled ? Look.muted : root.shade; font-size: Look.small; }
     touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
     reach := FocusScope {
         enabled: root.enabled;
