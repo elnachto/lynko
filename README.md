@@ -21,7 +21,7 @@ A fast file explorer for Windows that remembers what you deleted.
 Lynko reads the NTFS file table directly instead of walking folder by folder, so it knows every file on every drive and finds any of them in milliseconds. It follows the Windows change journal to stay up to date, and keeps a history of what was deleted, when, and from where.
 
 > [!NOTE]
-> Lynko is in early development. Today it is a fast engine with a terminal interface. The window comes next.
+> Lynko is in early development. Today it includes a native Windows window (built with Rust and Slint) and a terminal tool, both built from source. There is no installer yet.
 
 <p align="center">
   <picture>
@@ -34,27 +34,43 @@ Lynko reads the NTFS file table directly instead of walking folder by folder, so
 
 | | |
 |---|---|
-| ⚡ **Instant search** | Every file on every NTFS drive, ignoring case and accents. Your files come before system and cache files |
-| 🔄 **Live** | Files you create, move, rename or delete show up in under a second |
-| 🕘 **Deletion memory** | Name, path, date and, when known, size of what was deleted, even while Lynko was closed |
-| 📊 **Disk space** | What takes the most space in any folder, and the largest files on the PC |
-| 🪶 **Light when idle** | After a minute without use, it saves the index and releases the memory |
+| **Native window** | Tabs, editable address bar, multiple selection, keyboard shortcuts (`F1`), pinned folders, and six built-in themes with light and dark modes |
+| **File operations** | Copy, move, rename (including clicking the name, with the icon updating as you type the extension), new folder, delete to the Recycle Bin, undo, and protection for system folders |
+| **Drag and drop** | Move or copy items inside Lynko (across folders, tabs, breadcrumbs, the sidebar and drive cards) and with other Windows programs |
+| **Views, sorting and groups** | Icon and Details views, icons in the Sort and View menus, groups for every sort order (name, date, type and size), motion when sorting, and View options for folder sizes, hidden files and file extensions |
+| **Shortcuts (`.lnk`)** | Shown with a shortcut arrow, displaying the target in the Details panel, opening folder targets inside Lynko, and offering "Open target location" in the context menu |
+| **Whole PC search** | Filter the current folder or search every file on every NTFS drive, ignoring case and accents. Your files come before system and cache files |
+| **Live updates** | Files you create, move, rename or delete show up automatically |
+| **Deletion memory** | Name, path, date and, when known, size of what was deleted, even while Lynko was closed, with restore for items still in the Recycle Bin |
+| **Disk space** | Block view of what takes the most space on each drive or folder, plus lists for the Recycle Bin, installers in Downloads, `node_modules` and `target` folders, and the largest files |
+| **Light when idle** | Software-rendered window with no idle activity; after a minute without use, the index reader saves the index and releases memory |
 
 ## Quick start
 
 You need Windows with NTFS drives and [Rust](https://rustup.rs). There is no installer yet.
 
-Open a terminal **as administrator**, which Windows requires to read the file table:
+Build from source and open the window (no administrator rights needed to start):
 
 ```
 git clone https://github.com/elnachto/lynko.git
 cd lynko
-cargo run --release
+cargo build --release
+target\release\lynko-app.exe
 ```
 
-The first run reads the whole file table and saves an index. After that, it opens in a fraction of a second.
+When you open whole PC search, Space, or live deletion watching in the window, Lynko asks for administrator permission to start its separate NTFS reader.
 
-## Commands
+If you prefer the terminal tool, open a terminal **as administrator** (which Windows requires to read the file table) and run:
+
+```
+target\release\lynko.exe
+```
+
+The first run of the reader reads the whole file table and saves an index. After that, it opens in a fraction of a second.
+
+## Terminal commands
+
+In `lynko.exe`, you can search directly or use these commands:
 
 | Type | To get |
 |---|---|
@@ -72,7 +88,7 @@ The first run reads the whole file table and saves an index. After that, it open
 | `--reindex` | Read the whole file table again |
 | `--no-adjust` | Leave the Windows change journal as it is |
 
-Options go after `--`, for example `cargo run --release -- C: --reindex`.
+Options can be passed directly to `target\release\lynko.exe` (for example `target\release\lynko.exe C: --reindex`), or after `--` with Cargo: `cargo run --release --bin lynko -- C: --reindex`.
 
 ## How it works
 
@@ -83,7 +99,7 @@ Options go after `--`, for example `cargo run --release -- C: --reindex`.
 
 ## Deletion memory
 
-Lynko remembers names, not contents: **it cannot recover files**. It tells apart what went to the Recycle Bin from what was deleted for good, and forgets an entry if the file comes back.
+Lynko remembers names, not contents: **it cannot recover permanently deleted files**. It tells apart what went to the Recycle Bin (which you can restore from the Deleted view) from what was deleted for good, and forgets an entry if the file comes back.
 
 To keep the list useful, it skips what programs delete on their own: temporary files, Windows, Program Files, AppData, `node_modules`, `target`, and settings folders that start with a dot in your user folder.
 
@@ -92,25 +108,27 @@ How far back it can look after being closed depends on the size of the Windows c
 ## What it changes on your PC
 
 - **Your files:** the search engine never touches them. The window only copies, moves, renames or deletes what you ask it to, using Windows' own file operations. Deleted items go to the Recycle Bin unless you choose to delete them for good.
-- **The change journal:** Lynko turns it on for each drive it indexes, or enlarges it to 256 MB if it is smaller. This is disk space, not memory, and it stays that way after closing Lynko. It is skipped if the drive has less than 2 GB free. Use `--no-adjust` to prevent it, and `fsutil usn queryjournal C:` to check it.
-- **Permission:** the window runs without administrator rights. Only when you ask it to measure your drives or watch deletions does it start a separate reader with your permission, which can read the index but never changes your files, and it closes with the window.
-- **Its own data:** the index and the deletion history live in `%LOCALAPPDATA%\Lynko`. They contain the names of the files on your drives, and Lynko never sends them anywhere.
+- **The change journal:** Lynko turns it on for each drive it indexes, or enlarges it to 256 MB if it is smaller. This is disk space, not memory, and it stays that way after closing Lynko. It is skipped if the drive has less than 2 GB free. Use `--no-adjust` in the terminal tool to prevent it, and `fsutil usn queryjournal C:` to check it.
+- **Permission:** the window runs without administrator rights. Only when you ask it to search every drive, measure your drives or watch deletions does it start a separate reader with your permission, which can read the index but never changes your files, and it closes with the window.
+- **Its own data:** the index and the deletion history live in `%LOCALAPPDATA%\Lynko`, and settings, custom themes and logs live in `%APPDATA%\Lynko`. They stay on your PC and Lynko never sends them anywhere.
 
 ## Limitations
 
-- NTFS only. exFAT and FAT32 drives, network drives and USB sticks are not indexed.
-- It needs administrator rights.
+- Indexing (whole PC search, Space measurement and deletion history) is NTFS only. You can browse exFAT, FAT32 and USB drives in the window, but they are not indexed.
+- Reading the NTFS file table needs administrator rights (asked only when using whole PC search, Space, live deletion watching, or the terminal tool).
 - It searches names, not the contents of files.
+- There is no installer yet.
 - It has been tested on one Windows 11 PC so far.
 
 ## Roadmap
 
-- [x] Index, instant search and disk space
-- [x] Live updates and deletion memory
+- [x] NTFS index, instant search, live updates and deletion memory
 - [x] Saved index and low memory when idle
-- [ ] The window: browse, preview, and do everything from the keyboard
-- [ ] Search by meaning with a local model
-- [ ] Actions in plain language, always with preview and undo
+- [x] Native window with tabs, themes, file operations with undo, drag and drop, Deleted and Space views, whole PC search, groups, Sort and View menus with icons, sort motion, shortcuts (`.lnk`) and View options
+- [ ] Installer and background reader service (permission asked once)
+- [ ] More Windows context menu options, USB eject, recent files, snap layouts and duplicate files in Space
+- [ ] Local AI search by description (running on the PC or asking before sending anything out)
+- [ ] Actions in plain language, always with a preview and undo (running on the PC or asking before sending anything out)
 
 ## Development
 
@@ -119,8 +137,10 @@ cargo test
 ```
 
 - `crates/core`: NTFS reading, index, search, journal and history
-- `crates/cli`: the terminal interface
+- `crates/cli`: the terminal interface (`lynko`)
+- `crates/app`: the Windows window built with Rust and Slint (`lynko-app`)
+- `themes/`: built-in `.lynkotheme` themes (see [themes/README.md](themes/README.md))
 
-The parser runs on any system, so most of the code can be tested without Windows or administrator rights.
+The NTFS parser runs on any system, so most of the core logic can be tested without Windows or administrator rights.
 
-If you like where Lynko is going, a ⭐ helps others find it.
+If you like where Lynko is going, a star helps others find it.
