@@ -125,7 +125,7 @@ export component Blocks inherits Rectangle {
         accessible-label: block.name + ", " + block.size;
         accessible-action-default => { root.opened(i); }
         property <bool> pictured: self.width > 130px && self.height > 50px;
-        if tile.pictured: Image { x: 12px; y: 12px; width: 26px; height: 26px; source: block.icon; }
+        if tile.pictured: Image { x: 12px; y: 12px; width: 26px; height: 26px; source: block.icon; image-fit: fill; }
         if tile.width > 58px && tile.height > 24px: Text { x: tile.pictured ? 48px : 8px; y: tile.pictured ? 9px : 5px; width: tile.width - self.x - 6px; text: block.name; color: block.ink; font-weight: 700; overflow: elide; }
         if tile.width > 58px && tile.height > 44px: Text { x: tile.pictured ? 48px : 8px; y: (tile.pictured ? 10px : 6px) + 17px * Look.scale; width: tile.width - self.x - 6px; text: block.size; color: block.ink; overflow: elide; }
         touch := TouchArea { enabled: block.opens; clicked => { root.opened(i); } }
@@ -385,7 +385,7 @@ export component TabView inherits Rectangle {
                 if (event.button == PointerEventButton.middle && event.kind == PointerEventKind.up) { root.closed(); }
             }
         }
-        Image { x: 12px; width: 17px; height: 17px; source: root.info.icon; }
+        Image { x: 12px; width: round(17 * Look.scale) * 1px; height: round(17 * Look.scale) * 1px; source: root.info.icon; image-fit: fill; }
         Text { x: 38px; width: parent.width - 72px; text: root.info.name; color: Look.ink; font-weight: 600; overflow: elide; }
         Tool { x: parent.width - 31px; width: 25px; height: 25px; side: 13px; shape: Shape.close; stops: false; label: Say.t("Close tab (Ctrl+W)", "Cerrar pestaña (Ctrl+W)"); clicked => { root.closed(); } }
         Reach { enabled: !root.closing; chosen => { root.picked(); } }

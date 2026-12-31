@@ -168,7 +168,21 @@ fn nearest(hex: &str) -> String {
 pub struct Themes {
     pub list: Vec<Theme>,
     folder: Option<PathBuf>,
-    cache: RefCell<HashMap<(usize, String, [u32; 3], bool), Image>>,
+    cache: RefCell<HashMap<(usize, String, [u32; 3], bool, u32), Image>>,
+}
+
+fn size_svg(drawing: &str, pixels: u32) -> String {
+    let side = pixels.clamp(12, 512);
+    if let Some(pos) = drawing.find("<svg") {
+        let after = pos + 4;
+        let mut out = String::with_capacity(drawing.len() + 32);
+        out.push_str(&drawing[..after]);
+        out.push_str(&format!(" width=\"{side}\" height=\"{side}\""));
+        out.push_str(&drawing[after..]);
+        out
+    } else {
+        drawing.to_string()
+    }
 }
 
 impl Themes {
@@ -232,12 +246,14 @@ impl Themes {
         self.list.iter().position(|theme| theme.id == id).unwrap_or(0)
     }
 
-    pub fn icon(&self, theme: usize, icon: &str, tone: Tone, dark: bool) -> Image {
+    pub fn icon(&self, theme: usize, icon: &str, tone: Tone, dark: bool, pixels: u32) -> Image {
+        let pixels = pixels.clamp(12, 512);
         let key = (
             theme,
             icon.to_string(),
             [tone.light, tone.chroma, tone.hue].map(f32::to_bits),
             dark,
+            pixels,
         );
         if let Some(image) = self.cache.borrow().get(&key) {
             return image.clone();
@@ -245,10 +261,10 @@ impl Themes {
         let image = [theme, 0]
             .into_iter()
             .filter_map(|i| self.list.get(i)?.drawing(icon, tone, dark))
-            .find_map(|drawing| Image::load_from_svg_data(drawing.as_bytes()).ok())
+            .find_map(|drawing| Image::load_from_svg_data(size_svg(&drawing, pixels).as_bytes()).ok())
             .unwrap_or_default();
         let mut cache = self.cache.borrow_mut();
-        if cache.len() > 400 {
+        if cache.len() > 512 {
             cache.clear();
         }
         cache.insert(key, image.clone());
@@ -272,6 +288,8 @@ mod tests {
             let cherry = theme.drawing("folder", named_tone("cherry"), false).unwrap();
             assert_ne!(forest, cherry);
         }
+        let sized = size_svg("<svg viewBox=\"0 0 48 48\"/>", 192);
+        assert!(sized.contains("width=\"192\" height=\"192\""));
     }
 
     #[test]

@@ -3,7 +3,7 @@ use crate::system::{self, Picture};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 
-const LIMIT: usize = 24 * 1024 * 1024;
+const LIMIT: usize = 32 * 1024 * 1024;
 const OWN_ICON: [&str; 5] = ["exe", "lnk", "ico", "url", "scr"];
 const THUMBNAIL: [&str; 16] = [
     "jpg", "jpeg", "png", "gif", "bmp", "webp", "heic", "avif", "tif", "tiff", "mp4", "mkv", "mov",
@@ -37,7 +37,7 @@ pub fn key(entry: &Entry, size: u32) -> (Key, bool) {
     let picture = THUMBNAIL.contains(&extension.as_str()) && size > 32 && !entry.online;
     let own = OWN_ICON.contains(&extension.as_str());
     if picture || own {
-        ((format!("{}|{}", entry.path, entry.modified), size), picture)
+        ((format!("{}|{}|{}", entry.path, entry.size, entry.modified), size), picture)
     } else {
         ((format!("*{extension}"), size), false)
     }
@@ -134,5 +134,38 @@ impl Pictures {
         for job in jobs.drain(..) {
             self.waiting.remove(&job.key);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::folder::State;
+
+    fn sample_entry(name: &str, size: u64, modified: i64) -> Entry {
+        Entry {
+            state: State::Here,
+            name: name.to_string(),
+            path: format!("C:\\demo\\{name}"),
+            folder: false,
+            hidden: false,
+            online: false,
+            size,
+            modified,
+        }
+    }
+
+    #[test]
+    fn cache_key_tracks_path_size_modified_and_pixel_size() {
+        let a = sample_entry("photo.png", 1000, 10);
+        let b = sample_entry("photo.png", 2000, 10);
+        let c = sample_entry("photo.png", 1000, 20);
+        assert_ne!(key(&a, 64).0, key(&b, 64).0);
+        assert_ne!(key(&a, 64).0, key(&c, 64).0);
+        assert_ne!(key(&a, 64).0, key(&a, 128).0);
+        let z1 = sample_entry("one.zip", 100, 1);
+        let z2 = sample_entry("two.zip", 999, 9);
+        assert_eq!(key(&z1, 22).0, key(&z2, 22).0);
+        assert_ne!(key(&z1, 22).0, key(&z1, 33).0);
     }
 }

@@ -500,7 +500,7 @@ impl Explorer {
         Block {
             name: name.into(),
             size: folder::size(size, self.spanish).into(),
-            icon: self.icon(icon),
+            icon: self.icon(icon, self.slot_pixels(26.0, false)),
             tone: paint(tone.shade(light, 0.85)),
             ink,
             x,
@@ -530,7 +530,7 @@ impl Explorer {
                 let icon = if row.folder { "folder" } else { "text" };
                 let mut block = self.block(i, folder::last_name(&row.path), row.size, icon, place);
                 let entry = entry((*row).clone(), State::Here);
-                block.icon = self.file_icon(&entry, 48);
+                block.icon = self.file_icon(&entry, self.slot_pixels(26.0, false));
                 block
             }
             None => {
@@ -639,7 +639,7 @@ impl Explorer {
                 .zip(icons)
                 .map(|(name, icon)| Saving {
                     name: self.saving_name(name).into(),
-                    icon: self.icon(icon),
+                    icon: self.icon(icon, self.slot_pixels(26.0, false)),
                     size: sizes.get(name).map(|size| folder::size(*size, self.spanish)).unwrap_or_default().into(),
                     empties: *name == BIN,
                     active: sizes.get(name).is_none_or(|size| *size > 0),

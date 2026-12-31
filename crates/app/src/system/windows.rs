@@ -221,7 +221,15 @@ pub fn prepare_thread() {
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
 }
 
-pub fn picture(path: &str, size: u32, thumbnail: bool) -> Option<Picture> {
+pub fn picture_detailed(path: &str, size: u32, thumbnail: bool) -> Option<(Picture, u32, u32)> {
+    let target = size.clamp(16, 512);
+    let fetch = if thumbnail {
+        target
+    } else if target <= 48 {
+        48
+    } else {
+        256
+    };
     let flags = if thumbnail {
         SIIGBF_RESIZETOFIT
     } else {
@@ -241,12 +249,36 @@ pub fn picture(path: &str, size: u32, thumbnail: bool) -> Option<Picture> {
                 made.ok()?
             }
         };
-        let side = size as i32;
-        let bitmap = factory.GetImage(SIZE { cx: side, cy: side }, flags).ok()?;
-        let picture = pixels(bitmap);
-        let _ = DeleteObject(bitmap.into());
-        picture
+        let mut raw = {
+            let side = fetch as i32;
+            let bitmap = factory.GetImage(SIZE { cx: side, cy: side }, flags).ok()?;
+            let pic = pixels(bitmap);
+            let _ = DeleteObject(bitmap.into());
+            pic?
+        };
+        if !thumbnail && (raw.width < target || raw.height < target) && fetch < 256 {
+            if let Ok(bitmap) = factory.GetImage(SIZE { cx: 256, cy: 256 }, flags) {
+                let larger = pixels(bitmap);
+                let _ = DeleteObject(bitmap.into());
+                if let Some(larger) = larger {
+                    if larger.width >= raw.width && larger.height >= raw.height {
+                        raw = larger;
+                    }
+                }
+            }
+        }
+        let (win_w, win_h) = (raw.width, raw.height);
+        let final_pic = if raw.width > target || raw.height > target {
+            downscale_lanczos3_fit(&raw, target).unwrap_or(raw)
+        } else {
+            raw
+        };
+        Some((final_pic, win_w, win_h))
     }
+}
+
+pub fn picture(path: &str, size: u32, thumbnail: bool) -> Option<Picture> {
+    picture_detailed(path, size, thumbnail).map(|(pic, _, _)| pic)
 }
 
 pub(super) unsafe fn pixels(bitmap: HBITMAP) -> Option<Picture> {
@@ -479,16 +511,44 @@ fn lanczos3(x: f32) -> f32 {
 }
 
 pub(super) fn downscale_lanczos3(src: &Picture, dst_size: u32) -> Option<Picture> {
-    if src.width < dst_size || src.height < dst_size || dst_size == 0 {
+    downscale_lanczos3_to(src, dst_size, dst_size)
+}
+
+pub(super) fn downscale_lanczos3_fit(src: &Picture, max_side: u32) -> Option<Picture> {
+    if src.width == 0 || src.height == 0 || max_side == 0 {
         return None;
     }
-    if src.width == dst_size && src.height == dst_size {
+    if src.width <= max_side && src.height <= max_side {
+        return Some(src.clone());
+    }
+    let (dst_w, dst_h) = if src.width >= src.height {
+        let h = ((src.height as f64 * max_side as f64) / src.width as f64)
+            .round()
+            .clamp(1.0, max_side as f64) as u32;
+        (max_side, h)
+    } else {
+        let w = ((src.width as f64 * max_side as f64) / src.height as f64)
+            .round()
+            .clamp(1.0, max_side as f64) as u32;
+        (w, max_side)
+    };
+    downscale_lanczos3_to(src, dst_w, dst_h)
+}
+
+fn downscale_lanczos3_to(src: &Picture, dst_w: u32, dst_h: u32) -> Option<Picture> {
+    if src.width < dst_w || src.height < dst_h || dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    if src.width == dst_w && src.height == dst_h {
         return Some(src.clone());
     }
     let sw = src.width as usize;
     let sh = src.height as usize;
-    let dw = dst_size as usize;
-    let dh = dst_size as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    if src.rgba.len() != sw * sh * 4 {
+        return None;
+    }
     let scale_x = sw as f32 / dw as f32;
     let scale_y = sh as f32 / dh as f32;
     let rad_x = 3.0 * scale_x.max(1.0);
@@ -557,8 +617,8 @@ pub(super) fn downscale_lanczos3(src: &Picture, dst_size: u32) -> Option<Picture
         }
     }
     Some(Picture {
-        width: dst_size,
-        height: dst_size,
+        width: dst_w,
+        height: dst_h,
         rgba,
     })
 }

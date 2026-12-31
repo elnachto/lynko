@@ -381,49 +381,63 @@ impl Explorer {
         theme::named_tone(&self.settings.borrow().color)
     }
 
-    fn icon(&self, name: &str) -> Image {
-        self.icon_in(name, self.tone())
+    fn icon(&self, name: &str, pixels: u32) -> Image {
+        self.icon_in(name, self.tone(), pixels)
     }
 
-    fn icon_in(&self, name: &str, tone: Tone) -> Image {
+    fn icon_in(&self, name: &str, tone: Tone, pixels: u32) -> Image {
         let themes = self.themes.borrow();
         let position = themes.position(&self.settings.borrow().theme);
-        themes.icon(position, name, tone, self.dark.get())
+        themes.icon(position, name, tone, self.dark.get(), pixels)
+    }
+
+    fn slot_pixels(&self, base: f32, with_text_scale: bool) -> u32 {
+        let dpi = self.window.upgrade().map_or(1.0, |window| window.window().scale_factor());
+        let logical = if with_text_scale {
+            (base * system::text_scale()).round()
+        } else {
+            base
+        };
+        (logical * dpi).round().clamp(16.0, 512.0) as u32
+    }
+
+    fn fact_icon_pixels(&self) -> u32 {
+        self.slot_pixels(128.0, false)
     }
 
     fn location(&self) -> String {
         self.tabs.borrow()[self.tab.get()].location().to_string()
     }
 
-    fn folder_icon(&self, path: &str) -> Image {
+    fn folder_icon(&self, path: &str, pixels: u32) -> Image {
         if path == HOME {
-            return self.icon("home");
+            return self.icon("home", pixels);
         }
         if path == COMPUTER {
-            return self.icon("computer");
+            return self.icon("computer", pixels);
         }
         if path == DELETED {
-            return self.icon("deleted");
+            return self.icon("deleted", pixels);
         }
         if path.starts_with(SEARCH) {
-            return self.icon("computer");
+            return self.icon("computer", pixels);
         }
         if path == SPACE || path.starts_with(FOUND) {
-            return self.icon("space");
+            return self.icon("space", pixels);
         }
         let path = path.strip_prefix(":space:").unwrap_or(path);
         if let Some(known) = self.known.iter().find(|known| known.path == path) {
-            return self.icon(known.icon);
+            return self.icon(known.icon, pixels);
         }
         if let Some(drive) = self.drives.borrow().iter().find(|drive| drive.path == path) {
-            return self.icon(drive_icon(drive));
+            return self.icon(drive_icon(drive), pixels);
         }
         match self.settings.borrow().folder_colors.get(path) {
-            Some(color) => self.icon_in("folder", theme::named_tone(color)),
+            Some(color) => self.icon_in("folder", theme::named_tone(color), pixels),
             None => {
                 let themes = self.themes.borrow();
                 let own = themes.list[themes.position(&self.settings.borrow().theme)].folder;
-                self.icon_in("folder", own.unwrap_or_else(|| self.tone()))
+                self.icon_in("folder", own.unwrap_or_else(|| self.tone()), pixels)
             }
         }
     }
@@ -456,13 +470,14 @@ impl Explorer {
                         chroma: tone.chroma * 0.35,
                         hue: tone.hue,
                     },
+                    pixels,
                 );
             }
-            return self.folder_icon(&entry.path);
+            return self.folder_icon(&entry.path, pixels);
         }
         let extension = folder::extension(&entry.name);
         if extension == "lynkotheme" {
-            return self.icon("theme");
+            return self.icon("theme", pixels);
         }
         if self.settings.borrow().program_icons {
             if let Some(image) = self.pictures.borrow_mut().get(entry, pixels) {
@@ -472,16 +487,16 @@ impl Explorer {
             let key = (entry.path.clone(), entry.modified);
             let cached = self.links.borrow().get(&key).cloned();
             match cached {
-                Some(Some(target)) if target.folder => return self.folder_icon(&target.path),
-                Some(Some(target)) => return self.drawn_icon(&folder::extension(&target.path)),
+                Some(Some(target)) if target.folder => return self.folder_icon(&target.path, pixels),
+                Some(Some(target)) => return self.drawn_icon(&folder::extension(&target.path), pixels),
                 Some(None) => {}
                 None => self.read_shortcut(entry),
             }
         }
-        self.drawn_icon(&extension)
+        self.drawn_icon(&extension, pixels)
     }
 
-    fn drawn_icon(&self, extension: &str) -> Image {
+    fn drawn_icon(&self, extension: &str, pixels: u32) -> Image {
         self.icon(match extension {
             "doc" | "docx" | "odt" | "rtf" => "document",
             "xls" | "xlsx" | "ods" | "csv" => "spreadsheet",
@@ -495,7 +510,7 @@ impl Explorer {
             "rs" | "py" | "js" | "ts" | "c" | "cpp" | "h" | "cs" | "java" | "html" | "css" | "json" | "php"
             | "go" | "sql" | "sh" | "bat" | "ps1" | "toml" | "yml" | "yaml" | "xml" => "code",
             _ => "text",
-        })
+        }, pixels)
     }
 
     fn typed_entry(&self, entry: Entry) -> Entry {
@@ -521,14 +536,14 @@ impl Explorer {
             return self.file_icon(entry, pixels);
         }
         if extension == "lynkotheme" {
-            return self.icon("theme");
+            return self.icon("theme", pixels);
         }
         if self.settings.borrow().program_icons {
             if let Some(image) = self.pictures.borrow_mut().plain(&extension, pixels) {
                 return image;
             }
         }
-        self.drawn_icon(&extension)
+        self.drawn_icon(&extension, pixels)
     }
 
     fn typing_name(&self, text: &str) {
@@ -587,10 +602,13 @@ impl Explorer {
     }
 
     fn icon_pixels(&self) -> u32 {
-        let scale = self.window.upgrade().map_or(1.0, |window| window.window().scale_factor());
         let view = if self.mode() == 0 { self.settings.borrow().view.clamp(0, 4) } else { 4 };
-        let side = [128.0, 88.0, 52.0, 22.0, 22.0][view as usize];
-        ((side * scale).ceil() as u32).clamp(16, 256)
+        match view {
+            0 => self.slot_pixels(128.0, false),
+            1 => self.slot_pixels(88.0, false),
+            2 => self.slot_pixels(52.0, false),
+            _ => self.slot_pixels(22.0, true),
+        }
     }
 
     fn item(&self, entry: &Entry, marked: bool) -> Item {
@@ -741,8 +759,7 @@ impl Explorer {
             window.set_open_with_apps(model(Vec::new()));
             *self.open_with_ids.borrow_mut() = (extension.clone(), Vec::new());
         }
-        let scale = window.window().scale_factor();
-        let size = ((18.0 * scale).ceil() as u32).clamp(16, 64);
+        let size = self.slot_pixels(18.0, true);
         std::thread::spawn(move || {
             let apps = system::open_with_apps(&extension, size);
             let _ = slint::invoke_from_event_loop(move || {
@@ -1631,13 +1648,16 @@ impl Explorer {
         let paths = self.sidebar();
         let computer = paths.iter().position(|path| path == COMPUTER).unwrap_or(0);
         let deleted = paths.len() - 2;
+        let sidebar_px = self.slot_pixels(20.0, true);
+        let quick_px = self.slot_pixels(64.0, false);
+        let drive_px = self.slot_pixels(48.0, false);
         window.set_places(model(
             paths
                 .iter()
                 .enumerate()
                 .map(|(i, path)| Place {
                     name: self.folder_name(path).into(),
-                    icon: self.folder_icon(path),
+                    icon: self.folder_icon(path, sidebar_px),
                     section: if i >= deleted { 3 } else if i >= computer { 2 } else { i32::from(i > 0) },
                     starts: i == 1 || i == computer || i == deleted,
                     pinned: i > self.known.len() && i < computer,
@@ -1646,7 +1666,7 @@ impl Explorer {
         ));
         let within = if location.starts_with(SPACE) || location.starts_with(FOUND) { SPACE } else { location.as_str() };
         window.set_place(paths.iter().position(|path| *path == within).map_or(-1, |i| i as i32));
-        window.set_location_icon(self.folder_icon(&location));
+        window.set_location_icon(self.folder_icon(&location, sidebar_px));
         window.set_can_narrow(self.search_origin().is_some());
         window.set_crumbs(model(self.trail().iter().map(|path| self.folder_name(path).into()).collect()));
         window.set_address(if virtual_place(&location) { Default::default() } else { location.as_str().into() });
@@ -1655,7 +1675,7 @@ impl Explorer {
                 .iter()
                 .map(|known| Place {
                     name: known.name.as_str().into(),
-                    icon: self.icon(known.icon),
+                    icon: self.icon(known.icon, quick_px),
                     ..Default::default()
                 })
                 .collect(),
@@ -1666,7 +1686,7 @@ impl Explorer {
                 .iter()
                 .map(|drive| DriveInfo {
                     name: drive.label.as_str().into(),
-                    icon: self.icon(drive_icon(drive)),
+                    icon: self.icon(drive_icon(drive), drive_px),
                     format: drive.format.as_str().into(),
                     free: if self.spanish {
                         format!("{} libres de {}", folder::size(drive.free, true), folder::size(drive.total, true))
@@ -2385,7 +2405,8 @@ impl Explorer {
                         None => self.read_shortcut(entry),
                     }
                 }
-                window.set_fact_icon(self.typed_icon(entry, 256));
+                let fact_px = self.fact_icon_pixels();
+                window.set_fact_icon(self.typed_icon(entry, fact_px));
                 window.set_fact_name(
                     folder::shown_name(&entry.name, entry.folder, self.settings.borrow().file_extensions).into(),
                 );
@@ -2400,7 +2421,7 @@ impl Explorer {
                 add("Files", "Archivos", number(count - folders));
                 add("Size", "Tamaño", size.clone());
                 add("Location", "Ubicación", location.clone());
-                window.set_fact_icon(self.icon("duplicates"));
+                window.set_fact_icon(self.icon("duplicates", self.fact_icon_pixels()));
                 window.set_fact_name(many.as_str().into());
                 many = format!("{count} {}", self.say("selected", "seleccionados"));
                 if bytes > 0 {
@@ -2411,7 +2432,7 @@ impl Explorer {
                 let place = location.strip_prefix(":space:").unwrap_or(&location);
                 add("Content", "Contenido", many.clone());
                 add("Location", "Ubicación", if place.starts_with(':') { String::new() } else { place.to_string() });
-                window.set_fact_icon(self.folder_icon(&location));
+                window.set_fact_icon(self.folder_icon(&location, self.fact_icon_pixels()));
                 window.set_fact_name(self.folder_name(&location).into());
             }
         }
@@ -2506,6 +2527,7 @@ impl Explorer {
         let preset = theme::PRESETS.iter().position(|(id, ..)| *id == settings.color);
         window.set_tone(preset.map_or(-1, |i| i as i32));
         window.set_hue(tone.hue);
+        let preview_px = self.slot_pixels(48.0, false);
         let themes = self.themes.borrow();
         window.set_theme(themes.position(&settings.theme) as i32);
         window.set_themes(model(
@@ -2517,6 +2539,7 @@ impl Explorer {
                         "folder",
                         themes.list[i].folder.unwrap_or_else(|| theme::named_tone(&themes.list[i].tone)),
                         dark,
+                        preview_px,
                     ),
                 })
                 .collect(),
@@ -2753,7 +2776,7 @@ impl Explorer {
             let info = TabInfo {
                 id: tab.id,
                 name: self.folder_name(tab.location()).into(),
-                icon: self.folder_icon(tab.location()),
+                icon: self.folder_icon(tab.location(), self.slot_pixels(17.0, true)),
                 active: i == self.tab.get(),
                 fresh: row.is_none() && self.strip.row_count() > 0,
                 closing: false,
@@ -3348,10 +3371,11 @@ impl Explorer {
         if key.0.starts_with('?') {
             self.show_typed();
         }
-        if key.1 == 256 {
+        let fact_px = self.fact_icon_pixels();
+        if key.1 == fact_px {
             if let (Some(window), Some(entry)) = (self.window.upgrade(), self.selected()) {
                 let entry = self.typed_entry(entry);
-                window.set_fact_icon(self.typed_icon(&entry, 256));
+                window.set_fact_icon(self.typed_icon(&entry, fact_px));
             }
         }
     }
@@ -3646,6 +3670,11 @@ fn watch(window: &AppWindow) {
                             explorer.awake();
                         }
                     });
+                });
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                let _ = slint::invoke_from_event_loop(|| {
+                    current(|explorer| explorer.show_look());
                 });
             }
             WindowEvent::Resized(_) => {
@@ -4065,6 +4094,36 @@ mod tests {
             let apps = system::open_with_apps(ext, 24);
             assert!(!apps.is_empty(), "{ext}");
             assert!(apps.iter().all(|app| !app.name.is_empty() && !app.id.is_empty()));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn system_icons_match_exact_physical_pixels() {
+        system::prepare_thread();
+        for &(target, expected_win) in &[
+            (17u32, 48u32),
+            (20, 48),
+            (22, 48),
+            (26, 48),
+            (30, 48),
+            (33, 48),
+            (48, 48),
+            (52, 256),
+            (64, 256),
+            (72, 256),
+            (78, 256),
+            (88, 256),
+            (96, 256),
+            (128, 256),
+            (132, 256),
+            (192, 256),
+        ] {
+            let Some((pic, win_w, win_h)) = system::picture_detailed("C:\\lynko_size_test.zip", target, false) else {
+                panic!("expected icon for {target}");
+            };
+            assert_eq!((pic.width, pic.height), (target, target));
+            assert_eq!((win_w, win_h), (expected_win, expected_win));
         }
     }
 }

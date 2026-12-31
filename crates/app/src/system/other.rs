@@ -57,6 +57,10 @@ pub fn photograph(path: &std::path::Path) {
     let _ = std::fs::write(path, []);
 }
 
+pub fn picture_detailed(_path: &str, _size: u32, _thumbnail: bool) -> Option<(Picture, u32, u32)> {
+    None
+}
+
 pub fn picture(_path: &str, _size: u32, _thumbnail: bool) -> Option<Picture> {
     None
 }
