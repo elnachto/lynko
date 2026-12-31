@@ -31,6 +31,13 @@ pub struct Picture {
     pub rgba: Vec<u8>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShortcutTarget {
+    pub path: String,
+    pub exists: bool,
+    pub folder: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct Held {
     pub control: bool,

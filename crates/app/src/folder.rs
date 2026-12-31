@@ -254,6 +254,10 @@ pub fn extension(name: &str) -> String {
         .unwrap_or_default()
 }
 
+pub fn is_shortcut(name: &str) -> bool {
+    extension(name) == "lnk"
+}
+
 pub fn parent(path: &str) -> Option<String> {
     Path::new(path)
         .parent()
@@ -756,5 +760,13 @@ mod tests {
         assert_eq!(size(71 << 20, false), "71 MB");
         assert!(date(1_798_661_895, false).starts_with("2026-12-30"));
         assert_eq!(date(0, true), "");
+    }
+
+    #[test]
+    fn recognizes_shortcuts() {
+        assert!(is_shortcut("App.lnk"));
+        assert!(is_shortcut("Folder.LNK"));
+        assert!(!is_shortcut("notes.txt"));
+        assert!(!is_shortcut("lnk"));
     }
 }

@@ -1,8 +1,8 @@
-use super::{Drive, Picture};
+use super::{Drive, Picture, ShortcutTarget};
 use std::fs::Metadata;
 use std::mem::{size_of, zeroed};
 use std::os::windows::fs::MetadataExt;
-use windows::core::{w, HSTRING, PCWSTR, PWSTR};
+use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{FILETIME, HANDLE, HWND, LPARAM, SIZE, SYSTEMTIME, WPARAM};
@@ -15,7 +15,10 @@ use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
     FILE_ATTRIBUTE_NORMAL,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
+};
 use windows::Win32::System::Diagnostics::Debug::{MiniDumpNormal, MiniDumpWriteDump};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -24,10 +27,11 @@ use windows::Win32::System::Time::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetDoubleClickTime};
 use windows::Win32::UI::Shell::{
-    AssocQueryStringW, IShellItemImageFactory, SHCreateItemFromIDList, SHCreateItemFromParsingName,
-    SHGetFileInfoW, SHSimpleIDListFromPath,
-    ShellExecuteW, ASSOCF_NONE, ASSOCSTR, ASSOCSTR_FRIENDLYAPPNAME, SHFILEINFOW, SHGFI_TYPENAME,
+    AssocQueryStringW, IShellItemImageFactory, IShellLinkW, SHCreateItemFromIDList,
+    SHCreateItemFromParsingName, SHGetFileInfoW, SHSimpleIDListFromPath, ShellExecuteW, ShellLink,
+    ASSOCF_NONE, ASSOCSTR, ASSOCSTR_FRIENDLYAPPNAME, SHFILEINFOW, SHGFI_TYPENAME,
     SHGFI_USEFILEATTRIBUTES, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
+    SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW, SystemParametersInfoW,
@@ -314,6 +318,38 @@ pub fn kind(extension: &str) -> Option<String> {
 
 pub fn opens_with(extension: &str) -> Option<String> {
     association(extension, ASSOCSTR_FRIENDLYAPPNAME)
+}
+
+pub fn shortcut_target(path: &str) -> Option<ShortcutTarget> {
+    let started = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let target = read_shortcut(path);
+    if started.is_ok() {
+        finish_thread();
+    }
+    let path = target?;
+    let (exists, folder) = match std::fs::metadata(&path) {
+        Ok(data) => (true, data.is_dir()),
+        Err(error) => (error.kind() == std::io::ErrorKind::PermissionDenied, false),
+    };
+    Some(ShortcutTarget { path, exists, folder })
+}
+
+fn read_shortcut(path: &str) -> Option<String> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        file.Load(&HSTRING::from(path), STGM_READ).ok()?;
+        let mut buffer = [0u16; 4096];
+        let _ = link.GetPath(&mut buffer, std::ptr::null_mut(), 0);
+        let found = text(&buffer);
+        if !found.is_empty() {
+            return Some(found);
+        }
+        buffer.fill(0);
+        let _ = link.GetPath(&mut buffer, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32);
+        let raw = text(&buffer);
+        (!raw.is_empty()).then(|| crate::address::clean(&raw))
+    }
 }
 
 pub fn open(path: &str) {

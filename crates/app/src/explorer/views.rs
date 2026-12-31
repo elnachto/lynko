@@ -655,6 +655,8 @@ impl Explorer {
         if self.mode() == 4 {
             return if entry.folder {
                 self.go(&entry.path, STEP, 0.0)
+            } else if folder::is_shortcut(&entry.name) {
+                self.follow_shortcut(entry, false)
             } else {
                 system::open(&entry.path)
             };

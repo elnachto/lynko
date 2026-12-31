@@ -361,3 +361,19 @@ export component GroupTitle inherits Rectangle {
     name := Text { x: 12px; y: parent.height - self.height - 7px; text: root.text; color: Look.accent; font-size: Look.body; font-weight: 700; }
     Rectangle { x: name.width + 24px; y: parent.height - 7px - name.height / 2; width: max(0px, parent.width - self.x); height: 1px; background: Look.line; }
 }
+
+export component ShortcutBadge inherits Rectangle {
+    in property <length> icon-side: 22px;
+    width: clamp(round(icon-side * 0.38 / 1px) * 1px, 11px, 34px);
+    height: self.width;
+    border-radius: max(3px, round(self.width * 0.24 / 1px) * 1px);
+    border-width: icon-side > 36px ? 1.5px : 1px;
+    border-color: Look.line;
+    background: Look.pane;
+    Glyph {
+        side: parent.width - (icon-side > 36px ? 6px : 2px);
+        stroke: Look.accent;
+        stroke-width: max(1.4px, self.side / 9);
+        commands: Shape.shortcut;
+    }
+}

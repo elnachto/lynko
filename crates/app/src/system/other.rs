@@ -1,4 +1,4 @@
-use super::{Drive, Picture, Visit};
+use super::{Drive, Picture, ShortcutTarget, Visit};
 use crate::engine::{Reader, Writer};
 use crate::work::{free_name, join, name_of, Binned, Change, Job, Outcome};
 use std::fs::Metadata;
@@ -60,6 +60,10 @@ pub fn kind(_extension: &str) -> Option<String> {
 }
 
 pub fn opens_with(_extension: &str) -> Option<String> {
+    None
+}
+
+pub fn shortcut_target(_path: &str) -> Option<ShortcutTarget> {
     None
 }
 

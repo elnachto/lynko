@@ -16,7 +16,7 @@ use crate::{AppWindow, DriveInfo, Fact, Item, Line, Look, Nav, Place, Say, Shift
 use slint::platform::{Key as Pressed, WindowEvent};
 use slint::{Color, ComponentHandle, Image, Model, ModelNotify, ModelRc, ModelTracker, VecModel};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -115,6 +115,8 @@ struct Explorer {
     themes: RefCell<Themes>,
     pictures: RefCell<Pictures>,
     names: RefCell<Names>,
+    links: RefCell<HashMap<(String, i64), Option<system::ShortcutTarget>>>,
+    waiting_links: RefCell<HashSet<(String, i64)>>,
     measuring: Cell<bool>,
     working: Cell<usize>,
     known: Vec<Known>,
@@ -292,6 +294,15 @@ impl Explorer {
             if let Some(image) = self.pictures.borrow_mut().get(entry, pixels) {
                 return image;
             }
+        } else if folder::is_shortcut(&entry.name) {
+            let key = (entry.path.clone(), entry.modified);
+            let cached = self.links.borrow().get(&key).cloned();
+            match cached {
+                Some(Some(target)) if target.folder => return self.folder_icon(&target.path),
+                Some(Some(target)) => return self.drawn_icon(&folder::extension(&target.path)),
+                Some(None) => {}
+                None => self.read_shortcut(entry),
+            }
         }
         self.drawn_icon(&extension)
     }
@@ -415,12 +426,123 @@ impl Explorer {
             }
             .into(),
             gone: entry.state == State::Gone,
+            shortcut: !entry.folder && folder::is_shortcut(&entry.name),
             size: if entry.size == 0 && (entry.folder || entry.state != State::Here) {
                 Default::default()
             } else {
                 folder::size(entry.size, self.spanish).into()
             },
         }
+    }
+
+    fn read_shortcut(&self, entry: &Entry) {
+        let key = (entry.path.clone(), entry.modified);
+        if self.links.borrow().contains_key(&key) || !self.waiting_links.borrow_mut().insert(key.clone()) {
+            return;
+        }
+        let path = key.0.clone();
+        let modified = key.1;
+        std::thread::spawn(move || {
+            let target = system::shortcut_target(&path);
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| explorer.shortcut_ready(path, modified, target));
+            });
+        });
+    }
+
+    fn shortcut_ready(&self, path: String, modified: i64, target: Option<system::ShortcutTarget>) {
+        let key = (path.clone(), modified);
+        self.waiting_links.borrow_mut().remove(&key);
+        self.links.borrow_mut().insert(key, target);
+        if !self.settings.borrow().program_icons {
+            let rows: Vec<usize> = {
+                let (order, entries) = (self.items.order.borrow(), self.items.entries.borrow());
+                (0..order.len())
+                    .filter(|row| entries[order[*row]].path == path)
+                    .collect()
+            };
+            for row in rows {
+                self.items.notify.row_changed(row);
+            }
+        }
+        if self.selected().is_some_and(|entry| entry.path == path) {
+            self.show_facts();
+        }
+    }
+
+    pub(super) fn follow_shortcut(&self, entry: &Entry, locate: bool) {
+        let turn = self.turn.get();
+        let path = entry.path.clone();
+        let modified = entry.modified;
+        std::thread::spawn(move || {
+            let target = system::shortcut_target(&path);
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| explorer.shortcut_action(turn, path, modified, target, locate));
+            });
+        });
+    }
+
+    fn shortcut_action(
+        &self,
+        turn: u64,
+        path: String,
+        modified: i64,
+        target: Option<system::ShortcutTarget>,
+        locate: bool,
+    ) {
+        self.links.borrow_mut().insert((path.clone(), modified), target.clone());
+        if turn != self.turn.get() {
+            return;
+        }
+        if locate {
+            match target {
+                Some(target) if target.exists => {
+                    if let Some(outer) = folder::outer(&target.path) {
+                        if self.location().eq_ignore_ascii_case(&outer) {
+                            self.mark_paths(&HashSet::from([target.path]));
+                            if let (Some(row), Some(window)) = (self.cursor(), self.window.upgrade()) {
+                                window.invoke_reveal(row as i32);
+                            }
+                        } else {
+                            *self.wanted.borrow_mut() = HashSet::from([target.path]);
+                            self.go(&outer, STEP, 0.0);
+                        }
+                    } else {
+                        self.go(&target.path, STEP, 0.0);
+                    }
+                }
+                Some(_) => {
+                    self.show_facts();
+                    self.tell(self.say(
+                        "The shortcut target does not exist",
+                        "El destino del acceso directo no existe",
+                    ));
+                }
+                None => self.tell(self.say(
+                    "This shortcut has no target location",
+                    "Este acceso directo no tiene una ubicación de destino",
+                )),
+            }
+            return;
+        }
+        match target {
+            Some(target) if !target.exists => {
+                self.show_facts();
+                self.tell(self.say(
+                    "The shortcut target does not exist",
+                    "El destino del acceso directo no existe",
+                ));
+            }
+            Some(target) if target.folder => self.go(&target.path, STEP, 0.0),
+            _ => system::open(&path),
+        }
+    }
+
+    fn open_target(&self) {
+        let Some(entry) = self.selected().filter(|entry| !entry.folder && folder::is_shortcut(&entry.name)) else {
+            return;
+        };
+        self.follow_shortcut(&entry, true);
     }
 
     fn sidebar(&self) -> Vec<String> {
@@ -772,8 +894,13 @@ impl Explorer {
 
     fn mark_paths(&self, paths: &HashSet<String>) {
         let count = if paths.is_empty() { 0 } else { self.items.order.borrow().len() };
+        let lowered: HashSet<String> = paths.iter().map(|path| path.to_lowercase()).collect();
         let rows: BTreeSet<usize> = (0..count)
-            .filter(|row| self.items.entry(*row).is_some_and(|entry| paths.contains(&entry.path)))
+            .filter(|row| {
+                self.items
+                    .entry(*row)
+                    .is_some_and(|entry| lowered.contains(&entry.path.to_lowercase()))
+            })
             .collect();
         let first = rows.first().copied();
         self.anchor.set(first.unwrap_or(0));
@@ -907,6 +1034,20 @@ impl Explorer {
                         add("Status", "Estado", self.say("No longer exists", "Ya no existe"));
                     }
                 }
+                if !entry.folder && folder::is_shortcut(&entry.name) && entry.state == State::Here {
+                    let key = (entry.path.clone(), entry.modified);
+                    let cached = self.links.borrow().get(&key).cloned();
+                    match cached {
+                        Some(Some(target)) => {
+                            add("Target", "Destino", target.path);
+                            if !target.exists {
+                                add("Status", "Estado", self.say("Target is missing", "El destino no existe"));
+                            }
+                        }
+                        Some(None) => {}
+                        None => self.read_shortcut(entry),
+                    }
+                }
                 window.set_fact_icon(self.typed_icon(entry, 256));
                 window.set_fact_name(entry.name.as_str().into());
             }
@@ -942,6 +1083,11 @@ impl Explorer {
             !marked.is_empty() && marked.iter().all(|entry| self.settings.borrow().pinned.contains(&entry.path)),
         );
         window.set_folder_selected(!marked.is_empty() && marked.iter().all(|entry| entry.folder));
+        let shortcut = entry
+            .as_ref()
+            .is_some_and(|entry| !entry.folder && folder::is_shortcut(&entry.name) && entry.state == State::Here);
+        window.set_fact_shortcut(shortcut);
+        window.set_shortcut_selected(shortcut);
         let settings = self.settings.borrow();
         let folder_color = entry.and_then(|entry| settings.folder_colors.get(&entry.path).cloned());
         window.set_folder_tone(folder_color.map_or(-1, |color| {
@@ -1124,6 +1270,8 @@ impl Explorer {
             self.open_entry(&entry);
         } else if entry.folder {
             self.go(&entry.path, STEP, 0.0);
+        } else if folder::is_shortcut(&entry.name) {
+            self.follow_shortcut(&entry, false);
         } else if folder::extension(&entry.name) == "lynkotheme" {
             self.apply_theme(&entry.path);
         } else {
@@ -1888,6 +2036,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
                 current(|explorer| explorer.named(found));
             });
         })),
+        links: RefCell::default(),
+        waiting_links: RefCell::default(),
         measuring: Cell::new(false),
         working: Cell::new(0),
         known: known(spanish),
@@ -2170,6 +2320,7 @@ fn connect(window: &AppWindow) {
             }
         })
     });
+    window.on_open_target(|| with(|e| e.open_target()));
     window.on_set_view(|i| {
         with(|e| {
             if e.mode() != 0 {
