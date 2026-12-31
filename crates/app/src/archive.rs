@@ -446,11 +446,46 @@ fn walk_folder(
 
 fn prepare_small(
     item: &PlanItem,
-    level: u32,
+    level: CompressLevel,
     cancel: &AtomicBool,
     done: &AtomicU64,
 ) -> io::Result<Option<PreparedFile>> {
+    let deflate_level = level.deflate_level();
     let mut file = File::open(&item.disk)?;
+    if level == CompressLevel::Maximum {
+        let mut hasher = Hasher::new();
+        let mut uncompressed = 0u64;
+        let mut encoder = DeflateEncoder::new(Vec::with_capacity(item.size as usize), Compression::new(deflate_level));
+        let mut probe = [0u8; 65536];
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let read = file.read(&mut probe)?;
+            if read == 0 {
+                break;
+            }
+            done.fetch_add(read as u64, Ordering::Relaxed);
+            hasher.update(&probe[..read]);
+            uncompressed += read as u64;
+            encoder.write_all(&probe[..read])?;
+        }
+        if uncompressed == 0 {
+            return Ok(Some(PreparedFile {
+                method: METHOD_STORED,
+                crc: 0,
+                uncompressed: 0,
+                data: Vec::new(),
+            }));
+        }
+        let data = encoder.finish()?;
+        return Ok(Some(PreparedFile {
+            method: METHOD_DEFLATE,
+            crc: hasher.finalize(),
+            uncompressed,
+            data,
+        }));
+    }
     let mut sample = vec![0u8; (item.size as usize).min(SAMPLE_SIZE)];
     let mut filled = 0;
     while filled < sample.len() {
@@ -476,7 +511,7 @@ fn prepare_small(
     let mut hasher = Hasher::new();
     hasher.update(&sample);
     let mut uncompressed = sample.len() as u64;
-    let first_deflated = should_deflate_sample_level(&sample, level);
+    let first_deflated = should_deflate_sample_level(&sample, deflate_level);
     let mut probe = [0u8; 65536];
     let first_extra = file.read(&mut probe)?;
     if first_extra == 0 {
@@ -499,7 +534,7 @@ fn prepare_small(
     hasher.update(&probe[..first_extra]);
     uncompressed += first_extra as u64;
     if first_deflated.is_some() {
-        let mut encoder = DeflateEncoder::new(Vec::with_capacity(item.size as usize), Compression::new(level));
+        let mut encoder = DeflateEncoder::new(Vec::with_capacity(item.size as usize), Compression::new(deflate_level));
         encoder.write_all(&sample)?;
         encoder.write_all(&probe[..first_extra])?;
         loop {
@@ -661,11 +696,12 @@ impl ZipWriter {
     fn stream_file(
         &mut self,
         item: &PlanItem,
-        level: u32,
+        level: CompressLevel,
         cancel: &AtomicBool,
         done: &AtomicU64,
         tick: &mut impl FnMut(&str),
     ) -> io::Result<Option<bool>> {
+        let deflate_level = level.deflate_level();
         let mut file = match File::open(&item.disk) {
             Ok(file) => file,
             Err(error) if is_source_read_error(&error) => return Ok(None),
@@ -674,8 +710,10 @@ impl ZipWriter {
         let name = item.entry.as_bytes().to_vec();
         let (mod_time, mod_date) = dos_timestamp(item.modified);
         let mut sample = Vec::new();
-        let method = if item.precompressed || item.size == 0 {
+        let method = if item.size == 0 || (level == CompressLevel::Fast && item.precompressed) {
             METHOD_STORED
+        } else if level == CompressLevel::Maximum {
+            METHOD_DEFLATE
         } else {
             sample.resize((item.size as usize).min(SAMPLE_SIZE), 0);
             let mut filled = 0;
@@ -695,7 +733,7 @@ impl ZipWriter {
                 }
             }
             sample.truncate(filled);
-            if should_deflate_sample_level(&sample, level).is_some() {
+            if should_deflate_sample_level(&sample, deflate_level).is_some() {
                 METHOD_DEFLATE
             } else {
                 METHOD_STORED
@@ -736,7 +774,7 @@ impl ZipWriter {
                 }
             }
         } else {
-            let mut encoder = DeflateEncoder::new(&mut self.out, Compression::new(level));
+            let mut encoder = DeflateEncoder::new(&mut self.out, Compression::new(deflate_level));
             if !sample.is_empty() {
                 hasher.update(&sample);
                 uncompressed += sample.len() as u64;
@@ -911,8 +949,11 @@ fn create_temp(folder: &str) -> io::Result<(PathBuf, File)> {
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "could not create temporary file"))
 }
 
-fn is_parallel_candidate(item: &PlanItem) -> bool {
-    !item.folder && !item.precompressed && item.size > 0 && item.size <= PARALLEL_LIMIT
+fn is_parallel_candidate(item: &PlanItem, level: CompressLevel) -> bool {
+    !item.folder
+        && (level != CompressLevel::Fast || !item.precompressed)
+        && item.size > 0
+        && item.size <= PARALLEL_LIMIT
 }
 
 fn worker_count() -> usize {
@@ -979,7 +1020,7 @@ pub fn compress_with(
     report("", true);
 
     let write_result = match format {
-        ArchiveFormat::Zip => write_zip(&plan, file, level.deflate_level(), &cancel, &done, &mut skipped, &report),
+        ArchiveFormat::Zip => write_zip(&plan, file, level, &cancel, &done, &mut skipped, &report),
         ArchiveFormat::SevenZ => write_7z(&plan, file, level, &cancel, &done, &mut skipped, &report),
         ArchiveFormat::Tar => write_tar(&plan, file, None, &cancel, &done, &mut skipped, &report),
         ArchiveFormat::TarGz => write_tar(&plan, file, Some(level.gzip_level()), &cancel, &done, &mut skipped, &report),
@@ -1039,7 +1080,7 @@ pub fn compress_with(
 fn write_zip(
     plan: &[PlanItem],
     file: File,
-    deflate_level: u32,
+    level: CompressLevel,
     cancel: &AtomicBool,
     done: &AtomicU64,
     skipped: &mut Vec<String>,
@@ -1050,7 +1091,7 @@ fn write_zip(
     let queue = Arc::new(WorkQueue::new());
     let (tx, rx) = mpsc::channel::<(usize, usize, io::Result<Option<PreparedFile>>)>();
     let workers = worker_count();
-    let parallel_any = plan.iter().any(is_parallel_candidate);
+    let parallel_any = plan.iter().any(|item| is_parallel_candidate(item, level));
     let write_outcome: io::Result<()> = std::thread::scope(|scope| {
         if parallel_any {
             let queue_disp = Arc::clone(&queue);
@@ -1060,7 +1101,7 @@ fn write_zip(
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
-                    if !is_parallel_candidate(item) {
+                    if !is_parallel_candidate(item, level) {
                         continue;
                     }
                     let cost = (item.size as usize).max(32 * 1024).saturating_mul(2);
@@ -1082,7 +1123,7 @@ fn write_zip(
                         }
                         let item = &plan[index];
                         report(&item.entry, false);
-                        let prepared = prepare_small(item, deflate_level, cancel, done);
+                        let prepared = prepare_small(item, level, cancel, done);
                         let _ = tx_w.send((index, cost, prepared));
                     }
                 });
@@ -1099,7 +1140,7 @@ fn write_zip(
                 writer.write_folder(item)?;
                 continue;
             }
-            if is_parallel_candidate(item) {
+            if is_parallel_candidate(item, level) {
                 let (cost, prepared) = loop {
                     if let Some(found) = ready.remove(&index) {
                         break found;
@@ -1137,7 +1178,7 @@ fn write_zip(
                 }
             } else {
                 let mut tick = |name: &str| report(name, false);
-                match writer.stream_file(item, deflate_level, cancel, done, &mut tick) {
+                match writer.stream_file(item, level, cancel, done, &mut tick) {
                     Ok(Some(true)) => {}
                     Ok(Some(false)) => {
                         budget.abort();
@@ -1184,7 +1225,16 @@ fn sevenz_entry(item: &PlanItem) -> ArchiveEntry {
     entry
 }
 
-fn lzma2_methods(level: CompressLevel, cancel: &Arc<AtomicBool>) -> Vec<EncoderConfiguration> {
+fn max_lzma2_dict(total_bytes: u64) -> u32 {
+    const MIN_DICT: u64 = 4 * 1024 * 1024;
+    const MAX_DICT: u64 = 40 * 1024 * 1024;
+    if total_bytes >= MAX_DICT {
+        return MAX_DICT as u32;
+    }
+    total_bytes.max(MIN_DICT).next_power_of_two().min(MAX_DICT) as u32
+}
+
+fn lzma2_methods(level: CompressLevel, solid_bytes: u64, cancel: &Arc<AtomicBool>) -> Vec<EncoderConfiguration> {
     let workers = worker_count();
     let mut opts = match level {
         CompressLevel::Fast => {
@@ -1200,15 +1250,29 @@ fn lzma2_methods(level: CompressLevel, cancel: &Arc<AtomicBool>) -> Vec<EncoderC
             o
         }
         CompressLevel::Maximum => {
-            let threads = workers.min(2).max(1) as u32;
-            let mut o = Lzma2Options::from_level_mt(6, threads, 8 * 1024 * 1024);
-            o.set_dictionary_size(1 << 21);
-            o.set_nice_len(128);
+            let mut o = Lzma2Options::from_level(9);
+            o.set_dictionary_size(max_lzma2_dict(solid_bytes));
+            o.set_nice_len(273);
             o
         }
     };
     opts.set_cancellation(Arc::clone(cancel));
     vec![opts.into()]
+}
+
+fn sample_is_compressible(file: &mut File, size: u64, deflate_level: u32) -> io::Result<bool> {
+    let want = (size as usize).min(SAMPLE_SIZE);
+    let mut sample = vec![0u8; want];
+    let mut filled = 0;
+    while filled < want {
+        let read = file.read(&mut sample[filled..])?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    sample.truncate(filled);
+    Ok(should_deflate_sample_level(&sample, deflate_level).is_some())
 }
 
 struct LazyProgressReader<'a> {
@@ -1276,6 +1340,64 @@ fn write_7z(
 ) -> io::Result<()> {
     let mut writer = ArchiveWriter::new(BufWriter::with_capacity(STREAM_CHUNK, file))
         .map_err(|err| io::Error::other(err.to_string()))?;
+    if level == CompressLevel::Maximum {
+        let mut solid_items: Vec<&PlanItem> = Vec::new();
+        let mut solid_total: u64 = 0;
+        for item in plan {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            if item.folder {
+                writer
+                    .push_archive_entry(sevenz_entry(item), None::<io::Empty>)
+                    .map_err(|err| io::Error::other(err.to_string()))?;
+                continue;
+            }
+            match File::open(&item.disk) {
+                Ok(_) => {}
+                Err(error) if is_source_read_error(&error) => {
+                    skipped.push(item.entry.clone());
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+            if item.size == 0 {
+                let mut empty = sevenz_entry(item);
+                empty.has_stream = false;
+                writer
+                    .push_archive_entry(empty, None::<io::Empty>)
+                    .map_err(|err| io::Error::other(err.to_string()))?;
+                continue;
+            }
+            solid_total = solid_total.saturating_add(item.size);
+            solid_items.push(item);
+        }
+        if !solid_items.is_empty() && !cancel.load(Ordering::Relaxed) {
+            solid_items.sort_by(|a, b| {
+                extension(&a.entry)
+                    .cmp(&extension(&b.entry))
+                    .then_with(|| a.entry.cmp(&b.entry))
+            });
+            let solid_entries: Vec<ArchiveEntry> = solid_items.iter().map(|item| sevenz_entry(item)).collect();
+            let solid_readers: Vec<SourceReader<LazyProgressReader<'_>>> = solid_items
+                .iter()
+                .map(|item| SourceReader::new(LazyProgressReader::new(item, done, cancel, report)))
+                .collect();
+            writer.set_content_methods(lzma2_methods(level, solid_total, cancel));
+            if let Err(err) = writer.push_archive_entries(solid_entries, solid_readers) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                return Err(io::Error::other(err.to_string()));
+            }
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let mut out = writer.finish()?;
+        return out.flush();
+    }
+
     let copy_cfg = vec![EncoderConfiguration::new(EncoderMethod::COPY)];
     let mut solid_entries: Vec<ArchiveEntry> = Vec::new();
     let mut solid_readers: Vec<SourceReader<LazyProgressReader<'_>>> = Vec::new();
@@ -1289,7 +1411,7 @@ fn write_7z(
         if entries.is_empty() {
             return Ok(());
         }
-        writer.set_content_methods(lzma2_methods(level, cancel));
+        writer.set_content_methods(lzma2_methods(level, *bytes, cancel));
         let batch_entries = std::mem::take(entries);
         let batch_readers = std::mem::take(readers);
         *bytes = 0;
@@ -1310,14 +1432,14 @@ fn write_7z(
                 .map_err(|err| io::Error::other(err.to_string()))?;
             continue;
         }
-        match File::open(&item.disk) {
-            Ok(_) => {}
+        let mut opened = match File::open(&item.disk) {
+            Ok(file) => file,
             Err(error) if is_source_read_error(&error) => {
                 skipped.push(item.entry.clone());
                 continue;
             }
             Err(error) => return Err(error),
-        }
+        };
         if item.size == 0 {
             flush_solid(&mut writer, &mut solid_entries, &mut solid_readers, &mut solid_bytes)?;
             let mut empty = sevenz_entry(item);
@@ -1327,7 +1449,20 @@ fn write_7z(
                 .map_err(|err| io::Error::other(err.to_string()))?;
             continue;
         }
-        if item.precompressed {
+        let store_uncompressed = match level {
+            CompressLevel::Fast => item.precompressed,
+            CompressLevel::Normal => match sample_is_compressible(&mut opened, item.size, level.deflate_level()) {
+                Ok(compressible) => !compressible,
+                Err(error) if is_source_read_error(&error) => {
+                    skipped.push(item.entry.clone());
+                    continue;
+                }
+                Err(error) => return Err(error),
+            },
+            CompressLevel::Maximum => false,
+        };
+        drop(opened);
+        if store_uncompressed {
             flush_solid(&mut writer, &mut solid_entries, &mut solid_readers, &mut solid_bytes)?;
             writer.set_content_methods(copy_cfg.clone());
             let reader = LazyProgressReader::new(item, done, cancel, report);
@@ -1341,7 +1476,7 @@ fn write_7z(
         }
         if item.size > SOLID_BLOCK_BYTES {
             flush_solid(&mut writer, &mut solid_entries, &mut solid_readers, &mut solid_bytes)?;
-            writer.set_content_methods(lzma2_methods(level, cancel));
+            writer.set_content_methods(lzma2_methods(level, item.size, cancel));
             let reader = LazyProgressReader::new(item, done, cancel, report);
             if let Err(err) = writer.push_archive_entry(sevenz_entry(item), Some(reader)) {
                 if cancel.load(Ordering::Relaxed) {
@@ -1732,6 +1867,78 @@ mod tests {
         assert!(ptgz.ends_with("pack.tar.gz"));
         let btgz = std::fs::read(ptgz).unwrap_or_default();
         assert!(btgz.starts_with(&[0x1F, 0x8B]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn zip_methods(bytes: &[u8]) -> Vec<(String, u16)> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos + 30 <= bytes.len() && &bytes[pos..pos + 4] == b"PK\x03\x04" {
+            let method = u16::from_le_bytes([bytes[pos + 8], bytes[pos + 9]]);
+            let comp = u32::from_le_bytes([bytes[pos + 18], bytes[pos + 19], bytes[pos + 20], bytes[pos + 21]]) as usize;
+            let name_len = u16::from_le_bytes([bytes[pos + 26], bytes[pos + 27]]) as usize;
+            let extra_len = u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]) as usize;
+            let name_start = pos + 30;
+            let name_end = name_start + name_len;
+            if name_end + extra_len + comp > bytes.len() {
+                break;
+            }
+            let name = String::from_utf8_lossy(&bytes[name_start..name_end]).into_owned();
+            out.push((name, method));
+            pos = name_end + extra_len + comp;
+        }
+        out
+    }
+
+    #[test]
+    fn compression_levels_follow_fast_normal_maximum_rules() {
+        let dir = temp_dir("levels");
+        let compressible_jpg = dir.join("fake_photo.jpg");
+        let random_bin = dir.join("noise.bin");
+        let _ = std::fs::write(&compressible_jpg, vec![0x42u8; 49152]);
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let random: Vec<u8> = (0..16384)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        let _ = std::fs::write(&random_bin, &random);
+        let sources = vec![
+            compressible_jpg.to_string_lossy().into_owned(),
+            random_bin.to_string_lossy().into_owned(),
+        ];
+
+        let fast = compress_with(&sources, &dir.to_string_lossy(), "fast", ArchiveFormat::Zip, CompressLevel::Fast, Arc::new(AtomicBool::new(false)), |_| {});
+        assert!(fast.error.is_none(), "{:?}", fast.error);
+        let fast_methods = zip_methods(&std::fs::read(fast.path.as_deref().unwrap_or("")).unwrap_or_default());
+        assert_eq!(fast_methods, vec![("fake_photo.jpg".to_string(), METHOD_STORED), ("noise.bin".to_string(), METHOD_STORED)]);
+
+        let normal = compress_with(&sources, &dir.to_string_lossy(), "normal", ArchiveFormat::Zip, CompressLevel::Normal, Arc::new(AtomicBool::new(false)), |_| {});
+        assert!(normal.error.is_none(), "{:?}", normal.error);
+        let normal_methods = zip_methods(&std::fs::read(normal.path.as_deref().unwrap_or("")).unwrap_or_default());
+        assert_eq!(normal_methods, vec![("fake_photo.jpg".to_string(), METHOD_DEFLATE), ("noise.bin".to_string(), METHOD_STORED)]);
+
+        let maximum = compress_with(&sources, &dir.to_string_lossy(), "max", ArchiveFormat::Zip, CompressLevel::Maximum, Arc::new(AtomicBool::new(false)), |_| {});
+        assert!(maximum.error.is_none(), "{:?}", maximum.error);
+        let max_methods = zip_methods(&std::fs::read(maximum.path.as_deref().unwrap_or("")).unwrap_or_default());
+        assert_eq!(max_methods, vec![("fake_photo.jpg".to_string(), METHOD_DEFLATE), ("noise.bin".to_string(), METHOD_DEFLATE)]);
+
+        let sz_fast = compress_with(&sources, &dir.to_string_lossy(), "sz_fast", ArchiveFormat::SevenZ, CompressLevel::Fast, Arc::new(AtomicBool::new(false)), |_| {});
+        let sz_normal = compress_with(&sources, &dir.to_string_lossy(), "sz_norm", ArchiveFormat::SevenZ, CompressLevel::Normal, Arc::new(AtomicBool::new(false)), |_| {});
+        let sz_max = compress_with(&sources, &dir.to_string_lossy(), "sz_max", ArchiveFormat::SevenZ, CompressLevel::Maximum, Arc::new(AtomicBool::new(false)), |_| {});
+        assert!(sz_fast.error.is_none() && sz_normal.error.is_none() && sz_max.error.is_none());
+        let len_fast = std::fs::metadata(sz_fast.path.as_deref().unwrap_or("")).map_or(0, |m| m.len());
+        let len_normal = std::fs::metadata(sz_normal.path.as_deref().unwrap_or("")).map_or(0, |m| m.len());
+        let len_max = std::fs::metadata(sz_max.path.as_deref().unwrap_or("")).map_or(0, |m| m.len());
+        assert!(len_normal < len_fast / 2, "normal={len_normal} fast={len_fast}");
+        assert!(len_max < len_fast / 2, "max={len_max} fast={len_fast}");
+        assert_eq!(max_lzma2_dict(2 * 1024 * 1024), 4 * 1024 * 1024);
+        assert_eq!(max_lzma2_dict(10 * 1024 * 1024), 16 * 1024 * 1024);
+        assert_eq!(max_lzma2_dict(200 * 1024 * 1024), 40 * 1024 * 1024);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

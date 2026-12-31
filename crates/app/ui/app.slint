@@ -1993,10 +1993,10 @@ export component CompressOptionsWindow inherits Window {
                                         text: !root.has-level
                                             ? Say.t("TAR stores files without compression", "TAR guarda los archivos sin comprimir")
                                             : root.level == 0
-                                                ? Say.t("Fastest speed, slightly larger archive", "Máxima velocidad, archivo algo más grande")
+                                                ? Say.t("Fastest: skips already compressed files like photos and videos", "Más rápido: omite archivos ya comprimidos como fotos y videos")
                                                 : root.level == 1
-                                                    ? Say.t("Balanced speed and size for everyday use", "Equilibrio entre velocidad y tamaño")
-                                                    : Say.t("Smallest archive, takes longer to finish", "Tamaño mínimo, tarda más en terminar");
+                                                    ? Say.t("Balanced: tests each file and compresses it if it saves space", "Equilibrado: prueba cada archivo y lo comprime si ahorra espacio")
+                                                    : Say.t("Smallest: compresses every file (slower, uses more memory)", "Más pequeño: comprime todo archivo (más lento, usa más memoria)");
                                         color: Look.muted;
                                         font-size: Look.small;
                                         overflow: elide;
