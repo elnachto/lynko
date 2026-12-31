@@ -965,7 +965,7 @@ pub fn compress_with(
     let last_report = Mutex::new(Instant::now() - Duration::from_secs(1));
     let report = |name: &str, force: bool| {
         if let Ok(mut last) = last_report.lock() {
-            if force || last.elapsed() >= Duration::from_millis(80) {
+            if force || last.elapsed() >= Duration::from_millis(100) {
                 *last = Instant::now();
                 progress(ZipProgress {
                     done: done.load(Ordering::Relaxed).min(total),

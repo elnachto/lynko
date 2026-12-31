@@ -109,10 +109,6 @@ export component AppWindow inherits Window {
     in property <[ShellEntry]> shell-items;
     in property <[ShellEntry]> more-items;
     in property <[ShellEntry]> shell-sub-items;
-    in property <bool> zip-running;
-    in property <string> zip-file;
-    in property <string> zip-detail;
-    in property <float> zip-progress;
     in property <int> folder-tone;
     in property <image> logo;
     out property <bool> system-dark: Palette.color-scheme == ColorScheme.dark;
@@ -208,7 +204,6 @@ export component AppWindow inherits Window {
     callback choose-app;
     callback compress-quick(int);
     callback open-compress-options;
-    callback cancel-zip;
     callback request-context-menu(float, float, bool);
     callback menu-closed;
     callback expand-shell(int);
@@ -1372,39 +1367,6 @@ export component AppWindow inherits Window {
                     }
                 }
             }
-            if root.zip-running: Rectangle {
-                height: 56px * Look.scale;
-                background: Look.pane;
-                Rectangle { y: 0px; height: 1px; background: Look.line; }
-                HorizontalLayout {
-                    padding-left: 18px;
-                    padding-right: 18px;
-                    spacing: 16px;
-                    alignment: center;
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        alignment: center;
-                        spacing: 6px;
-                        HorizontalLayout {
-                            spacing: 12px;
-                            Text { text: Say.t("Compressing...", "Comprimiendo..."); color: Look.ink; font-weight: 600; vertical-alignment: center; }
-                            Text { text: root.zip-file; color: Look.muted; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
-                            Text { text: root.zip-detail; color: Look.muted; font-size: Look.small; vertical-alignment: center; }
-                        }
-                        Rectangle {
-                            height: 6px;
-                            border-radius: 3px;
-                            background: Look.line;
-                            clip: true;
-                            Rectangle { x: 0px; width: parent.width * clamp(root.zip-progress, 0, 1); border-radius: 3px; background: Look.bar; }
-                        }
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        Plain { text: Say.t("Cancel", "Cancelar"); clicked => { root.cancel-zip(); } }
-                    }
-                }
-            }
             Rectangle {
                 height: 28px * Look.scale;
                 Text { x: 18px; text: root.status; color: Look.muted; font-size: Look.small; }
@@ -1536,7 +1498,6 @@ export component AppWindow inherits Window {
                             text: Say.t("Compress to", "Comprimir en");
                             shape: Shape.zip;
                             submenu: true;
-                            enabled: !root.zip-running;
                             hovered => { root.open-with-shown = false; root.more-shown = false; root.shell-sub-index = -1; root.compress-y = self.absolute-position.y; root.compress-by-key = false; root.compress-shown = true; }
                             clicked => { root.open-with-shown = false; root.more-shown = false; root.shell-sub-index = -1; root.compress-y = self.absolute-position.y; root.compress-by-key = true; root.compress-shown = true; }
                             right-key => { root.open-with-shown = false; root.more-shown = false; root.shell-sub-index = -1; root.compress-y = self.absolute-position.y; root.compress-by-key = true; root.compress-shown = true; }
@@ -2113,6 +2074,223 @@ export component CompressOptionsWindow inherits Window {
                                     spacing: 8px;
                                     Plain { text: Say.t("Cancel", "Cancelar"); clicked => { root.cancel(); } }
                                     Plain { text: Say.t("Compress", "Comprimir"); strong: true; clicked => { root.confirm(); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component CompressProgressWindow inherits Window {
+    in property <string> heading;
+    in property <bool> calculating: true;
+    in property <bool> failed;
+    in property <bool> cancelling;
+    in property <float> progress;
+    in property <string> percent-text;
+    in property <string> bytes-text;
+    in property <string> speed-text;
+    in property <string> eta-text;
+    in property <string> current-file;
+    in property <string> error-text;
+    callback cancel;
+    callback dismiss;
+
+    property <int> pulse-step;
+
+    title: root.heading != "" ? root.heading : Say.t("Compressing", "Comprimiendo");
+    no-frame: true;
+    default-font-family: "Figtree";
+    default-font-size: Look.body;
+    background: Look.window;
+    width: 448px * Look.scale;
+    height: 222px * Look.scale;
+
+    Timer {
+        interval: 100ms;
+        running: root.calculating && !root.failed && Look.motion;
+        triggered => { root.pulse-step = mod(root.pulse-step + 1, 14); }
+    }
+
+    FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                if (root.failed) { root.dismiss(); } else { root.cancel(); }
+                return accept;
+            }
+            return reject;
+        }
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Look.window;
+            border-width: 1px;
+            border-color: Look.line;
+            VerticalLayout {
+                Rectangle {
+                    height: 36px;
+                    WindowMoveArea {
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 52px;
+                            spacing: 8px;
+                            alignment: start;
+                            VerticalLayout { alignment: center; Glyph { side: 16px; commands: Shape.zip; } }
+                            Text {
+                                text: root.heading;
+                                color: Look.ink;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                                accessible-role: AccessibleRole.text;
+                                accessible-label: root.heading;
+                            }
+                        }
+                    }
+                    Caption {
+                        x: parent.width - 46px;
+                        y: 0px;
+                        height: 34px;
+                        shape: Shape.close;
+                        danger: true;
+                        label: root.failed ? Say.t("Close", "Cerrar") : Say.t("Cancel", "Cancelar");
+                        clicked => { if (root.failed) { root.dismiss(); } else { root.cancel(); } }
+                    }
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        padding-bottom: 14px;
+                        Rectangle {
+                            vertical-stretch: 1;
+                            border-radius: 12px;
+                            border-width: 1px;
+                            border-color: Look.line;
+                            background: Look.pane;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 10px;
+                                HorizontalLayout {
+                                    height: 20px * Look.scale;
+                                    spacing: 10px;
+                                    Text {
+                                        text: root.failed
+                                            ? Say.t("Compression failed", "Error al comprimir")
+                                            : root.cancelling
+                                                ? Say.t("Cancelling...", "Cancelando...")
+                                                : root.calculating
+                                                    ? Say.t("Calculating...", "Calculando...")
+                                                    : root.bytes-text;
+                                        color: root.failed ? #d13b3b : Look.ink;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                        accessible-role: AccessibleRole.text;
+                                        accessible-label: self.text;
+                                    }
+                                    if !root.calculating && !root.failed && root.percent-text != "": Text {
+                                        text: root.percent-text;
+                                        color: Look.ink;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                        accessible-role: AccessibleRole.text;
+                                        accessible-label: root.percent-text;
+                                    }
+                                }
+                                Rectangle {
+                                    height: 8px;
+                                    border-radius: 4px;
+                                    background: Look.line;
+                                    clip: true;
+                                    accessible-role: AccessibleRole.progress-indicator;
+                                    accessible-label: root.calculating ? Say.t("Calculating compression size", "Calculando tamaño de compresión") : root.percent-text;
+                                    accessible-value-minimum: 0;
+                                    accessible-value-maximum: 100;
+                                    accessible-value: root.calculating ? 0 : round(clamp(root.progress, 0, 1) * 100);
+                                    if root.calculating && !root.failed: Rectangle {
+                                        width: parent.width * 0.32;
+                                        x: Look.motion ? (parent.width + self.width) * (root.pulse-step / 13.0) - self.width : (parent.width - self.width) / 2;
+                                        border-radius: 4px;
+                                        background: Look.bar;
+                                        animate x { duration: Look.motion ? 100ms : 0ms; }
+                                    }
+                                    if !root.calculating || root.failed: Rectangle {
+                                        x: 0px;
+                                        width: parent.width * clamp(root.progress, 0, 1);
+                                        border-radius: 4px;
+                                        background: root.failed ? #d13b3b : Look.bar;
+                                        animate width { duration: Look.quick; }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    height: 18px * Look.scale;
+                                    spacing: 12px;
+                                    if !root.failed: Text {
+                                        text: root.speed-text;
+                                        color: Look.muted;
+                                        font-size: Look.small;
+                                        vertical-alignment: center;
+                                        accessible-role: AccessibleRole.text;
+                                        accessible-label: root.speed-text;
+                                    }
+                                    if !root.failed: Text {
+                                        text: root.eta-text;
+                                        color: Look.muted;
+                                        font-size: Look.small;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                        accessible-role: AccessibleRole.text;
+                                        accessible-label: root.eta-text;
+                                    }
+                                    if root.failed: Text {
+                                        text: root.error-text;
+                                        color: #d13b3b;
+                                        font-size: Look.small;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                        accessible-role: AccessibleRole.text;
+                                        accessible-label: root.error-text;
+                                    }
+                                }
+                                Rectangle {
+                                    height: 18px * Look.scale;
+                                    if !root.failed: Text {
+                                        width: parent.width;
+                                        text: root.current-file;
+                                        color: Look.muted;
+                                        font-size: Look.small;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        accessible-role: AccessibleRole.text;
+                                        accessible-label: root.current-file;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    alignment: end;
+                                    if !root.failed: Plain {
+                                        text: Say.t("Cancel", "Cancelar");
+                                        label: Say.t("Cancel compression (Esc)", "Cancelar compresión (Esc)");
+                                        enabled: !root.cancelling;
+                                        clicked => { root.cancel(); }
+                                    }
+                                    if root.failed: Plain {
+                                        text: Say.t("Close", "Cerrar");
+                                        label: Say.t("Close window (Esc)", "Cerrar ventana (Esc)");
+                                        strong: true;
+                                        clicked => { root.dismiss(); }
+                                    }
                                 }
                             }
                         }
