@@ -1291,13 +1291,13 @@ export component AppWindow inherits Window {
                     height: self.preferred-height;
                     padding: 6px;
                     if root.menu == 1: VerticalLayout {
-                        for text[i] in [Say.t("Name", "Nombre"), Say.t("Modified", "Modificado"), Say.t("Type", "Tipo"), Say.t("Size", "Tamaño")]: Choice { text: text; checkable: true; first: i == 0; by-key: root.menu-by-key; checked: root.sort == i; clicked => { root.close-menu(); root.set-sort(i); } }
+                        for text[i] in [Say.t("Name", "Nombre"), Say.t("Modified", "Modificado"), Say.t("Type", "Tipo"), Say.t("Size", "Tamaño")]: Choice { text: text; shape: i == 0 ? Shape.letters : i == 1 ? Shape.calendar : i == 2 ? Shape.shapes : Shape.bars; checkable: true; first: i == 0; by-key: root.menu-by-key; checked: root.sort == i; clicked => { root.close-menu(); root.set-sort(i); } }
                         Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
-                        Choice { text: Say.t("Ascending", "Ascendente"); checkable: true; checked: !root.descending; clicked => { root.close-menu(); root.set-descending(false); } }
-                        Choice { text: Say.t("Descending", "Descendente"); checkable: true; checked: root.descending; clicked => { root.close-menu(); root.set-descending(true); } }
+                        Choice { text: Say.t("Ascending", "Ascendente"); shape: Shape.up; checkable: true; checked: !root.descending; clicked => { root.close-menu(); root.set-descending(false); } }
+                        Choice { text: Say.t("Descending", "Descendente"); shape: Shape.arrow-down; checkable: true; checked: root.descending; clicked => { root.close-menu(); root.set-descending(true); } }
                     }
                     if root.menu == 2: VerticalLayout {
-                        for text[i] in [Say.t("Extra large icons", "Iconos muy grandes"), Say.t("Large icons", "Iconos grandes"), Say.t("Medium icons", "Iconos medianos"), Say.t("Small icons", "Iconos pequeños"), Say.t("Details", "Detalles")]: Choice { text: text; shape: i < 3 ? Shape.grid : Shape.rows; checkable: true; first: i == 0; by-key: root.menu-by-key; checked: root.view == i; clicked => { root.close-menu(); root.set-view(i); } }
+                        for text[i] in [Say.t("Extra large icons", "Iconos muy grandes"), Say.t("Large icons", "Iconos grandes"), Say.t("Medium icons", "Iconos medianos"), Say.t("Small icons", "Iconos pequeños"), Say.t("Details", "Detalles")]: Choice { text: text; shape: i == 0 ? Shape.square : i == 1 ? Shape.grid : i == 2 ? Shape.tiles : i == 3 ? Shape.compact : Shape.details; checkable: true; first: i == 0; by-key: root.menu-by-key; checked: root.view == i; clicked => { root.close-menu(); root.set-view(i); } }
                     }
                     if root.menu == 3 && root.selected >= 0: VerticalLayout {
                         HorizontalLayout {
