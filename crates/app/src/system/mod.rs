@@ -31,6 +31,12 @@ pub struct Picture {
     pub rgba: Vec<u8>,
 }
 
+pub struct OpenWithApp {
+    pub id: String,
+    pub name: String,
+    pub icon: Option<Picture>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShortcutTarget {
     pub path: String,

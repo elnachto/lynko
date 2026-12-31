@@ -20,6 +20,7 @@ export struct Fact { name: string, value: string }
 export struct Shortcut { name: string, keys: [string] }
 export struct ToneInfo { name: string, tone: color }
 export struct ThemeInfo { name: string, icon: image }
+export struct AppEntry { name: string, icon: image, has-icon: bool }
 
 export component AppWindow inherits Window {
     in property <[TabInfo]> tabs;
@@ -101,6 +102,9 @@ export component AppWindow inherits Window {
     in property <bool> program-icons;
     in property <bool> folder-selected;
     in property <bool> shortcut-selected;
+    in property <bool> can-open-with;
+    in property <bool> can-choose-app;
+    in property <[AppEntry]> open-with-apps;
     in property <int> folder-tone;
     in property <image> logo;
     out property <bool> system-dark: Palette.color-scheme == ColorScheme.dark;
@@ -191,6 +195,9 @@ export component AppWindow inherits Window {
     callback restore;
     callback locate;
     callback open-target;
+    callback prepare-open-with;
+    callback open-with(int);
+    callback choose-app;
 
     property <length> cell-width: view == 0 ? 196px : view == 1 ? 148px : view == 2 ? 112px * Look.scale : 236px * Look.scale;
     property <length> cell-height: view < 3 ? icon-side + 24px + 34px * Look.scale : view == 3 ? 32px * Look.scale : Look.row;
@@ -205,6 +212,9 @@ export component AppWindow inherits Window {
     property <bool> menu-moving;
     property <bool> menu-by-key;
     property <bool> menu-held;
+    property <bool> open-with-shown;
+    property <bool> open-with-by-key;
+    property <length> open-with-y;
     property <int> menu-place: -1;
     property <bool> writing: filter-input.has-focus || address-input.has-focus || renaming >= 0;
     property <duration> menu-started;
@@ -270,6 +280,8 @@ export component AppWindow inherits Window {
     }
 
     function close-menu() {
+        root.open-with-shown = false;
+        root.open-with-by-key = false;
         if (Look.motion) {
             root.closing = true;
             closer.running = true;
@@ -281,6 +293,8 @@ export component AppWindow inherits Window {
     function open-menu(kind: int) {
         closer.running = false;
         root.closing = false;
+        root.open-with-shown = false;
+        root.open-with-by-key = false;
         root.menu-started = animation-tick();
         root.menu-moving = Look.motion;
         root.menu-by-key = false;
@@ -325,6 +339,7 @@ export component AppWindow inherits Window {
         root.menu-x = min(x, root.width - 290px * Look.scale);
         root.menu-y = min(y, root.height - (root.selected < 0 ? 290px : 330px) * Look.scale);
         root.open-menu(root.mode == 1 && root.selected >= 0 ? 5 : 3);
+        if (root.menu == 3 && root.selected >= 0 && root.can-open-with) { root.prepare-open-with(); }
     }
 
     function context-by-key() {
@@ -333,6 +348,7 @@ export component AppWindow inherits Window {
         root.menu-y = min(root.height - 330px * Look.scale, content.absolute-position.y + content.top + max(0px, root.top-of(root.shape, max(0, root.selected)) * 1px + root.offset) + 30px);
         root.open-menu(root.mode == 1 && root.selected >= 0 ? 5 : 3);
         root.menu-by-key = true;
+        if (root.menu == 3 && root.selected >= 0 && root.can-open-with) { root.prepare-open-with(); }
     }
 
     function set-over(kind: int, index: int, on: bool) {
@@ -455,6 +471,7 @@ export component AppWindow inherits Window {
         key-pressed(event) => {
             patience.running = false;
             if (event.text == Key.Escape && root.help) { root.help = false; return accept; }
+            if (event.text == Key.Escape && root.open-with-shown) { root.open-with-shown = false; root.open-with-by-key = false; return accept; }
             if (event.text == Key.Escape && root.menu != 0) { root.close-menu(); return accept; }
             if (event.text == Key.F1) { root.help = !root.help; return accept; }
             if (root.writing) {
@@ -1311,7 +1328,7 @@ export component AppWindow inherits Window {
                     if (root.menu-held) { root.close-menu(); }
                 }
             }
-            Rectangle {
+            main-menu := Rectangle {
                 x: root.menu == 1 ? sort-tool.absolute-position.x : root.menu == 2 ? view-tool.absolute-position.x : clamp(root.menu-x, 8px, max(8px, root.width - self.width - 8px));
                 y: (root.menu >= 3 ? clamp(root.menu-y, 8px, max(8px, root.height - menu-rows.preferred-height - 8px)) : sort-tool.absolute-position.y + Look.tool + 4px) - (1 - root.menu-shown) * 10px;
                 width: (root.menu >= 3 ? 280px : root.menu == 2 ? 256px : 226px) * Look.scale;
@@ -1357,10 +1374,18 @@ export component AppWindow inherits Window {
                             Tool { shape: Shape.trash; stops: false; label: Say.t("Delete", "Eliminar"); clicked => { root.close-menu(); root.delete(false); } }
                         }
                         Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
-                        Choice { text: Say.t("Open", "Abrir"); shape: Shape.open; key: "Enter"; first: true; by-key: root.menu-by-key; clicked => { root.close-menu(); root.open(root.selected); } }
-                        if root.mode >= 2: Choice { text: Say.t("Open file location", "Abrir ubicación"); shape: Shape.up; clicked => { root.close-menu(); root.locate(); } }
-                        if root.shortcut-selected: Choice { text: Say.t("Open target location", "Abrir ubicación del destino"); shape: Shape.shortcut; clicked => { root.close-menu(); root.open-target(); } }
-                        if root.folder-selected: Choice { text: Say.t("Open in new tab", "Abrir en otra pestaña"); shape: Shape.tab; key: "Ctrl+Enter"; clicked => { root.close-menu(); root.open-in-tab(root.selected); } }
+                        Choice { text: Say.t("Open", "Abrir"); shape: Shape.open; key: "Enter"; first: true; by-key: root.menu-by-key; hovered => { root.open-with-shown = false; } clicked => { root.close-menu(); root.open(root.selected); } }
+                        if root.can-open-with: Choice {
+                            text: Say.t("Open with", "Abrir con");
+                            shape: Shape.open;
+                            submenu: true;
+                            hovered => { root.open-with-y = self.absolute-position.y; root.open-with-by-key = false; root.open-with-shown = true; }
+                            clicked => { root.open-with-y = self.absolute-position.y; root.open-with-by-key = true; root.open-with-shown = true; }
+                            right-key => { root.open-with-y = self.absolute-position.y; root.open-with-by-key = true; root.open-with-shown = true; }
+                        }
+                        if root.mode >= 2: Choice { text: Say.t("Open file location", "Abrir ubicación"); shape: Shape.up; hovered => { root.open-with-shown = false; } clicked => { root.close-menu(); root.locate(); } }
+                        if root.shortcut-selected: Choice { text: Say.t("Open target location", "Abrir ubicación del destino"); shape: Shape.shortcut; hovered => { root.open-with-shown = false; } clicked => { root.close-menu(); root.open-target(); } }
+                        if root.folder-selected: Choice { text: Say.t("Open in new tab", "Abrir en otra pestaña"); shape: Shape.tab; key: "Ctrl+Enter"; hovered => { root.open-with-shown = false; } clicked => { root.close-menu(); root.open-in-tab(root.selected); } }
                         if root.folder-selected: Rectangle {
                             height: 38px;
                             Glyph { x: 12px; side: 18px; commands: Shape.palette; }
@@ -1374,11 +1399,11 @@ export component AppWindow inherits Window {
                                 for info[i] in root.tones: Swatch { side: 24px; tone: info.tone; label: info.name; on: i == root.folder-tone; clicked => { root.close-menu(); root.set-folder-tone(i == root.folder-tone ? -1 : i); } }
                             }
                         }
-                        if root.folder-selected: Choice { text: root.selected-pinned ? Say.t("Unpin from sidebar", "Quitar de la barra lateral") : Say.t("Pin to sidebar", "Fijar en la barra lateral"); shape: root.selected-pinned ? Shape.unpin : Shape.pin; clicked => { root.close-menu(); root.pin(); } }
-                        Choice { text: Say.t("Copy path", "Copiar ruta"); shape: Shape.link; key: Say.t("Ctrl+Shift+C", "Ctrl+Mayús+C"); clicked => { root.close-menu(); root.copy-path(); } }
-                        Choice { text: Say.t("Open in Terminal", "Abrir en Terminal"); shape: Shape.terminal; clicked => { root.close-menu(); root.terminal(); } }
+                        if root.folder-selected: Choice { text: root.selected-pinned ? Say.t("Unpin from sidebar", "Quitar de la barra lateral") : Say.t("Pin to sidebar", "Fijar en la barra lateral"); shape: root.selected-pinned ? Shape.unpin : Shape.pin; hovered => { root.open-with-shown = false; } clicked => { root.close-menu(); root.pin(); } }
+                        Choice { text: Say.t("Copy path", "Copiar ruta"); shape: Shape.link; key: Say.t("Ctrl+Shift+C", "Ctrl+Mayús+C"); hovered => { root.open-with-shown = false; } clicked => { root.close-menu(); root.copy-path(); } }
+                        Choice { text: Say.t("Open in Terminal", "Abrir en Terminal"); shape: Shape.terminal; hovered => { root.open-with-shown = false; } clicked => { root.close-menu(); root.terminal(); } }
                         Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
-                        Choice { text: Say.t("Properties", "Propiedades"); shape: Shape.info; key: "Alt+Enter"; clicked => { root.close-menu(); root.properties(); } }
+                        Choice { text: Say.t("Properties", "Propiedades"); shape: Shape.info; key: "Alt+Enter"; hovered => { root.open-with-shown = false; } clicked => { root.close-menu(); root.properties(); } }
                     }
                     if root.menu == 3 && root.selected < 0: VerticalLayout {
                         Choice { text: Say.t("New folder", "Nueva carpeta"); shape: Shape.new-folder; key: Say.t("Ctrl+Shift+N", "Ctrl+Mayús+N"); enabled: root.plain-folder; first: true; by-key: root.menu-by-key; clicked => { root.close-menu(); root.new-folder(); } }
@@ -1398,6 +1423,44 @@ export component AppWindow inherits Window {
                     }
                     if root.menu == 4: VerticalLayout {
                         Choice { text: Say.t("Unpin from sidebar", "Quitar de la barra lateral"); shape: Shape.unpin; first: true; by-key: root.menu-by-key; clicked => { root.close-menu(); root.unpin(root.menu-place); } }
+                    }
+                }
+            }
+            if root.menu == 3 && root.open-with-shown && !root.closing: Rectangle {
+                property <length> sub-width: 248px * Look.scale;
+                x: main-menu.x + main-menu.width + sub-width <= root.width - 8px ? main-menu.x + main-menu.width - 4px : max(8px, main-menu.x - sub-width + 4px);
+                y: clamp(root.open-with-y - 6px, 8px, max(8px, root.height - sub-rows.preferred-height - 8px));
+                width: sub-width;
+                height: sub-rows.preferred-height;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: Look.line;
+                background: Look.menu;
+                drop-shadow-blur: 24px;
+                drop-shadow-offset-y: 8px;
+                drop-shadow-color: #000000.with-alpha(0.25);
+                clip: true;
+                TouchArea { }
+                sub-rows := VerticalLayout {
+                    padding: 6px;
+                    for app[i] in root.open-with-apps: Choice {
+                        text: app.name;
+                        icon: app.icon;
+                        has-icon: app.has-icon;
+                        shape: app.has-icon ? "" : Shape.open;
+                        first: i == 0;
+                        by-key: root.open-with-by-key;
+                        left-key => { root.open-with-shown = false; root.open-with-by-key = false; }
+                        clicked => { root.close-menu(); root.open-with(i); }
+                    }
+                    if root.open-with-apps.length > 0 && root.can-choose-app: Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
+                    if root.can-choose-app: Choice {
+                        text: Say.t("Choose another app", "Elegir otra aplicación");
+                        shape: Shape.shapes;
+                        first: root.open-with-apps.length == 0;
+                        by-key: root.open-with-by-key;
+                        left-key => { root.open-with-shown = false; root.open-with-by-key = false; }
+                        clicked => { root.close-menu(); root.choose-app(); }
                     }
                 }
             }

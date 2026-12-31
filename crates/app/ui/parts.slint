@@ -113,14 +113,21 @@ export component Blocks inherits Rectangle {
 export component Choice inherits Rectangle {
     in property <string> text;
     in property <string> shape;
+    in property <image> icon;
+    in property <bool> has-icon;
     in property <string> key;
     in property <bool> checked;
     in property <bool> checkable;
+    in property <bool> submenu;
     in property <bool> enabled: true;
     in property <bool> first;
     in property <bool> by-key;
     callback clicked;
+    callback hovered;
+    callback right-key;
+    callback left-key;
     property <color> shade: enabled ? Look.ink : Look.ink.mix(Look.menu, 0.4);
+    property <length> lead: (root.checkable ? 40px : 12px) + (root.shape != "" || root.has-icon ? 30px : 0px);
     height: 33px * Look.scale;
     border-radius: 7px;
     background: (touch.has-hover && root.enabled) || reach.has-focus ? Look.hover : transparent;
@@ -129,10 +136,16 @@ export component Choice inherits Rectangle {
     accessible-checked: root.checkable && root.checked;
     accessible-action-default => { root.clicked(); }
     if checkable && checked: Glyph { x: 11px; side: 17px; commands: "M4.5 10.5l3.5 3.5 7.5-8"; }
-    if shape != "": Glyph { x: root.checkable ? 40px : 12px; side: 18px; stroke: root.shade; commands: root.shape; }
-    Text { x: (root.checkable ? 40px : 12px) + (root.shape != "" ? 30px : 0px); text: root.text; color: root.shade; }
-    Text { x: parent.width - self.width - 12px; text: root.key; color: root.enabled ? Look.muted : root.shade; font-size: Look.small; }
-    touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+    if has-icon: Image { x: root.checkable ? 40px : 12px; width: 18px; height: 18px; source: root.icon; image-fit: contain; }
+    if !has-icon && shape != "": Glyph { x: root.checkable ? 40px : 12px; side: 18px; stroke: root.shade; commands: root.shape; }
+    Text { x: root.lead; width: max(0px, parent.width - root.lead - (root.submenu ? 30px : root.key != "" ? 86px : 12px)); text: root.text; color: root.shade; overflow: elide; }
+    if root.key != "": Text { x: parent.width - self.width - 12px; text: root.key; color: root.enabled ? Look.muted : root.shade; font-size: Look.small; }
+    if root.submenu: Glyph { x: parent.width - 24px; side: 13px; stroke: root.enabled ? Look.muted : root.shade; commands: Shape.forward; }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+        changed has-hover => { if (self.has-hover && root.enabled) { root.hovered(); } }
+    }
     reach := FocusScope {
         enabled: root.enabled;
         focus-on-click: false;
@@ -140,6 +153,8 @@ export component Choice inherits Rectangle {
             if (event.text == Key.Return || event.text == " ") { root.clicked(); return accept; }
             if (event.text == Key.DownArrow) { Nav.move(true); return accept; }
             if (event.text == Key.UpArrow) { Nav.move(false); return accept; }
+            if (event.text == Key.RightArrow && root.submenu) { root.right-key(); return accept; }
+            if (event.text == Key.LeftArrow) { root.left-key(); return accept; }
             return reject;
         }
     }

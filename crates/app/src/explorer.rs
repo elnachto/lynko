@@ -12,7 +12,7 @@ use crate::settings::{self, Settings};
 use crate::system::{self, Drive, Picture};
 use crate::theme::{self, Themes, Tone};
 use crate::work::{self, Change, Job, Outcome};
-use crate::{AppWindow, DriveInfo, Fact, Item, Line, Look, Nav, Place, Say, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
+use crate::{AppEntry, AppWindow, DriveInfo, Fact, Item, Line, Look, Nav, Place, Say, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
 use slint::platform::{Key as Pressed, WindowEvent};
 use slint::{Color, ComponentHandle, Image, Model, ModelNotify, ModelRc, ModelTracker, VecModel};
 use std::cell::{Cell, RefCell};
@@ -156,6 +156,8 @@ struct Explorer {
     watch: RefCell<Option<(u64, system::Watch)>>,
     stale: Cell<bool>,
     refresh_on_focus: Cell<bool>,
+    open_with_turn: Cell<u64>,
+    open_with_ids: RefCell<(String, Vec<String>)>,
     permit: RefCell<views::Permit>,
     starting: RefCell<Option<Engine>>,
     savings: RefCell<views::Savings>,
@@ -214,6 +216,28 @@ fn drive_icon(drive: &Drive) -> &'static str {
 
 fn virtual_place(path: &str) -> bool {
     path == HOME || path.starts_with(':')
+}
+
+fn open_with_extension(entries: &[Entry]) -> Option<String> {
+    if entries.is_empty() || entries.iter().any(|entry| entry.folder || entry.state != State::Here) {
+        return None;
+    }
+    let extension = folder::extension(&entries[0].name);
+    if matches!(extension.as_str(), "exe" | "msi" | "lnk" | "com" | "scr" | "pif" | "lynkotheme") {
+        return None;
+    }
+    entries
+        .iter()
+        .all(|entry| folder::extension(&entry.name) == extension)
+        .then_some(extension)
+}
+
+fn to_image(picture: Picture) -> Image {
+    Image::from_rgba8_premultiplied(slint::SharedPixelBuffer::clone_from_slice(
+        &picture.rgba,
+        picture.width,
+        picture.height,
+    ))
 }
 
 impl Explorer {
@@ -569,6 +593,76 @@ impl Explorer {
             return;
         };
         self.follow_shortcut(&entry, true);
+    }
+
+    fn prepare_open_with(&self) {
+        let Some(window) = self.window.upgrade() else { return };
+        let marked = self.items.marked_entries();
+        let Some(extension) = open_with_extension(&marked) else {
+            window.set_open_with_apps(model(Vec::new()));
+            return;
+        };
+        let turn = self.open_with_turn.get().wrapping_add(1);
+        self.open_with_turn.set(turn);
+        let same = self.open_with_ids.borrow().0 == extension && !self.open_with_ids.borrow().1.is_empty();
+        if !same {
+            window.set_open_with_apps(model(Vec::new()));
+            *self.open_with_ids.borrow_mut() = (extension.clone(), Vec::new());
+        }
+        let scale = window.window().scale_factor();
+        let size = ((18.0 * scale).ceil() as u32).clamp(16, 64);
+        std::thread::spawn(move || {
+            let apps = system::open_with_apps(&extension, size);
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| explorer.open_with_ready(turn, extension, apps));
+            });
+        });
+    }
+
+    fn open_with_ready(&self, turn: u64, extension: String, apps: Vec<system::OpenWithApp>) {
+        if turn != self.open_with_turn.get() {
+            return;
+        }
+        let Some(window) = self.window.upgrade() else { return };
+        let mut ids = Vec::with_capacity(apps.len());
+        let mut rows = Vec::with_capacity(apps.len());
+        for app in apps {
+            ids.push(app.id);
+            let (has_icon, icon) = match app.icon {
+                Some(picture) => (true, to_image(picture)),
+                None => (false, Image::default()),
+            };
+            rows.push(AppEntry {
+                name: app.name.into(),
+                icon,
+                has_icon,
+            });
+        }
+        *self.open_with_ids.borrow_mut() = (extension, ids);
+        window.set_open_with_apps(model(rows));
+    }
+
+    fn open_with(&self, index: usize) {
+        let marked = self.items.marked_entries();
+        let Some(extension) = open_with_extension(&marked) else { return };
+        let (stored_ext, ids) = &*self.open_with_ids.borrow();
+        if *stored_ext != extension {
+            return;
+        }
+        let Some(app_id) = ids.get(index).cloned() else { return };
+        let paths: Vec<String> = marked.into_iter().map(|entry| entry.path).collect();
+        self.refresh_on_focus.set(true);
+        system::open_with(&paths, &extension, &app_id);
+    }
+
+    fn choose_app(&self) {
+        let marked = self.items.marked_entries();
+        let [entry] = marked.as_slice() else { return };
+        if entry.folder || entry.state != State::Here {
+            return;
+        }
+        self.refresh_on_focus.set(true);
+        system::choose_app(&entry.path, self.owner());
     }
 
     fn sidebar(&self) -> Vec<String> {
@@ -1393,6 +1487,9 @@ impl Explorer {
             .is_some_and(|entry| !entry.folder && folder::is_shortcut(&entry.name) && entry.state == State::Here);
         window.set_fact_shortcut(shortcut);
         window.set_shortcut_selected(shortcut);
+        let open_with_ok = self.mode() != 1 && open_with_extension(&marked).is_some();
+        window.set_can_open_with(open_with_ok);
+        window.set_can_choose_app(open_with_ok && marked.len() == 1);
         let settings = self.settings.borrow();
         let folder_color = entry.and_then(|entry| settings.folder_colors.get(&entry.path).cloned());
         window.set_folder_tone(folder_color.map_or(-1, |color| {
@@ -2420,6 +2517,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
         watch: RefCell::default(),
         stale: Cell::new(false),
         refresh_on_focus: Cell::new(false),
+        open_with_turn: Cell::new(0),
+        open_with_ids: RefCell::default(),
         permit: RefCell::default(),
         starting: RefCell::default(),
         savings: RefCell::default(),
@@ -2681,6 +2780,9 @@ fn connect(window: &AppWindow) {
         })
     });
     window.on_open_target(|| with(|e| e.open_target()));
+    window.on_prepare_open_with(|| with(|e| e.prepare_open_with()));
+    window.on_open_with(|i| with(|e| if let Ok(index) = usize::try_from(i) { e.open_with(index); }));
+    window.on_choose_app(|| with(|e| e.choose_app()));
     window.on_set_view(|i| {
         with(|e| {
             if e.mode() != 0 {
@@ -2767,4 +2869,46 @@ fn connect(window: &AppWindow) {
         })
     });
     window.on_system_changed(|| with(|e| e.show_look()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(name: &str, folder: bool) -> Entry {
+        Entry {
+            state: State::Here,
+            name: name.to_string(),
+            path: format!("C:\\{name}"),
+            folder,
+            hidden: false,
+            online: false,
+            size: 10,
+            modified: 1,
+        }
+    }
+
+    #[test]
+    fn open_with_checks_file_types_and_selection() {
+        assert_eq!(open_with_extension(&[file("notes.txt", false)]), Some("txt".to_string()));
+        assert_eq!(
+            open_with_extension(&[file("a.png", false), file("b.PNG", false)]),
+            Some("png".to_string())
+        );
+        assert_eq!(open_with_extension(&[file("a.txt", false), file("b.png", false)]), None);
+        assert_eq!(open_with_extension(&[file("Docs", true)]), None);
+        assert_eq!(open_with_extension(&[file("app.exe", false)]), None);
+        assert_eq!(open_with_extension(&[file("link.lnk", false)]), None);
+        assert_eq!(open_with_extension(&[]), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lists_open_with_apps_for_common_types() {
+        for ext in ["txt", "png", "pdf"] {
+            let apps = system::open_with_apps(ext, 24);
+            assert!(!apps.is_empty(), "{ext}");
+            assert!(apps.iter().all(|app| !app.name.is_empty() && !app.id.is_empty()));
+        }
+    }
 }

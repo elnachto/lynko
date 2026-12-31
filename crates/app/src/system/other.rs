@@ -1,4 +1,4 @@
-use super::{Drive, Picture, ShortcutTarget, Visit};
+use super::{Drive, OpenWithApp, Picture, ShortcutTarget, Visit};
 use crate::engine::{Reader, Writer};
 use crate::work::{free_name, join, name_of, Binned, Change, Job, Outcome};
 use std::fs::Metadata;
@@ -74,6 +74,14 @@ pub fn shortcut_target(_path: &str) -> Option<ShortcutTarget> {
 pub fn open(_path: &str) {}
 
 pub fn open_terminal(_folder: &str) {}
+
+pub fn open_with_apps(_extension: &str, _size: u32) -> Vec<OpenWithApp> {
+    Vec::new()
+}
+
+pub fn open_with(_paths: &[String], _extension: &str, _app_id: &str) {}
+
+pub fn choose_app(_path: &str, _owner: isize) {}
 
 pub fn double_click() -> i64 {
     500

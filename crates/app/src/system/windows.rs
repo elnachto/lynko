@@ -1,4 +1,5 @@
-use super::{Drive, Picture, ShortcutTarget};
+use super::{Drive, OpenWithApp, Picture, ShortcutTarget};
+use std::collections::HashSet;
 use std::fs::Metadata;
 use std::mem::{size_of, zeroed};
 use std::os::windows::fs::MetadataExt;
@@ -8,15 +9,15 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{FILETIME, HANDLE, HWND, LPARAM, SIZE, SYSTEMTIME, WPARAM};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
-    BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDIBits, GetObjectW,
+    SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
     FILE_ATTRIBUTE_NORMAL,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IDataObject, IPersistFile,
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
 };
 use windows::Win32::System::Diagnostics::Debug::{MiniDumpNormal, MiniDumpWriteDump};
@@ -26,17 +27,20 @@ use windows::Win32::System::Time::{
     FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetDoubleClickTime};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    AssocQueryStringW, IShellItemImageFactory, IShellLinkW, SHCreateItemFromIDList,
-    SHCreateItemFromParsingName, SHGetFileInfoW, SHSimpleIDListFromPath, ShellExecuteW, ShellLink,
-    ASSOCF_NONE, ASSOCSTR, ASSOCSTR_FRIENDLYAPPNAME, SHFILEINFOW, SHGFI_TYPENAME,
-    SHGFI_USEFILEATTRIBUTES, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
-    SLGP_RAWPATH,
+    AssocQueryStringW, BHID_DataObject, IShellItemImageFactory, IShellLinkW, SHAssocEnumHandlers,
+    SHCreateItemFromIDList, SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists,
+    SHDefExtractIconW, SHGetFileInfoW, SHLoadIndirectString, SHOpenWithDialog, SHParseDisplayName,
+    SHSimpleIDListFromPath, ShellExecuteW, ShellLink, ASSOCF_NONE, ASSOCSTR,
+    ASSOCSTR_FRIENDLYAPPNAME, ASSOC_FILTER_RECOMMENDED, OAIF_EXEC, OAIF_HIDE_REGISTRATION,
+    OPENASINFO, SHFILEINFOW, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES, SIIGBF_BIGGERSIZEOK,
+    SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW, SystemParametersInfoW,
-    TranslateMessage, MSG, PM_NOREMOVE, PM_REMOVE, SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_NULL,
+    DestroyIcon, DispatchMessageW, DrawIconEx, GetMessageW, PeekMessageW, PostThreadMessageW,
+    SystemParametersInfoW, TranslateMessage, DI_NORMAL, HICON, MSG, PM_NOREMOVE, PM_REMOVE,
+    SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_NULL,
 };
 
 const REMOVABLE: u32 = 2;
@@ -379,6 +383,217 @@ pub fn open_terminal(folder: &str) {
         if started.0 as isize <= 32 {
             ShellExecuteW(None, w!("open"), w!("cmd.exe"), None, &folder, SW_SHOWNORMAL);
         }
+    });
+}
+
+unsafe fn take_pwstr(raw: PWSTR) -> String {
+    if raw.is_null() {
+        return String::new();
+    }
+    let value = raw.to_string().unwrap_or_default();
+    CoTaskMemFree(Some(raw.0 as *const _));
+    value
+}
+
+unsafe fn icon_pixels(icon: HICON, size: u32) -> Option<Picture> {
+    let side = size.clamp(16, 256) as i32;
+    let mut info: BITMAPINFO = zeroed();
+    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = side;
+    info.bmiHeader.biHeight = -side;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    let dc = CreateCompatibleDC(None);
+    if dc.is_invalid() {
+        return None;
+    }
+    let mut bits = std::ptr::null_mut();
+    let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+        let _ = DeleteDC(dc);
+        return None;
+    };
+    if bits.is_null() {
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(dc);
+        return None;
+    }
+    let byte_len = (side * side * 4) as usize;
+    std::ptr::write_bytes(bits as *mut u8, 0, byte_len);
+    let previous = SelectObject(dc, bitmap.into());
+    let drawn = DrawIconEx(dc, 0, 0, icon, side, side, 0, None, DI_NORMAL).is_ok();
+    let mut rgba = if drawn {
+        std::slice::from_raw_parts(bits as *const u8, byte_len).to_vec()
+    } else {
+        Vec::new()
+    };
+    let _ = SelectObject(dc, previous);
+    let _ = DeleteObject(bitmap.into());
+    let _ = DeleteDC(dc);
+    if !drawn || rgba.is_empty() {
+        return None;
+    }
+    let has_alpha = rgba.chunks_exact(4).any(|pixel| pixel[3] != 0);
+    let has_color = rgba.chunks_exact(4).any(|pixel| pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0);
+    if !has_alpha && !has_color {
+        return None;
+    }
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+        if !has_alpha && (pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0) {
+            pixel[3] = 255;
+        }
+        for i in 0..3 {
+            pixel[i] = pixel[i].min(pixel[3]);
+        }
+    }
+    Some(Picture {
+        width: side as u32,
+        height: side as u32,
+        rgba,
+    })
+}
+
+unsafe fn handler_icon(path: &str, index: i32, size: u32) -> Option<Picture> {
+    if path.is_empty() {
+        return None;
+    }
+    if path.starts_with('@') {
+        let mut buffer = [0u16; 1024];
+        if SHLoadIndirectString(&HSTRING::from(path), &mut buffer, None).is_ok() {
+            let resolved = text(&buffer);
+            if !resolved.is_empty() {
+                if let Some(found) = picture(&resolved, size, true) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    let mut icon = HICON::default();
+    let status = SHDefExtractIconW(&HSTRING::from(path), index, 0, Some(&mut icon), None, size);
+    if status.is_ok() && !icon.is_invalid() {
+        let result = icon_pixels(icon, size);
+        let _ = DestroyIcon(icon);
+        if result.is_some() {
+            return result;
+        }
+    }
+    if index == 0 && std::path::Path::new(path).exists() {
+        return picture(path, size, false);
+    }
+    None
+}
+
+unsafe fn data_object(paths: &[String]) -> Option<IDataObject> {
+    let mut lists: Vec<*mut ITEMIDLIST> = Vec::new();
+    for path in paths {
+        let mut list = std::ptr::null_mut();
+        if SHParseDisplayName(&HSTRING::from(path), None, &mut list, 0, None).is_ok() {
+            lists.push(list);
+        }
+    }
+    if lists.is_empty() {
+        return None;
+    }
+    let borrowed: Vec<*const ITEMIDLIST> = lists.iter().map(|list| list.cast_const()).collect();
+    let items = SHCreateShellItemArrayFromIDLists(&borrowed);
+    for list in lists {
+        CoTaskMemFree(Some(list as *const _));
+    }
+    items.ok()?.BindToHandler::<_, IDataObject>(None, &BHID_DataObject).ok()
+}
+
+pub fn open_with_apps(extension: &str, size: u32) -> Vec<OpenWithApp> {
+    let started = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let mut apps = Vec::new();
+    let mut seen = HashSet::new();
+    unsafe {
+        let query = HSTRING::from(format!(".{extension}"));
+        if let Ok(handlers) = SHAssocEnumHandlers(&query, ASSOC_FILTER_RECOMMENDED) {
+            while apps.len() < 24 {
+                let mut next = [None];
+                let mut fetched = 0;
+                if handlers.Next(&mut next, Some(&mut fetched)).is_err() || fetched == 0 {
+                    break;
+                }
+                let [Some(handler)] = next else { break };
+                let id = handler.GetName().ok().map(|raw| take_pwstr(raw)).unwrap_or_default();
+                let name = handler.GetUIName().ok().map(|raw| take_pwstr(raw)).unwrap_or_default();
+                if id.is_empty() || name.is_empty() {
+                    continue;
+                }
+                let key = (name.to_lowercase(), id.to_lowercase());
+                if !seen.insert(key) {
+                    continue;
+                }
+                let mut raw_icon = PWSTR::null();
+                let mut index = 0i32;
+                let icon = if handler.GetIconLocation(&mut raw_icon, &mut index).is_ok() {
+                    let icon_path = take_pwstr(raw_icon);
+                    handler_icon(&icon_path, index, size)
+                } else {
+                    None
+                };
+                apps.push(OpenWithApp { id, name, icon });
+            }
+        }
+    }
+    if started.is_ok() {
+        finish_thread();
+    }
+    apps
+}
+
+pub fn open_with(paths: &[String], extension: &str, app_id: &str) {
+    if paths.is_empty() || app_id.is_empty() {
+        return;
+    }
+    let paths = paths.to_vec();
+    let extension = extension.to_string();
+    let app_id = app_id.to_string();
+    on_host(move || unsafe {
+        let query = HSTRING::from(format!(".{extension}"));
+        let Ok(handlers) = SHAssocEnumHandlers(&query, ASSOC_FILTER_RECOMMENDED) else { return };
+        let mut chosen = None;
+        loop {
+            let mut next = [None];
+            let mut fetched = 0;
+            if handlers.Next(&mut next, Some(&mut fetched)).is_err() || fetched == 0 {
+                break;
+            }
+            let [Some(handler)] = next else { break };
+            let id = handler.GetName().ok().map(|raw| take_pwstr(raw)).unwrap_or_default();
+            if id.eq_ignore_ascii_case(&app_id) {
+                chosen = Some(handler);
+                break;
+            }
+        }
+        let Some(handler) = chosen else { return };
+        if let Some(data) = data_object(&paths) {
+            if handler.Invoke(&data).is_ok() || paths.len() == 1 {
+                return;
+            }
+        }
+        for path in &paths {
+            if let Some(data) = data_object(std::slice::from_ref(path)) {
+                let _ = handler.Invoke(&data);
+            }
+        }
+    });
+}
+
+pub fn choose_app(path: &str, owner: isize) {
+    if path.is_empty() {
+        return;
+    }
+    let path = path.to_string();
+    on_host(move || unsafe {
+        let file = HSTRING::from(path);
+        let info = OPENASINFO {
+            pcszFile: PCWSTR(file.as_ptr()),
+            pcszClass: PCWSTR::null(),
+            oaifInFlags: OAIF_EXEC | OAIF_HIDE_REGISTRATION,
+        };
+        let _ = SHOpenWithDialog(Some(HWND(owner as *mut _)), &info);
     });
 }
 
