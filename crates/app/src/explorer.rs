@@ -4,7 +4,9 @@ use crate::pictures::{self, Key, Pictures};
 use crate::settings::{self, Settings};
 use crate::system::{self, Drive, Picture};
 use crate::theme::{self, Themes, Tone};
-use crate::{AppWindow, DriveInfo, Fact, Item, Look, Place, Say, TabInfo, ThemeInfo, ToneInfo};
+use crate::work::{self, Change, Job, Outcome};
+use crate::{AppWindow, DriveInfo, Fact, Item, Look, Nav, Place, Say, Shortcut, TabInfo, ThemeInfo, ToneInfo};
+use slint::platform::{Key as Pressed, WindowEvent};
 use slint::{Color, ComponentHandle, Image, Model, ModelNotify, ModelRc, ModelTracker, VecModel};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -113,7 +115,15 @@ struct Explorer {
     letters: RefCell<(String, Option<Instant>)>,
     turn: Cell<u64>,
     arrived: Cell<u64>,
-    wanted: RefCell<Option<String>>,
+    wanted: RefCell<HashSet<String>>,
+    undos: RefCell<Vec<(String, Job)>>,
+    cut: RefCell<HashSet<String>>,
+    clipboard: Cell<u32>,
+    naming: RefCell<Option<String>>,
+    name_next: RefCell<Option<String>>,
+    notice: RefCell<Option<String>>,
+    watch: RefCell<Option<(u64, system::Watch)>>,
+    stale: Cell<bool>,
     dark: Cell<bool>,
     unsaved: Cell<bool>,
     spanish: bool,
@@ -188,7 +198,11 @@ impl Explorer {
         }
         match self.settings.borrow().folder_colors.get(path) {
             Some(color) => self.icon_in("folder", theme::named_tone(color)),
-            None => self.icon("folder"),
+            None => {
+                let themes = self.themes.borrow();
+                let own = themes.list[themes.position(&self.settings.borrow().theme)].folder;
+                self.icon_in("folder", own.unwrap_or_else(|| self.tone()))
+            }
         }
     }
 
@@ -265,6 +279,7 @@ impl Explorer {
     fn item(&self, entry: &Entry, marked: bool) -> Item {
         Item {
             marked,
+            faded: self.cut.borrow().contains(&entry.path),
             name: entry.name.as_str().into(),
             icon: self.file_icon(entry, self.icon_pixels()),
             modified: folder::date(entry.modified, self.spanish).into(),
@@ -280,6 +295,12 @@ impl Explorer {
     fn sidebar(&self) -> Vec<String> {
         let mut paths = vec![HOME.to_string()];
         paths.extend(self.known.iter().map(|known| known.path.clone()));
+        let pinned = self.settings.borrow().pinned.clone();
+        for path in pinned {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
         paths.push(COMPUTER.to_string());
         paths.extend(self.drives.borrow().iter().map(|drive| drive.path.clone()));
         paths
@@ -295,7 +316,7 @@ impl Explorer {
         window.set_can_forward(tab.position + 1 < tab.past.len());
         window.set_can_up(location != HOME);
         let paths = self.sidebar();
-        let first_drive = 1 + self.known.len();
+        let computer = paths.iter().position(|path| path == COMPUTER).unwrap_or(0);
         window.set_places(model(
             paths
                 .iter()
@@ -303,7 +324,9 @@ impl Explorer {
                 .map(|(i, path)| Place {
                     name: self.folder_name(path).into(),
                     icon: self.folder_icon(path),
-                    gap: i >= first_drive,
+                    section: if i >= computer { 2 } else { i32::from(i > 0) },
+                    starts: i == 1 || i == computer,
+                    pinned: i > self.known.len() && i < computer,
                 })
                 .collect(),
         ));
@@ -317,7 +340,7 @@ impl Explorer {
                 .map(|known| Place {
                     name: known.name.as_str().into(),
                     icon: self.icon(known.icon),
-                    gap: false,
+                    ..Default::default()
                 })
                 .collect(),
         ));
@@ -373,6 +396,9 @@ impl Explorer {
 
     fn load(&self, x: f32, y: f32, fresh: bool) {
         let Some(window) = self.window.upgrade() else { return };
+        if self.naming.borrow_mut().take().is_some() {
+            window.invoke_stop_renaming();
+        }
         let turn = self.turn.get() + 1;
         self.turn.set(turn);
         self.pictures.borrow_mut().forget_waiting();
@@ -382,6 +408,7 @@ impl Explorer {
         let location = self.location();
         self.show_frame();
         if virtual_place(&location) {
+            self.watch.take();
             window.set_at_home(true);
             window.set_show_quick(location == HOME);
             self.items.entries.borrow_mut().clear();
@@ -390,9 +417,11 @@ impl Explorer {
             window.invoke_enter(x, y);
             return;
         }
-        slint::Timer::single_shot(Duration::from_millis(250), move || {
-            current(|explorer| explorer.still_loading(turn));
-        });
+        if fresh {
+            slint::Timer::single_shot(Duration::from_millis(250), move || {
+                current(|explorer| explorer.still_loading(turn));
+            });
+        }
         std::thread::spawn(move || {
             let found = folder::list(&location);
             let _ = slint::invoke_from_event_loop(move || {
@@ -419,6 +448,16 @@ impl Explorer {
         }
         self.arrived.set(turn);
         window.set_at_home(false);
+        if fresh && found.is_ok() {
+            self.look_after(&self.location());
+        }
+        let same = found.as_ref().is_ok_and(|found| *found == *self.items.entries.borrow());
+        if !fresh && same && self.wanted.borrow().is_empty() && self.name_next.borrow().is_none() {
+            if let Some(notice) = self.notice.borrow_mut().take() {
+                self.tell(notice);
+            }
+            return;
+        }
         let kept = if fresh { HashSet::new() } else { self.marked_paths() };
         let error = found.as_ref().err().map(|error| match error.kind() {
             std::io::ErrorKind::PermissionDenied => self.say(
@@ -435,13 +474,20 @@ impl Explorer {
         if let Some(error) = error {
             window.set_message(error.into());
         }
-        let wanted = self.wanted.borrow_mut().take();
-        self.mark_paths(&wanted.iter().cloned().chain(kept).collect());
+        let wanted = self.wanted.take();
+        self.mark_paths(if wanted.is_empty() { &kept } else { &wanted });
         if fresh {
             window.invoke_enter(x, y);
         }
-        if let (Some(_), Some(row)) = (wanted, self.cursor()) {
+        if let (false, Some(row)) = (wanted.is_empty(), self.cursor()) {
             window.invoke_reveal(row as i32);
+        }
+        if let Some(notice) = self.notice.borrow_mut().take() {
+            self.tell(notice);
+        }
+        let next = self.name_next.borrow_mut().take();
+        if next.is_some_and(|path| self.selected().is_some_and(|entry| entry.path == path)) {
+            self.rename();
         }
     }
 
@@ -637,6 +683,10 @@ impl Explorer {
             }
         }
         window.set_facts(model(facts));
+        window.set_marked(marked.len() as i32);
+        window.set_selected_pinned(
+            !marked.is_empty() && marked.iter().all(|entry| self.settings.borrow().pinned.contains(&entry.path)),
+        );
         window.set_folder_selected(!marked.is_empty() && marked.iter().all(|entry| entry.folder));
         let settings = self.settings.borrow();
         let folder_color = entry.and_then(|entry| settings.folder_colors.get(&entry.path).cloned());
@@ -659,28 +709,33 @@ impl Explorer {
         self.dark.set(dark);
         let tone = self.tone();
         let shade = |light, share| paint(tone.shade(light, share));
+        let neutral = {
+            let themes = self.themes.borrow();
+            themes.list[themes.position(&settings.theme)].neutral
+        };
+        let calm = |light, share| paint(tone.shade(light, if neutral { 0.0 } else { share }));
         let look = window.global::<Look>();
         look.set_dark(dark);
         if dark {
-            look.set_window(shade(0.235, 0.24));
-            look.set_pane(shade(0.285, 0.26));
-            look.set_ink(shade(0.965, 0.08));
-            look.set_muted(shade(0.81, 0.26));
-            look.set_line(shade(0.38, 0.34));
-            look.set_hover(shade(0.325, 0.28));
+            look.set_window(calm(0.235, 0.24));
+            look.set_pane(calm(0.285, 0.26));
+            look.set_ink(calm(0.965, 0.08));
+            look.set_muted(calm(0.81, 0.26));
+            look.set_line(calm(0.38, 0.34));
+            look.set_hover(calm(0.325, 0.28));
             look.set_selected(shade(0.41, 0.42));
-            look.set_nav(shade(0.33, 0.28));
+            look.set_nav(calm(0.33, 0.28));
             look.set_accent(shade(0.8, 1.0));
-            look.set_menu(shade(0.325, 0.3));
+            look.set_menu(calm(0.325, 0.3));
         } else {
-            look.set_window(shade(0.945, 0.11));
+            look.set_window(calm(if neutral { 0.963 } else { 0.945 }, 0.11));
             look.set_pane(Color::from_rgb_u8(255, 255, 255));
-            look.set_ink(shade(0.27, 0.28));
-            look.set_muted(shade(0.47, 0.25));
-            look.set_line(shade(0.9, 0.15));
-            look.set_hover(shade(0.965, 0.08));
+            look.set_ink(calm(0.27, 0.28));
+            look.set_muted(calm(0.47, 0.25));
+            look.set_line(calm(0.9, 0.15));
+            look.set_hover(calm(0.965, 0.08));
             look.set_selected(shade(0.905, 0.27));
-            look.set_nav(shade(0.905, 0.17));
+            look.set_nav(calm(0.905, 0.17));
             look.set_accent(shade(0.49, 0.7));
             look.set_menu(Color::from_rgb_u8(255, 255, 255));
         }
@@ -713,7 +768,12 @@ impl Explorer {
             (0..themes.list.len())
                 .map(|i| ThemeInfo {
                     name: themes.list[i].name.as_str().into(),
-                    icon: themes.icon(i, "folder", theme::named_tone(&themes.list[i].tone), dark),
+                    icon: themes.icon(
+                        i,
+                        "folder",
+                        themes.list[i].folder.unwrap_or_else(|| theme::named_tone(&themes.list[i].tone)),
+                        dark,
+                    ),
                 })
                 .collect(),
         ));
@@ -740,12 +800,16 @@ impl Explorer {
 
     fn change(&self, action: impl FnOnce(&mut Settings)) {
         action(&mut self.settings.borrow_mut());
+        self.save_soon();
+        self.show_look();
+    }
+
+    fn save_soon(&self) {
         if !self.unsaved.replace(true) {
             slint::Timer::single_shot(Duration::from_millis(500), || {
                 current(|explorer| explorer.save());
             });
         }
-        self.show_look();
     }
 
     fn go(&self, path: &str, x: f32, y: f32) {
@@ -780,7 +844,7 @@ impl Explorer {
                 return;
             }
             if by < 0 {
-                *self.wanted.borrow_mut() = Some(tab.location().to_string());
+                *self.wanted.borrow_mut() = HashSet::from([tab.location().to_string()]);
             }
             tab.position = target as usize;
         }
@@ -790,7 +854,7 @@ impl Explorer {
     fn up(&self) {
         let location = self.location();
         if let Some(parent) = self.above(&location) {
-            *self.wanted.borrow_mut() = Some(location);
+            *self.wanted.borrow_mut() = HashSet::from([location]);
             self.go(&parent, -STEP, 0.0);
         }
     }
@@ -977,44 +1041,56 @@ impl Explorer {
                 window.invoke_reveal(row as i32);
             }
         } else {
-            *self.wanted.borrow_mut() = target.file;
+            *self.wanted.borrow_mut() = target.file.into_iter().collect();
             self.go(&target.folder, STEP, 0.0);
         }
     }
 
-    fn shortcuts(&self) -> Vec<Fact> {
+    fn shortcuts(&self) -> Vec<Shortcut> {
         [
-            ("New tab", "Pestaña nueva", "Ctrl+T"),
-            ("Address bar", "Barra de direcciones", "Ctrl+L, F4"),
-            ("Close tab", "Cerrar pestaña", "Ctrl+W"),
-            ("Filter this folder", "Filtrar esta carpeta", "Ctrl+F, F3"),
-            ("Reopen closed tab", "Reabrir pestaña cerrada", "Ctrl+Shift+T"),
-            ("Jump to a name", "Saltar a un nombre", "A - Z"),
-            ("Next tab", "Pestaña siguiente", "Ctrl+Tab"),
-            ("Refresh", "Actualizar", "F5"),
-            ("Go to tab 1 to 9", "Ir a la pestaña 1 a 9", "Ctrl+1 - 9"),
-            ("Select all", "Seleccionar todo", "Ctrl+A"),
+            ("Copy", "Copiar", "Ctrl C"),
+            ("New tab", "Pestaña nueva", "Ctrl T"),
+            ("Cut", "Cortar", "Ctrl X"),
+            ("Close tab", "Cerrar pestaña", "Ctrl W"),
+            ("Paste", "Pegar", "Ctrl V"),
+            ("Reopen closed tab", "Reabrir pestaña", "Ctrl Shift T"),
+            ("Undo", "Deshacer", "Ctrl Z"),
+            ("Next tab", "Pestaña siguiente", "Ctrl Tab"),
+            ("Rename", "Cambiar nombre", "F2"),
+            ("Go to a tab", "Ir a una pestaña", "Ctrl 1 - 9"),
+            ("Delete", "Eliminar", "Del"),
             ("Open", "Abrir", "Enter"),
-            ("Add or remove one", "Agregar o quitar uno", "Ctrl+Click"),
-            ("Open in new tab", "Abrir en otra pestaña", "Ctrl+Enter"),
-            ("Select up to", "Seleccionar hasta", "Shift+Click"),
-            ("Back", "Atrás", "Alt+←"),
-            ("Extend the selection", "Ampliar la selección", "Shift+↑↓"),
-            ("Forward", "Adelante", "Alt+→"),
-            ("Copy path", "Copiar ruta", "Ctrl+Shift+C"),
-            ("Up one level", "Subir un nivel", "Alt+↑"),
-            ("Details", "Detalles", "Alt+Enter"),
-            ("Icon size", "Tamaño de iconos", "Ctrl+ + / -"),
-            ("This list", "Esta lista", "F1"),
+            ("Delete for good", "Eliminar para siempre", "Shift Del"),
+            ("Open in new tab", "Abrir en otra pestaña", "Ctrl Enter"),
+            ("New folder", "Nueva carpeta", "Ctrl Shift N"),
+            ("Back and forward", "Atrás y adelante", "Alt ← | →"),
+            ("Select all", "Seleccionar todo", "Ctrl A"),
+            ("Up one level", "Subir un nivel", "Alt ↑"),
+            ("Add or remove one", "Agregar o quitar uno", "Ctrl click"),
+            ("Address bar", "Barra de direcciones", "Ctrl L | F4"),
+            ("Select up to", "Seleccionar hasta", "Shift click"),
+            ("Filter this folder", "Filtrar esta carpeta", "Ctrl F | F3"),
+            ("Extend the selection", "Ampliar la selección", "Shift ↑ | ↓"),
+            ("Move around the window", "Moverte por la ventana", "Tab"),
+            ("Copy path", "Copiar ruta", "Ctrl Shift C"),
+            ("Icon size", "Tamaño de iconos", "Ctrl + | −"),
+            ("Properties", "Propiedades", "Alt Enter"),
+            ("Details panel", "Panel de detalles", "Alt P"),
+            ("Jump to a name", "Saltar a un nombre", "A - Z"),
+            ("Refresh", "Actualizar", "F5"),
         ]
         .into_iter()
-        .map(|(english, spanish, keys)| Fact {
+        .map(|(english, spanish, keys)| Shortcut {
             name: self.say(english, spanish).into(),
-            value: if self.spanish {
-                keys.replace("Shift", "Mayús").replace("Click", "clic").into()
-            } else {
-                keys.into()
-            },
+            keys: model(
+                keys.split(' ')
+                    .map(|key| match (key, self.spanish) {
+                        ("Shift", true) => "Mayús".into(),
+                        ("Del", true) => "Supr".into(),
+                        _ => key.into(),
+                    })
+                    .collect(),
+            ),
         })
         .collect()
     }
@@ -1026,6 +1102,339 @@ impl Explorer {
         }
     }
 
+    fn owner(&self) -> isize {
+        use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let owner = Cell::new(0);
+        self.native(|window| {
+            if let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|handle| handle.as_raw()) {
+                owner.set(handle.hwnd.get());
+            }
+        });
+        owner.get()
+    }
+
+    fn run(&self, job: Job, undoing: bool) {
+        let owner = self.owner();
+        std::thread::spawn(move || {
+            let occupied = job.occupied();
+            let outcome = system::perform(&job, owner);
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| explorer.done(job, occupied, outcome, undoing));
+            });
+        });
+    }
+
+    fn done(&self, job: Job, occupied: HashSet<String>, outcome: Outcome, undoing: bool) {
+        let changes = job.own_changes(outcome.changes);
+        if !undoing {
+            if let Some(undo) = job.undo(&changes, &occupied) {
+                let mut undos = self.undos.borrow_mut();
+                undos.push((self.undo_label(&job), undo));
+                if undos.len() > 50 {
+                    undos.remove(0);
+                }
+            }
+        }
+        self.show_undo();
+        self.follow(&job, &changes);
+        let here = self.location();
+        *self.wanted.borrow_mut() = changes
+            .iter()
+            .filter(|change| folder::parent(&change.to).is_some_and(|parent| parent.eq_ignore_ascii_case(&here)))
+            .map(|change| change.to.clone())
+            .collect();
+        if let (Job::Create { .. }, Some(change), false) = (&job, changes.first(), undoing) {
+            *self.name_next.borrow_mut() = Some(change.to.clone());
+        }
+        if matches!(job, Job::Move { .. }) && !undoing && !changes.is_empty() {
+            self.set_cut(HashSet::new());
+            system::clear_files(self.owner());
+        }
+        *self.notice.borrow_mut() = self.report(&job, &changes, outcome.stopped, outcome.error, undoing);
+        self.show_clipboard();
+        self.refresh();
+    }
+
+    fn follow(&self, job: &Job, changes: &[Change]) {
+        if !matches!(job, Job::Move { .. } | Job::Rename { .. } | Job::Return(_)) {
+            return;
+        }
+        let mut settings = self.settings.borrow_mut();
+        let mut changed = false;
+        for change in changes {
+            let (from, to) = (&change.from, &change.to);
+            if let Some(color) = settings.folder_colors.remove(from) {
+                settings.folder_colors.insert(to.clone(), color);
+                changed = true;
+            }
+            for pinned in settings.pinned.iter_mut().filter(|pinned| *pinned == from) {
+                *pinned = to.clone();
+                changed = true;
+            }
+        }
+        drop(settings);
+        if changed {
+            self.save_soon();
+        }
+    }
+
+    fn undo_label(&self, job: &Job) -> String {
+        match job {
+            Job::Copy { .. } => self.say("Undo copy", "Deshacer copia"),
+            Job::Move { .. } => self.say("Undo move", "Deshacer mover"),
+            Job::Rename { .. } => self.say("Undo rename", "Deshacer cambio de nombre"),
+            Job::Create { .. } => self.say("Undo new folder", "Deshacer carpeta nueva"),
+            _ => self.say("Undo delete", "Deshacer borrado"),
+        }
+    }
+
+    fn report(
+        &self,
+        job: &Job,
+        changes: &[Change],
+        stopped: bool,
+        error: Option<String>,
+        undoing: bool,
+    ) -> Option<String> {
+        if let Some(error) = error {
+            let start = if undoing {
+                self.say("It could not be undone", "No se pudo deshacer")
+            } else {
+                self.say("It could not be completed", "No se pudo completar")
+            };
+            return Some(format!("{start}. {error}").trim().to_string());
+        }
+        if undoing {
+            return (!changes.is_empty()).then(|| self.say("Undone", "Deshecho"));
+        }
+        if stopped && changes.is_empty() {
+            return Some(self.say("Cancelled", "Cancelado"));
+        }
+        let count = changes.len();
+        let things = match (count, self.spanish) {
+            (0, _) => return None,
+            (1, true) => "1 elemento".to_string(),
+            (1, false) => "1 item".to_string(),
+            (_, true) => format!("{count} elementos"),
+            (_, false) => format!("{count} items"),
+        };
+        let (english, spanish) = match job {
+            Job::Copy { .. } => ("copied", "copiado"),
+            Job::Move { .. } => ("moved", "movido"),
+            Job::Delete { forever: true, .. } => ("deleted for good", "borrado para siempre"),
+            Job::Delete { .. } if changes.iter().any(|change| change.trace.is_empty()) => ("deleted", "borrado"),
+            Job::Delete { .. } => ("deleted. Ctrl+Z to undo", "borrado. Ctrl+Z para deshacer"),
+            _ => return None,
+        };
+        let spanish = if count == 1 {
+            spanish.to_string()
+        } else {
+            spanish.replacen("ado", "ados", 1).replacen("ido", "idos", 1)
+        };
+        Some(format!("{things} {}", self.say(english, &spanish)))
+    }
+
+    fn tell(&self, text: String) {
+        if let Some(window) = self.window.upgrade() {
+            window.set_status(text.into());
+        }
+    }
+
+    fn show_undo(&self) {
+        let Some(window) = self.window.upgrade() else { return };
+        let undos = self.undos.borrow();
+        window.set_can_undo(!undos.is_empty());
+        let label = undos.last().map_or_else(|| self.say("Undo", "Deshacer"), |(label, _)| label.clone());
+        window.set_undo_name(label.into());
+    }
+
+    fn show_clipboard(&self) {
+        if system::clipboard_turn() != self.clipboard.get() {
+            self.set_cut(HashSet::new());
+        }
+        if let Some(window) = self.window.upgrade() {
+            window.set_can_paste(system::has_files());
+        }
+    }
+
+    fn set_cut(&self, paths: HashSet<String>) {
+        let before = self.cut.replace(paths);
+        let after = self.cut.borrow().clone();
+        if before == after {
+            return;
+        }
+        let rows: Vec<usize> = (0..self.items.order.borrow().len())
+            .filter(|row| {
+                self.items
+                    .entry(*row)
+                    .is_some_and(|entry| before.contains(&entry.path) != after.contains(&entry.path))
+            })
+            .collect();
+        for row in rows {
+            self.items.notify.row_changed(row);
+        }
+    }
+
+    fn marked_list(&self) -> Vec<String> {
+        self.items.marked_entries().into_iter().map(|entry| entry.path).collect()
+    }
+
+    fn grab(&self, cut: bool) {
+        let paths = self.marked_list();
+        if paths.is_empty() {
+            return;
+        }
+        if !system::put_files(&paths, cut, self.owner()) {
+            return self.tell(self.say("The clipboard is busy", "El portapapeles está ocupado"));
+        }
+        self.clipboard.set(system::clipboard_turn());
+        let count = paths.len();
+        self.set_cut(if cut { paths.into_iter().collect() } else { HashSet::new() });
+        self.show_clipboard();
+        self.tell(if cut {
+            self.say(&format!("{count} ready to move"), &format!("{count} para mover"))
+        } else {
+            self.say(&format!("{count} ready to copy"), &format!("{count} para copiar"))
+        });
+    }
+
+    fn paste(&self) {
+        let here = self.location();
+        if virtual_place(&here) {
+            return;
+        }
+        let Some((paths, cut)) = system::get_files(self.owner()) else { return };
+        if work::inside_itself(&paths, &here) {
+            return self.tell(self.say(
+                "A folder cannot go inside itself",
+                "Una carpeta no puede ir dentro de sí misma",
+            ));
+        }
+        let same = |path: &String| folder::parent(path).is_some_and(|parent| parent.eq_ignore_ascii_case(&here));
+        if cut && paths.iter().all(same) {
+            self.set_cut(HashSet::new());
+            system::clear_files(self.owner());
+            return self.show_clipboard();
+        }
+        let job = if cut {
+            Job::Move { paths, to: here }
+        } else {
+            Job::Copy { paths, to: here }
+        };
+        self.run(job, false);
+    }
+
+    fn delete(&self, forever: bool) {
+        let paths = self.marked_list();
+        if !paths.is_empty() {
+            self.run(Job::Delete { paths, forever }, false);
+        }
+    }
+
+    fn undo(&self) {
+        let last = self.undos.borrow_mut().pop();
+        self.show_undo();
+        if let Some((_, job)) = last {
+            self.run(job, true);
+        }
+    }
+
+    fn new_folder(&self) {
+        let folder = self.location();
+        if virtual_place(&folder) {
+            return;
+        }
+        let name = work::free_name(&folder, &self.say("New folder", "Nueva carpeta"));
+        self.run(Job::Create { folder, name }, false);
+    }
+
+    fn rename(&self) {
+        let Some(window) = self.window.upgrade() else { return };
+        let marked = self.items.marked_entries();
+        let ([entry], Some(row)) = (marked.as_slice(), self.cursor()) else { return };
+        *self.naming.borrow_mut() = Some(entry.path.clone());
+        window.set_rename_wrong(false);
+        window.set_rename_start(entry.name.as_str().into());
+        window.set_rename_end(work::stem_length(&entry.name, entry.folder) as i32);
+        window.invoke_reveal(row as i32);
+        window.set_renaming(row as i32);
+    }
+
+    fn renamed(&self, text: &str) {
+        let Some(window) = self.window.upgrade() else { return };
+        let Some(path) = self.naming.borrow_mut().take() else { return };
+        let name = text.trim();
+        if name.is_empty() || name == work::name_of(&path) {
+            return window.invoke_stop_renaming();
+        }
+        if !work::valid_name(name) {
+            *self.naming.borrow_mut() = Some(path);
+            window.set_rename_wrong(true);
+            return self.tell(self.say(
+                "A name cannot have \\ / : * ? \" < > | or end with a dot",
+                "Un nombre no puede llevar \\ / : * ? \" < > | ni terminar en punto",
+            ));
+        }
+        window.invoke_stop_renaming();
+        self.run(
+            Job::Rename {
+                path,
+                name: name.to_string(),
+            },
+            false,
+        );
+    }
+
+    fn pin(&self) {
+        let marked: Vec<Entry> = self.items.marked_entries().into_iter().filter(|entry| entry.folder).collect();
+        self.change(|settings| {
+            let all = marked.iter().all(|entry| settings.pinned.contains(&entry.path));
+            for entry in marked {
+                settings.pinned.retain(|path| *path != entry.path);
+                if !all {
+                    settings.pinned.push(entry.path);
+                }
+            }
+        });
+    }
+
+    fn unpin(&self, row: usize) {
+        if let Some(path) = self.sidebar().get(row) {
+            self.change(|settings| settings.pinned.retain(|pinned| pinned != path));
+        }
+    }
+
+    fn look_after(&self, location: &str) {
+        let turn = self.turn.get();
+        let watch = system::watch(location, move || {
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| explorer.folder_changed());
+            });
+        });
+        self.watch.replace(watch.map(|watch| (turn, watch)));
+    }
+
+    fn folder_changed(&self) {
+        if self.stale.replace(true) {
+            return;
+        }
+        let pause = if self.items.entries.borrow().len() > 3000 { 1500 } else { 350 };
+        slint::Timer::single_shot(Duration::from_millis(pause), || {
+            current(|explorer| explorer.catch_up());
+        });
+    }
+
+    fn catch_up(&self) {
+        self.stale.set(false);
+        if virtual_place(&self.location()) {
+            return;
+        }
+        if self.naming.borrow().is_some() {
+            return self.folder_changed();
+        }
+        self.load(0.0, 0.0, false);
+    }
+
     fn show_system(&self) {
         let Some(window) = self.window.upgrade() else { return };
         let look = window.global::<Look>();
@@ -1035,6 +1444,7 @@ impl Explorer {
 
     fn awake(&self) {
         self.show_system();
+        self.show_clipboard();
         std::thread::spawn(|| {
             let drives = system::drives();
             let _ = slint::invoke_from_event_loop(move || {
@@ -1159,6 +1569,14 @@ pub fn run() -> Result<(), slint::PlatformError> {
         turn: Cell::new(0),
         arrived: Cell::new(0),
         wanted: RefCell::default(),
+        undos: RefCell::default(),
+        cut: RefCell::default(),
+        clipboard: Cell::new(system::clipboard_turn()),
+        naming: RefCell::default(),
+        name_next: RefCell::default(),
+        notice: RefCell::default(),
+        watch: RefCell::default(),
+        stale: Cell::new(false),
         dark: Cell::new(false),
         unsaved: Cell::new(false),
         spanish,
@@ -1168,6 +1586,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
     connect(&window);
     window.set_shortcuts(model(explorer.shortcuts()));
     explorer.show_system();
+    explorer.show_undo();
+    explorer.show_clipboard();
     explorer.show_look();
     explorer.load(0.0, 0.0, true);
     window.show()?;
@@ -1254,7 +1674,42 @@ fn connect(window: &AppWindow) {
     window.on_typed(|text| with(|e| e.typed(&text)));
     window.on_visit(|i| with(|e| e.visit(i as usize)));
     window.on_visit_quick(|i| with(|e| e.visit(i as usize + 1)));
-    window.on_visit_drive(|i| with(|e| e.visit(i as usize + 2 + e.known.len())));
+    window.on_visit_drive(|i| {
+        with(|e| {
+            let path = e.drives.borrow().get(i as usize).map(|drive| drive.path.clone());
+            if let Some(path) = path {
+                e.go(&path, 0.0, STEP);
+            }
+        })
+    });
+    window.on_new_folder(|| with(|e| e.new_folder()));
+    window.on_cut(|| with(|e| e.grab(true)));
+    window.on_copy(|| with(|e| e.grab(false)));
+    window.on_paste(|| with(|e| e.paste()));
+    window.on_delete(|forever| with(|e| e.delete(forever)));
+    window.on_rename(|| with(|e| e.rename()));
+    window.on_renamed(|text| with(|e| e.renamed(&text)));
+    window.on_undo(|| with(|e| e.undo()));
+    window.on_pin(|| with(|e| e.pin()));
+    window.on_unpin(|i| with(|e| e.unpin(i as usize)));
+    window.on_properties(|| {
+        with(|e| {
+            let path = e.selected().map_or_else(|| e.location(), |entry| entry.path);
+            if !virtual_place(&path) {
+                system::properties(&path, e.owner());
+            }
+        })
+    });
+    window.global::<Nav>().on_move(|forward| {
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            with(|e| {
+                let Some(window) = e.window.upgrade() else { return };
+                let key = if forward { Pressed::Tab } else { Pressed::Backtab };
+                window.window().dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+                window.window().dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+            })
+        });
+    });
     window.on_crumb(|i| {
         with(|e| {
             if let Some(path) = e.trail().get(i as usize) {

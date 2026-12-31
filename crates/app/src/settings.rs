@@ -14,6 +14,7 @@ pub struct Settings {
     pub descending: bool,
     pub details: bool,
     pub folder_colors: BTreeMap<String, String>,
+    pub pinned: Vec<String>,
 }
 
 impl Default for Settings {
@@ -28,6 +29,7 @@ impl Default for Settings {
             descending: false,
             details: true,
             folder_colors: BTreeMap::new(),
+            pinned: Vec::new(),
         }
     }
 }

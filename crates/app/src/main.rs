@@ -7,6 +7,7 @@ mod pictures;
 mod settings;
 mod system;
 mod theme;
+mod work;
 
 use slint::winit_030::winit::window::WindowAttributes;
 

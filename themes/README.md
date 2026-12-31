@@ -5,6 +5,7 @@ A theme is a single `.lynkotheme` file: icons plus an accent color. It is plain 
 | Theme | File | Color |
 | --- | --- | --- |
 | Relief (default) | `relief.lynkotheme` | Forest |
+| Classic | `classic.lynkotheme` | Sky, with a neutral window and yellow folders |
 | Flat | `flat.lynkotheme` | Sky |
 | Line | `line.lynkotheme` | Graphite |
 | Sticker | `sticker.lynkotheme` | Mango |
@@ -24,6 +25,8 @@ A theme is a single `.lynkotheme` file: icons plus an accent color. It is plain 
 ```
 
 - `color`: accent color applied to the window when the theme is chosen. The user can change it afterwards.
+- `folder`: optional. Color of the folders when it should not follow `color`. Folders given their own color still change.
+- `neutral`: optional. When `true` the window stays white and gray, and `color` is only used for the selection, buttons and bars.
 - `tint`: which colors inside the icons follow the accent color. Lynko replaces them when the user picks another color, or gives a folder its own. Any other color in an icon stays as drawn.
 - `icons`: SVG drawings on a 48 by 48 grid. Every icon is optional. A missing one is taken from Relief.
 
@@ -33,6 +36,7 @@ A theme is a single `.lynkotheme` file: icons plus an accent color. It is plain 
 | --- | --- |
 | `front` | Main surface |
 | `back` | Darker surface behind it |
+| `side` | Slightly darker surface, for the back of a folder |
 | `highlight` | Lighter surface |
 | `glyph` | Dark detail on top of the main surface |
 | `outline` | Contour, switches to a light tone in dark mode |

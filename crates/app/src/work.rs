@@ -1,0 +1,222 @@
+use std::collections::HashSet;
+use std::path::Path;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    pub from: String,
+    pub to: String,
+    pub trace: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Job {
+    Copy { paths: Vec<String>, to: String },
+    Move { paths: Vec<String>, to: String },
+    Delete { paths: Vec<String>, forever: bool },
+    Rename { path: String, name: String },
+    Create { folder: String, name: String },
+    Return(Vec<Change>),
+    Restore(Vec<Change>),
+}
+
+#[derive(Debug, Default)]
+pub struct Outcome {
+    pub changes: Vec<Change>,
+    pub stopped: bool,
+    pub error: Option<String>,
+}
+
+pub fn name_of(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+pub fn join(folder: &str, name: &str) -> String {
+    Path::new(folder).join(name).to_string_lossy().into_owned()
+}
+
+fn key(path: &str) -> String {
+    path.trim_end_matches(['\\', '/']).to_lowercase()
+}
+
+impl Job {
+    fn targets(&self) -> Vec<String> {
+        match self {
+            Job::Copy { paths, to } | Job::Move { paths, to } => {
+                paths.iter().map(|path| join(to, &name_of(path))).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn sources(&self) -> Option<HashSet<String>> {
+        match self {
+            Job::Copy { paths, .. } | Job::Move { paths, .. } | Job::Delete { paths, .. } => {
+                Some(paths.iter().map(|path| key(path)).collect())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn occupied(&self) -> HashSet<String> {
+        self.targets()
+            .into_iter()
+            .filter(|path| std::fs::symlink_metadata(path).is_ok())
+            .map(|path| key(&path))
+            .collect()
+    }
+
+    pub fn own_changes(&self, changes: Vec<Change>) -> Vec<Change> {
+        match self.sources() {
+            Some(sources) => changes
+                .into_iter()
+                .filter(|change| sources.contains(&key(&change.from)))
+                .collect(),
+            None => changes,
+        }
+    }
+
+    pub fn undo(&self, changes: &[Change], occupied: &HashSet<String>) -> Option<Job> {
+        let clean: Vec<Change> = changes
+            .iter()
+            .filter(|change| !occupied.contains(&key(&change.to)))
+            .cloned()
+            .collect();
+        if clean.is_empty() {
+            return None;
+        }
+        match self {
+            Job::Copy { .. } | Job::Create { .. } => Some(Job::Delete {
+                paths: clean.into_iter().map(|change| change.to).collect(),
+                forever: false,
+            }),
+            Job::Move { .. } | Job::Rename { .. } => Some(Job::Return(clean)),
+            Job::Delete { forever: false, .. } => {
+                let kept: Vec<Change> =
+                    clean.into_iter().filter(|change| !change.trace.is_empty()).collect();
+                (!kept.is_empty()).then_some(Job::Restore(kept))
+            }
+            _ => None,
+        }
+    }
+}
+
+pub fn free_name(folder: &str, wanted: &str) -> String {
+    let taken = |name: &str| std::fs::symlink_metadata(Path::new(folder).join(name)).is_ok();
+    if !taken(wanted) {
+        return wanted.to_string();
+    }
+    (2..)
+        .map(|number| format!("{wanted} ({number})"))
+        .find(|name| !taken(name))
+        .unwrap_or_default()
+}
+
+pub fn valid_name(name: &str) -> bool {
+    let reserved = [
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
+    let stem = name.split('.').next().unwrap_or_default().trim().to_lowercase();
+    !name.trim().is_empty()
+        && !name.ends_with(['.', ' '])
+        && !name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+        && !name.chars().any(char::is_control)
+        && !reserved.contains(&stem.as_str())
+}
+
+pub fn stem_length(name: &str, folder: bool) -> usize {
+    if folder {
+        return name.len();
+    }
+    name.rfind('.').filter(|dot| *dot > 0).unwrap_or(name.len())
+}
+
+pub fn inside_itself(paths: &[String], to: &str) -> bool {
+    let target = key(to);
+    paths.iter().any(|path| {
+        let source = key(path);
+        target == source || target.starts_with(&format!("{source}\\")) || target.starts_with(&format!("{source}/"))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn change(from: &str, to: &str, trace: &[u8]) -> Change {
+        Change {
+            from: from.to_string(),
+            to: to.to_string(),
+            trace: trace.to_vec(),
+        }
+    }
+
+    #[test]
+    fn undo_never_touches_what_was_already_there() {
+        let job = Job::Copy {
+            paths: vec!["/a/new".into(), "/a/old".into()],
+            to: "/b".into(),
+        };
+        let changes = [change("/a/new", "/b/new", &[]), change("/a/old", "/b/old", &[])];
+        let occupied = HashSet::from(["/b/old".to_string()]);
+        assert_eq!(
+            job.undo(&changes, &occupied),
+            Some(Job::Delete {
+                paths: vec!["/b/new".into()],
+                forever: false
+            })
+        );
+        let occupied = HashSet::from(["/b/old".to_string(), "/b/new".to_string()]);
+        assert_eq!(job.undo(&changes, &occupied), None);
+    }
+
+    #[test]
+    fn deleted_forever_has_no_undo() {
+        let job = Job::Delete {
+            paths: vec!["/a".into()],
+            forever: true,
+        };
+        assert_eq!(job.undo(&[change("/a", "", &[1])], &HashSet::new()), None);
+        let job = Job::Delete {
+            paths: vec!["/a".into()],
+            forever: false,
+        };
+        assert_eq!(job.undo(&[change("/a", "", &[])], &HashSet::new()), None);
+        assert!(job.undo(&[change("/a", "", &[1])], &HashSet::new()).is_some());
+    }
+
+    #[test]
+    fn keeps_only_what_was_asked_for() {
+        let job = Job::Copy {
+            paths: vec!["C:\\Fotos".into()],
+            to: "D:\\".into(),
+        };
+        let changes = vec![
+            change("c:\\fotos\\1.jpg", "D:\\Fotos\\1.jpg", &[]),
+            change("C:\\Fotos", "D:\\Fotos", &[]),
+        ];
+        assert_eq!(job.own_changes(changes).len(), 1);
+    }
+
+    #[test]
+    fn checks_names() {
+        assert!(valid_name("Notas 2027.txt") && valid_name(".gitignore"));
+        for name in ["", " ", "a/b", "a:b", "CON", "nul.txt", "x.", "a?"] {
+            assert!(!valid_name(name), "{name}");
+        }
+        assert_eq!(stem_length("foto.final.jpg", false), 10);
+        assert_eq!(stem_length(".gitignore", false), 10);
+        assert_eq!(stem_length("v1.2", true), 4);
+    }
+
+    #[test]
+    fn a_folder_cannot_go_inside_itself() {
+        let paths = ["C:\\Fotos".to_string()];
+        assert!(inside_itself(&paths, "c:\\fotos\\viaje"));
+        assert!(inside_itself(&paths, "C:\\Fotos"));
+        assert!(!inside_itself(&paths, "C:\\Fotos 2"));
+    }
+}

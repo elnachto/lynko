@@ -1,7 +1,9 @@
 #[cfg(windows)]
+mod files;
+#[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::*;
+pub use {files::*, windows::*};
 
 #[cfg(not(windows))]
 mod other;

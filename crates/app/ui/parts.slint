@@ -1,4 +1,4 @@
-import { Look, Say, Shape } from "look.slint";
+import { Look, Nav, Say, Shape } from "look.slint";
 
 export struct TabInfo { id: int, name: string, icon: image, active: bool, fresh: bool, closing: bool }
 
@@ -12,7 +12,23 @@ export component Glyph inherits Path {
     stroke-width: 1.6px * (side / 20px);
 }
 
+export component Reach inherits FocusScope {
+    in property <length> radius: 8px;
+    callback chosen;
+    focus-on-click: false;
+    key-pressed(event) => {
+        if (event.text == Key.Return || event.text == " ") { root.chosen(); return accept; }
+        return reject;
+    }
+    Rectangle {
+        border-radius: root.radius;
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: Look.accent;
+    }
+}
+
 export component Tool inherits Rectangle {
+    in property <bool> stops: true;
     in property <string> shape;
     in property <string> text;
     in property <string> label: text;
@@ -41,6 +57,7 @@ export component Tool inherits Rectangle {
         if root.menu: VerticalLayout { alignment: center; Glyph { side: 13px; commands: "M6 8l4 4 4-4"; } }
     }
     touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+    if root.stops: Reach { enabled: root.enabled; chosen => { root.clicked(); } }
 }
 
 export component Choice inherits Rectangle {
@@ -49,10 +66,14 @@ export component Choice inherits Rectangle {
     in property <string> key;
     in property <bool> checked;
     in property <bool> checkable;
+    in property <bool> enabled: true;
+    in property <bool> first;
+    in property <bool> by-key;
     callback clicked;
+    opacity: enabled ? 1 : 0.4;
     height: 33px * Look.scale;
     border-radius: 7px;
-    background: touch.has-hover ? Look.hover : transparent;
+    background: (touch.has-hover && root.enabled) || reach.has-focus ? Look.hover : transparent;
     accessible-role: button;
     accessible-label: text;
     accessible-action-default => { root.clicked(); }
@@ -60,7 +81,19 @@ export component Choice inherits Rectangle {
     if shape != "": Glyph { x: root.checkable ? 40px : 12px; side: 18px; commands: root.shape; }
     Text { x: (root.checkable ? 40px : 12px) + (root.shape != "" ? 30px : 0px); text: root.text; color: Look.ink; }
     Text { x: parent.width - self.width - 12px; text: root.key; color: Look.muted; font-size: Look.small; }
-    touch := TouchArea { clicked => { root.clicked(); } }
+    touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+    reach := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") { root.clicked(); return accept; }
+            if (event.text == Key.DownArrow) { Nav.move(true); return accept; }
+            if (event.text == Key.UpArrow) { Nav.move(false); return accept; }
+            return reject;
+        }
+    }
+    init => { if (root.first && root.by-key) { reach.focus(); } }
+    changed by-key => { if (root.first && root.by-key) { reach.focus(); } }
 }
 
 export component Swatch inherits Rectangle {
@@ -90,6 +123,7 @@ export component Swatch inherits Rectangle {
         }
     }
     TouchArea { clicked => { root.clicked(); } }
+    Reach { radius: root.side / 2; chosen => { root.clicked(); } }
 }
 
 export component Segment inherits Rectangle {
@@ -124,6 +158,7 @@ export component Segment inherits Rectangle {
             Text { text: text; color: Look.ink; font-size: Look.small; font-weight: 600; vertical-alignment: center; }
         }
         TouchArea { clicked => { root.picked(i); } }
+        Reach { chosen => { root.picked(i); } }
     }
 }
 
@@ -191,6 +226,75 @@ export component TabView inherits Rectangle {
         }
         Image { x: 12px; width: 17px; height: 17px; source: root.info.icon; }
         Text { x: 38px; width: parent.width - 72px; text: root.info.name; color: Look.ink; font-weight: 600; overflow: elide; }
-        Tool { x: parent.width - 31px; width: 25px; height: 25px; side: 13px; shape: Shape.close; label: Say.t("Close tab", "Cerrar pestaña"); clicked => { root.closed(); } }
+        Tool { x: parent.width - 31px; width: 25px; height: 25px; side: 13px; shape: Shape.close; stops: false; label: Say.t("Close tab", "Cerrar pestaña"); clicked => { root.closed(); } }
+        Reach { enabled: !root.closing; chosen => { root.picked(); } }
+    }
+}
+
+export component Keys inherits HorizontalLayout {
+    in property <[string]> parts;
+    spacing: 4px;
+    alignment: end;
+    for part in root.parts: VerticalLayout {
+        alignment: center;
+        if part == "|": Text { text: Say.t("or", "o"); color: Look.muted; font-size: Look.small; }
+        if part == "-": Text { text: "-"; color: Look.muted; font-size: Look.small; }
+        if part != "|" && part != "-": Rectangle {
+            height: 23px * Look.scale;
+            width: max(23px * Look.scale, cap.preferred-width);
+            Rectangle { y: 2px; height: parent.height - 1px; border-radius: 5px; background: Look.line; }
+            Rectangle {
+                y: 0px;
+                height: parent.height - 1px;
+                border-radius: 5px;
+                border-width: 1px;
+                border-color: Look.line;
+                background: Look.menu;
+            }
+            cap := HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                alignment: center;
+                if part == "click": VerticalLayout { alignment: center; Glyph { side: 15px; commands: Shape.mouse; } }
+                if part != "click": Text { text: part; color: Look.ink; font-size: Look.small; font-weight: 600; vertical-alignment: center; }
+            }
+        }
+    }
+}
+
+export component NameBox inherits Rectangle {
+    in property <string> start;
+    in property <int> end;
+    in property <bool> wrong;
+    in property <bool> centered;
+    callback done(string);
+    callback cancel;
+    property <bool> finished;
+    border-radius: 5px;
+    border-width: 2px;
+    border-color: wrong ? #d13b3b : Look.accent;
+    background: Look.pane;
+    input := TextInput {
+        x: 7px;
+        width: parent.width - 14px;
+        height: 100%;
+        vertical-alignment: center;
+        horizontal-alignment: root.centered ? center : left;
+        single-line: true;
+        color: Look.ink;
+        selection-background-color: Look.accent;
+        selection-foreground-color: Look.pane;
+        accessible-label: Say.t("New name", "Nuevo nombre");
+        accepted => { root.done(self.text); }
+        key-pressed(event) => {
+            if (event.text == Key.Escape) { root.finished = true; root.cancel(); return accept; }
+            return reject;
+        }
+        changed has-focus => { if (!self.has-focus && !root.finished) { root.finished = true; root.done(self.text); } }
+    }
+    init => {
+        input.text = root.start;
+        input.focus();
+        input.set-selection-offsets(0, root.end);
     }
 }

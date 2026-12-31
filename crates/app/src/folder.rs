@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub name: String,
     pub path: String,

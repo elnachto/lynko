@@ -6,8 +6,9 @@ use std::path::PathBuf;
 
 pub const MAX_SIZE: u64 = 2 * 1024 * 1024;
 
-const BUILT_IN: [(&str, &str, &str); 5] = [
+const BUILT_IN: [(&str, &str, &str); 6] = [
     ("relief", "Relieve", include_str!("../../../themes/relief.lynkotheme")),
+    ("classic", "Clásico", include_str!("../../../themes/classic.lynkotheme")),
     ("flat", "Plano", include_str!("../../../themes/flat.lynkotheme")),
     ("line", "Línea", include_str!("../../../themes/line.lynkotheme")),
     ("sticker", "Sticker", include_str!("../../../themes/sticker.lynkotheme")),
@@ -74,6 +75,7 @@ impl Tone {
     fn role(self, role: &str, dark: bool) -> [u8; 3] {
         match role {
             "front" => self.shade(self.light, 1.0),
+            "side" => self.shade(self.light - 0.12, 0.92),
             "back" => self.shade(self.light - 0.22, 0.72),
             "highlight" => self.shade(self.light + 0.13, 0.5),
             "glyph" => self.shade(0.36, 0.55),
@@ -93,6 +95,10 @@ struct Document {
     name: String,
     color: String,
     #[serde(default)]
+    folder: Option<String>,
+    #[serde(default)]
+    neutral: bool,
+    #[serde(default)]
     tint: HashMap<String, String>,
     icons: HashMap<String, String>,
 }
@@ -101,6 +107,8 @@ pub struct Theme {
     pub id: String,
     pub name: String,
     pub tone: String,
+    pub folder: Option<Tone>,
+    pub neutral: bool,
     tint: HashMap<String, String>,
     icons: HashMap<String, String>,
 }
@@ -121,6 +129,8 @@ impl Theme {
             id: id.to_string(),
             name: document.name.chars().take(24).collect(),
             tone: nearest(&document.color),
+            folder: document.folder.map(|color| named_tone(&nearest(&color))),
+            neutral: document.neutral,
             tint: document.tint,
             icons,
         })
@@ -253,9 +263,10 @@ mod tests {
     #[test]
     fn built_in_themes_load_and_follow_the_color() {
         let themes = Themes::load(None, false);
-        assert_eq!(themes.list.len(), 5);
+        assert_eq!(themes.list.len(), 6);
+        assert!(themes.list[1].neutral && themes.list[1].folder == Some(named_tone("sun")));
         assert_eq!(themes.list[0].name, "Relief");
-        for (theme, tone) in themes.list.iter().zip(["forest", "sky", "graphite", "mango", "lavender"]) {
+        for (theme, tone) in themes.list.iter().zip(["forest", "sky", "sky", "graphite", "mango", "lavender"]) {
             assert_eq!(theme.tone, tone);
             let forest = theme.drawing("folder", named_tone("forest"), false).unwrap();
             let cherry = theme.drawing("folder", named_tone("cherry"), false).unwrap();
