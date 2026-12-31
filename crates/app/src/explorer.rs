@@ -384,7 +384,7 @@ impl Explorer {
 
     fn named(&self, found: Vec<(String, Name)>) {
         self.names.borrow_mut().put(found);
-        if self.mode() == 0 && self.sorting().0 == 2 && self.naming.borrow().is_none() {
+        if (self.mode() == 0 || self.mode() == 3) && self.sorting().0 == 2 && self.naming.borrow().is_none() {
             self.arrange(false);
         } else {
             for row in 0..self.items.order.borrow().len() {
@@ -673,16 +673,33 @@ impl Explorer {
         let filter = window.get_filter();
         let words = if mode == 1 || mode == 4 { "" } else { filter.as_str() };
         let entries = self.items.entries.borrow();
-        let order = if relevant {
-            (0..entries.len()).collect()
+        let (order, groups) = if relevant {
+            let order: Vec<usize> = (0..entries.len()).collect();
+            let groups = vec![Group {
+                title: String::new(),
+                start: 0,
+                count: order.len(),
+            }];
+            (order, groups)
         } else {
-            folder::arrange(&entries, words, sort, descending, mode == 0 && sort != Sort::Modified, |entry| match mode {
-                0 | 3 => self.kind(entry),
-                _ => folder::outer(&entry.path).unwrap_or_default().to_lowercase(),
-            })
+            let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |time| time.as_secs() as i64);
+            let grouped = mode == 0 || mode == 3 || sort != Sort::Kind;
+            folder::arrange(
+                &entries,
+                words,
+                sort,
+                descending,
+                grouped,
+                self.spanish,
+                now,
+                |entry| match mode {
+                    0 | 3 => self.kind(entry),
+                    _ => folder::outer(&entry.path).unwrap_or_default().to_lowercase(),
+                },
+                |english, spanish| self.say(english, spanish),
+            )
         };
-        let by_age = !relevant && sort == Sort::Modified;
-        *self.groups.borrow_mut() = self.group(&entries, &order, by_age);
+        *self.groups.borrow_mut() = groups;
         drop(entries);
         let count = order.len();
         *self.items.order.borrow_mut() = order;
@@ -700,32 +717,6 @@ impl Explorer {
         };
         window.set_message(message.into());
         self.mark_paths(&kept);
-    }
-
-    fn group(&self, entries: &[Entry], order: &[usize], by_age: bool) -> Vec<Group> {
-        if !by_age || order.is_empty() {
-            return vec![Group {
-                title: String::new(),
-                start: 0,
-                count: order.len(),
-            }];
-        }
-        let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |time| time.as_secs() as i64);
-        let calendar = folder::Calendar::new(now, self.spanish);
-        let mut groups = Vec::new();
-        let mut start = 0;
-        while start < order.len() {
-            let age = calendar.age(entries[order[start]].modified);
-            let count = order[start..].partition_point(|i| calendar.age(entries[*i].modified) == age).max(1);
-            let (english, spanish) = folder::age_name(age);
-            groups.push(Group {
-                title: self.say(english, spanish),
-                start,
-                count,
-            });
-            start += count;
-        }
-        groups
     }
 
     fn cursor(&self) -> Option<usize> {
