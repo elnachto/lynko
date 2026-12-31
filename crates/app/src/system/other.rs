@@ -41,6 +41,8 @@ pub fn online_only(_data: &Metadata) -> bool {
     false
 }
 
+pub fn set_hidden(_path: &std::path::Path, _hidden: bool) {}
+
 pub fn local_time(seconds: i64) -> i64 {
     seconds
 }

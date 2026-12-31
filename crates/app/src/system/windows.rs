@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
-    FILE_ATTRIBUTE_NORMAL,
+    SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IDataObject, IPersistFile,
@@ -114,6 +114,11 @@ pub fn system_file(data: &Metadata) -> bool {
 
 pub fn online_only(data: &Metadata) -> bool {
     data.file_attributes() & (OFFLINE | RECALL) != 0
+}
+
+pub fn set_hidden(path: &std::path::Path, hidden: bool) {
+    let flags = if hidden { FILE_ATTRIBUTE_HIDDEN } else { FILE_ATTRIBUTE_NORMAL };
+    let _ = unsafe { SetFileAttributesW(&HSTRING::from(path.as_os_str()), flags) };
 }
 
 pub fn local_time(seconds: i64) -> i64 {

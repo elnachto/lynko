@@ -2,6 +2,7 @@ mod drags;
 mod views;
 
 use crate::address;
+use crate::archive::{self, ZipOutcome, ZipProgress};
 use crate::engine::{Ask, Engine};
 use crate::folder::{self, Entry, Sort, State};
 use crate::guard;
@@ -158,6 +159,7 @@ struct Explorer {
     refresh_on_focus: Cell<bool>,
     open_with_turn: Cell<u64>,
     open_with_ids: RefCell<(String, Vec<String>)>,
+    zip_cancel: RefCell<Option<Arc<AtomicBool>>>,
     permit: RefCell<views::Permit>,
     starting: RefCell<Option<Engine>>,
     savings: RefCell<views::Savings>,
@@ -663,6 +665,132 @@ impl Explorer {
         }
         self.refresh_on_focus.set(true);
         system::choose_app(&entry.path, self.owner());
+    }
+
+    fn compress(&self) {
+        if self.zip_cancel.borrow().is_some() {
+            return self.tell(self.say("Already compressing", "Ya se está comprimiendo"));
+        }
+        if self.mode() == 1 {
+            return;
+        }
+        let marked: Vec<Entry> = self
+            .items
+            .marked_entries()
+            .into_iter()
+            .filter(|entry| entry.state == State::Here)
+            .collect();
+        let Some(first) = marked.first() else { return };
+        let lead = self
+            .selected()
+            .filter(|entry| marked.iter().any(|item| item.path == entry.path))
+            .unwrap_or_else(|| first.clone());
+        let stem = work::zip_stem(&lead.name, lead.folder);
+        let paths: Vec<String> = marked.iter().map(|entry| entry.path.clone()).collect();
+        let location = self.location();
+        let Some(dest) = work::zip_destination(&paths, Some(&lead.path), &location, virtual_place(&location)) else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        *self.zip_cancel.borrow_mut() = Some(Arc::clone(&cancel));
+        if let Some(window) = self.window.upgrade() {
+            window.set_zip_file(Default::default());
+            window.set_zip_detail(Default::default());
+            window.set_zip_progress(0.0);
+            window.set_zip_running(true);
+        }
+        let spanish = self.spanish;
+        let folder = dest.clone();
+        std::thread::spawn(move || {
+            let outcome = archive::compress(&paths, &folder, &stem, cancel, move |progress| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    current(|explorer| explorer.zip_progress(progress, spanish));
+                });
+            });
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| explorer.zip_done(dest, outcome));
+            });
+        });
+    }
+
+    fn zip_progress(&self, progress: ZipProgress, spanish: bool) {
+        let Some(window) = self.window.upgrade() else { return };
+        let ratio = if progress.total == 0 {
+            1.0
+        } else {
+            (progress.done as f64 / progress.total as f64).clamp(0.0, 1.0) as f32
+        };
+        let detail = if progress.total > 0 {
+            format!("{} / {}", folder::size(progress.done, spanish), folder::size(progress.total, spanish))
+        } else {
+            String::new()
+        };
+        window.set_zip_file(progress.current.into());
+        window.set_zip_detail(detail.into());
+        window.set_zip_progress(ratio);
+    }
+
+    fn cancel_zip(&self) {
+        if let Some(cancel) = self.zip_cancel.borrow().as_ref() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn zip_done(&self, dest: String, outcome: ZipOutcome) {
+        self.zip_cancel.borrow_mut().take();
+        if let Some(window) = self.window.upgrade() {
+            window.set_zip_running(false);
+        }
+        if outcome.cancelled {
+            return self.tell(self.say("Cancelled", "Cancelado"));
+        }
+        if let Some(error) = outcome.error {
+            let start = self.say("It could not be compressed", "No se pudo comprimir");
+            return self.tell(format!("{start}. {error}"));
+        }
+        let Some(zip_path) = outcome.path else { return };
+        let label = self.say("Undo compress", "Deshacer compresión");
+        let undo = Job::Delete {
+            paths: vec![zip_path.clone()],
+            forever: false,
+        };
+        {
+            let mut undos = self.undos.borrow_mut();
+            undos.push((label, undo));
+            if undos.len() > 50 {
+                undos.remove(0);
+            }
+        }
+        self.show_undo();
+        self.folder_sizes.borrow_mut().mark_ancestors_stale(&zip_path);
+        let zip_name = work::name_of(&zip_path);
+        let in_dest = self.mode() == 0 && self.location().eq_ignore_ascii_case(&dest);
+        let mut message = if in_dest {
+            self.say(&format!("Compressed to {zip_name}"), &format!("Comprimido en {zip_name}"))
+        } else {
+            self.say(&format!("Compressed to {zip_path}"), &format!("Comprimido en {zip_path}"))
+        };
+        if !outcome.skipped.is_empty() {
+            let shown: Vec<&str> = outcome.skipped.iter().take(4).map(String::as_str).collect();
+            let extra = outcome.skipped.len().saturating_sub(shown.len());
+            let list = if extra > 0 {
+                format!("{}, +{extra}", shown.join(", "))
+            } else {
+                shown.join(", ")
+            };
+            let note = self.say(
+                &format!("{} skipped: {list}", outcome.skipped.len()),
+                &format!("{} omitidos: {list}", outcome.skipped.len()),
+            );
+            message = format!("{message} ({note})");
+        }
+        if in_dest {
+            *self.wanted.borrow_mut() = HashSet::from([zip_path]);
+            *self.notice.borrow_mut() = Some(message);
+            self.refresh();
+        } else {
+            self.tell(message);
+        }
     }
 
     fn sidebar(&self) -> Vec<String> {
@@ -2519,6 +2647,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         refresh_on_focus: Cell::new(false),
         open_with_turn: Cell::new(0),
         open_with_ids: RefCell::default(),
+        zip_cancel: RefCell::default(),
         permit: RefCell::default(),
         starting: RefCell::default(),
         savings: RefCell::default(),
@@ -2783,6 +2912,8 @@ fn connect(window: &AppWindow) {
     window.on_prepare_open_with(|| with(|e| e.prepare_open_with()));
     window.on_open_with(|i| with(|e| if let Ok(index) = usize::try_from(i) { e.open_with(index); }));
     window.on_choose_app(|| with(|e| e.choose_app()));
+    window.on_compress(|| with(|e| e.compress()));
+    window.on_cancel_zip(|| with(|e| e.cancel_zip()));
     window.on_set_view(|i| {
         with(|e| {
             if e.mode() != 0 {

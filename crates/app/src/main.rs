@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod address;
+mod archive;
 mod blocks;
 mod engine;
 mod explorer;

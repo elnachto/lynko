@@ -170,6 +170,48 @@ pub fn free_name(folder: &str, wanted: &str) -> String {
         .unwrap_or_default()
 }
 
+pub fn zip_stem(name: &str, folder: bool) -> String {
+    let trimmed = name.trim_end_matches(['\\', '/']);
+    let end = stem_length(trimmed, folder);
+    let stem = trimmed.get(..end).unwrap_or(trimmed).trim();
+    if stem.is_empty() {
+        "Archive".to_string()
+    } else {
+        stem.to_string()
+    }
+}
+
+pub fn free_zip_name(folder: &str, stem: &str) -> String {
+    let stem = if stem.trim().is_empty() { "Archive" } else { stem.trim() };
+    let taken = |name: &str| std::fs::symlink_metadata(Path::new(folder).join(name)).is_ok();
+    let first = format!("{stem}.zip");
+    if !taken(&first) {
+        return first;
+    }
+    (2..)
+        .map(|number| format!("{stem} ({number}).zip"))
+        .find(|name| !taken(name))
+        .unwrap_or_else(|| format!("{stem}.zip"))
+}
+
+pub fn zip_destination(paths: &[String], focused: Option<&str>, location: &str, virtual_location: bool) -> Option<String> {
+    if !virtual_location && !location.is_empty() {
+        return Some(location.to_string());
+    }
+    let parents: Vec<String> = paths
+        .iter()
+        .filter_map(|path| crate::folder::outer(path))
+        .collect();
+    if let Some(first) = parents.first() {
+        if parents.iter().all(|parent| parent.eq_ignore_ascii_case(first)) {
+            return Some(first.clone());
+        }
+    }
+    focused
+        .and_then(crate::folder::outer)
+        .or_else(|| parents.into_iter().next())
+}
+
 pub fn valid_name(name: &str) -> bool {
     let reserved = [
         "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
@@ -312,5 +354,36 @@ mod tests {
         assert!(inside_itself(&paths, "c:\\fotos\\viaje"));
         assert!(inside_itself(&paths, "C:\\Fotos"));
         assert!(!inside_itself(&paths, "C:\\Fotos 2"));
+    }
+
+    #[test]
+    fn picks_zip_stems_destinations_and_collision_free_names() {
+        assert_eq!(zip_stem("report.pdf", false), "report");
+        assert_eq!(zip_stem("archive.tar.gz", false), "archive.tar");
+        assert_eq!(zip_stem(".gitignore", false), ".gitignore");
+        assert_eq!(zip_stem("Photos", true), "Photos");
+        assert_eq!(zip_stem("v1.2", true), "v1.2");
+        assert_eq!(
+            zip_destination(&["C:\\A\\x.txt".into(), "C:\\A\\y.txt".into()], None, ":search:x", true),
+            Some("C:\\A".to_string())
+        );
+        assert_eq!(
+            zip_destination(&["C:\\A\\x.txt".into(), "D:\\B\\y.txt".into()], Some("D:\\B\\y.txt"), ":search:x", true),
+            Some("D:\\B".to_string())
+        );
+        assert_eq!(
+            zip_destination(&["C:\\A\\x.txt".into()], None, "C:\\A", false),
+            Some("C:\\A".to_string())
+        );
+        let root = std::env::temp_dir().join(format!("lynko-zip-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::create_dir_all(&root);
+        let folder = root.to_string_lossy().into_owned();
+        assert_eq!(free_zip_name(&folder, "notes"), "notes.zip");
+        let _ = std::fs::write(root.join("notes.zip"), b"");
+        assert_eq!(free_zip_name(&folder, "notes"), "notes (2).zip");
+        let _ = std::fs::write(root.join("notes (2).zip"), b"");
+        assert_eq!(free_zip_name(&folder, "notes"), "notes (3).zip");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

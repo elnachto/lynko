@@ -105,6 +105,10 @@ export component AppWindow inherits Window {
     in property <bool> can-open-with;
     in property <bool> can-choose-app;
     in property <[AppEntry]> open-with-apps;
+    in property <bool> zip-running;
+    in property <string> zip-file;
+    in property <string> zip-detail;
+    in property <float> zip-progress;
     in property <int> folder-tone;
     in property <image> logo;
     out property <bool> system-dark: Palette.color-scheme == ColorScheme.dark;
@@ -198,6 +202,8 @@ export component AppWindow inherits Window {
     callback prepare-open-with;
     callback open-with(int);
     callback choose-app;
+    callback compress;
+    callback cancel-zip;
 
     property <length> cell-width: view == 0 ? 196px : view == 1 ? 148px : view == 2 ? 112px * Look.scale : 236px * Look.scale;
     property <length> cell-height: view < 3 ? icon-side + 24px + 34px * Look.scale : view == 3 ? 32px * Look.scale : Look.row;
@@ -1279,6 +1285,39 @@ export component AppWindow inherits Window {
                     }
                 }
             }
+            if root.zip-running: Rectangle {
+                height: 56px * Look.scale;
+                background: Look.pane;
+                Rectangle { y: 0px; height: 1px; background: Look.line; }
+                HorizontalLayout {
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    spacing: 16px;
+                    alignment: center;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Text { text: Say.t("Compressing...", "Comprimiendo..."); color: Look.ink; font-weight: 600; vertical-alignment: center; }
+                            Text { text: root.zip-file; color: Look.muted; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                            Text { text: root.zip-detail; color: Look.muted; font-size: Look.small; vertical-alignment: center; }
+                        }
+                        Rectangle {
+                            height: 6px;
+                            border-radius: 3px;
+                            background: Look.line;
+                            clip: true;
+                            Rectangle { x: 0px; width: parent.width * clamp(root.zip-progress, 0, 1); border-radius: 3px; background: Look.bar; }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Plain { text: Say.t("Cancel", "Cancelar"); clicked => { root.cancel-zip(); } }
+                    }
+                }
+            }
             Rectangle {
                 height: 28px * Look.scale;
                 Text { x: 18px; text: root.status; color: Look.muted; font-size: Look.small; }
@@ -1400,6 +1439,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         if root.folder-selected: Choice { text: root.selected-pinned ? Say.t("Unpin from sidebar", "Quitar de la barra lateral") : Say.t("Pin to sidebar", "Fijar en la barra lateral"); shape: root.selected-pinned ? Shape.unpin : Shape.pin; hovered => { root.open-with-shown = false; } clicked => { root.close-menu(); root.pin(); } }
+                        Choice { text: Say.t("Compress to ZIP", "Comprimir en ZIP"); shape: Shape.zip; enabled: !root.zip-running; hovered => { root.open-with-shown = false; } clicked => { root.close-menu(); root.compress(); } }
                         Choice { text: Say.t("Copy path", "Copiar ruta"); shape: Shape.link; key: Say.t("Ctrl+Shift+C", "Ctrl+Mayús+C"); hovered => { root.open-with-shown = false; } clicked => { root.close-menu(); root.copy-path(); } }
                         Choice { text: Say.t("Open in Terminal", "Abrir en Terminal"); shape: Shape.terminal; hovered => { root.open-with-shown = false; } clicked => { root.close-menu(); root.terminal(); } }
                         Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }

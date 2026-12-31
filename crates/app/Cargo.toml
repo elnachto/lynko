@@ -6,7 +6,9 @@ build = "build.rs"
 
 [dependencies]
 arboard = { version = "3", default-features = false }
+crc32fast = { version = "1", default-features = false, features = ["std"] }
 dirs = "6"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 lynko-core = { path = "../core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
