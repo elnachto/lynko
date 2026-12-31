@@ -2,7 +2,7 @@ mod drags;
 mod views;
 
 use crate::address;
-use crate::archive::{self, ZipOutcome, ZipProgress};
+use crate::archive::{self, ArchiveFormat, CompressLevel, ZipOutcome, ZipProgress};
 use crate::engine::{Ask, Engine};
 use crate::folder::{self, Entry, Sort, State};
 use crate::guard;
@@ -13,7 +13,7 @@ use crate::settings::{self, Settings};
 use crate::system::{self, Drive, Picture};
 use crate::theme::{self, Themes, Tone};
 use crate::work::{self, Change, Job, Outcome};
-use crate::{AppEntry, AppWindow, DriveInfo, Fact, Item, Line, Look, Nav, Place, Say, ShellEntry, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
+use crate::{AppEntry, AppWindow, CompressOptionsWindow, DriveInfo, Fact, Item, Line, Look, Nav, Place, Say, ShellEntry, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
 use slint::platform::{Key as Pressed, WindowEvent};
 use slint::{Color, ComponentHandle, Image, Model, ModelNotify, ModelRc, ModelTracker, VecModel};
 use std::cell::{Cell, RefCell};
@@ -120,6 +120,11 @@ struct PreloadedMenu {
     turn: u64,
 }
 
+struct CompressOptionsState {
+    window: CompressOptionsWindow,
+    paths: Vec<String>,
+}
+
 struct PendingMenuOpen {
     turn: u64,
     x: f32,
@@ -176,6 +181,7 @@ struct Explorer {
     open_with_turn: Cell<u64>,
     open_with_ids: RefCell<(String, Vec<String>)>,
     zip_cancel: RefCell<Option<Arc<AtomicBool>>>,
+    compress_options: RefCell<Option<CompressOptionsState>>,
     shell_session: RefCell<Option<system::ShellMenuSession>>,
     shell_turn: Cell<u64>,
     shell_raw_items: RefCell<Vec<system::ShellItem>>,
@@ -781,12 +787,9 @@ impl Explorer {
         system::choose_app(&entry.path, self.owner());
     }
 
-    fn compress(&self) {
-        if self.zip_cancel.borrow().is_some() {
-            return self.tell(self.say("Already compressing", "Ya se está comprimiendo"));
-        }
+    fn compress_selection(&self) -> Option<(Vec<String>, String, String)> {
         if self.mode() == 1 {
-            return;
+            return None;
         }
         let marked: Vec<Entry> = self
             .items
@@ -794,7 +797,7 @@ impl Explorer {
             .into_iter()
             .filter(|entry| entry.state == State::Here)
             .collect();
-        let Some(first) = marked.first() else { return };
+        let first = marked.first()?;
         let lead = self
             .selected()
             .filter(|entry| marked.iter().any(|item| item.path == entry.path))
@@ -802,9 +805,142 @@ impl Explorer {
         let stem = work::zip_stem(&lead.name, lead.folder);
         let paths: Vec<String> = marked.iter().map(|entry| entry.path.clone()).collect();
         let location = self.location();
-        let Some(dest) = work::zip_destination(&paths, Some(&lead.path), &location, virtual_place(&location)) else {
-            return;
+        let dest = work::zip_destination(&paths, Some(&lead.path), &location, virtual_place(&location))?;
+        Some((paths, dest, stem))
+    }
+
+    fn compress_quick(&self, format_idx: i32) {
+        let Some((paths, dest, stem)) = self.compress_selection() else { return };
+        let (format, level) = match format_idx {
+            1 => (ArchiveFormat::SevenZ, CompressLevel::Normal),
+            2 => (ArchiveFormat::Tar, CompressLevel::Fast),
+            _ => (ArchiveFormat::Zip, CompressLevel::Fast),
         };
+        self.start_compress(paths, dest, stem, format, level);
+    }
+
+    fn open_compress_options(&self) {
+        let Some((paths, dest, stem)) = self.compress_selection() else { return };
+        let Some(main_window) = self.window.upgrade() else { return };
+        self.close_compress_options();
+        let Ok(dialog) = CompressOptionsWindow::new() else { return };
+        sync_child_look(&main_window, &dialog.global::<Look>(), &dialog.global::<Say>());
+        let settings = self.settings.borrow();
+        let format = ArchiveFormat::from_id(&settings.compress_format);
+        let level = CompressLevel::from_id(&settings.compress_level);
+        drop(settings);
+        let count = paths.len();
+        let subtitle = if count == 1 {
+            self.say("1 item", "1 elemento")
+        } else {
+            self.say(&format!("{count} items"), &format!("{count} elementos"))
+        };
+        dialog.set_format(format.index());
+        dialog.set_level(level.index());
+        dialog.set_archive_name(stem.into());
+        dialog.set_destination(dest.into());
+        dialog.set_error(Default::default());
+        dialog.set_subtitle(subtitle.into());
+        dialog.on_cancel(|| {
+            current(|explorer| explorer.close_compress_options());
+        });
+        dialog.on_confirm(|| {
+            current(|explorer| explorer.confirm_compress_options());
+        });
+        dialog.on_browse(|| {
+            current(|explorer| explorer.browse_compress_destination());
+        });
+        dialog.window().on_close_requested(|| {
+            current(|explorer| explorer.close_compress_options());
+            slint::CloseRequestResponse::HideWindow
+        });
+        if dialog.show().is_err() {
+            return;
+        }
+        let child_hwnd = window_hwnd(dialog.window());
+        system::set_window_owner(child_hwnd, self.owner());
+        *self.compress_options.borrow_mut() = Some(CompressOptionsState { window: dialog, paths });
+    }
+
+    fn close_compress_options(&self) {
+        if let Some(state) = self.compress_options.borrow_mut().take() {
+            let _ = state.window.hide();
+        }
+    }
+
+    fn browse_compress_destination(&self) {
+        let (initial, owner) = {
+            let guard = self.compress_options.borrow();
+            let Some(state) = guard.as_ref() else { return };
+            (state.window.get_destination().to_string(), window_hwnd(state.window.window()))
+        };
+        let fallback_owner = self.owner();
+        let use_owner = if owner != 0 { owner } else { fallback_owner };
+        system::pick_folder(&initial, use_owner, move |picked| {
+            let Some(folder) = picked else { return };
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| {
+                    if let Some(state) = explorer.compress_options.borrow().as_ref() {
+                        state.window.set_destination(folder.into());
+                        state.window.set_error(Default::default());
+                    }
+                });
+            });
+        });
+    }
+
+    fn confirm_compress_options(&self) {
+        let (paths, dest, stem, format, level) = {
+            let guard = self.compress_options.borrow();
+            let Some(state) = guard.as_ref() else { return };
+            let format = ArchiveFormat::from_index(state.window.get_format());
+            let level = CompressLevel::from_index(state.window.get_level());
+            let raw_name = state.window.get_archive_name().to_string();
+            let stem = work::strip_archive_extension(&raw_name, format.extension());
+            let dest = state.window.get_destination().trim().to_string();
+            if stem.is_empty() || !work::valid_name(&stem) {
+                state.window.set_error(
+                    self.say(
+                        "Enter a valid file name",
+                        "Escribe un nombre de archivo válido",
+                    )
+                    .into(),
+                );
+                return;
+            }
+            if dest.is_empty() || !std::path::Path::new(&dest).is_dir() {
+                state.window.set_error(
+                    self.say(
+                        "Choose an existing destination folder",
+                        "Elige una carpeta de destino que exista",
+                    )
+                    .into(),
+                );
+                return;
+            }
+            (state.paths.clone(), dest, stem, format, level)
+        };
+        {
+            let mut settings = self.settings.borrow_mut();
+            settings.compress_format = format.id().to_string();
+            settings.compress_level = level.id().to_string();
+        }
+        self.save_soon();
+        self.close_compress_options();
+        self.start_compress(paths, dest, stem, format, level);
+    }
+
+    fn start_compress(
+        &self,
+        paths: Vec<String>,
+        dest: String,
+        stem: String,
+        format: ArchiveFormat,
+        level: CompressLevel,
+    ) {
+        if self.zip_cancel.borrow().is_some() {
+            return self.tell(self.say("Already compressing", "Ya se está comprimiendo"));
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         *self.zip_cancel.borrow_mut() = Some(Arc::clone(&cancel));
         if let Some(window) = self.window.upgrade() {
@@ -816,7 +952,7 @@ impl Explorer {
         let spanish = self.spanish;
         let folder = dest.clone();
         std::thread::spawn(move || {
-            let outcome = archive::compress(&paths, &folder, &stem, cancel, move |progress| {
+            let outcome = archive::compress_with(&paths, &folder, &stem, format, level, cancel, move |progress| {
                 let _ = slint::invoke_from_event_loop(move || {
                     current(|explorer| explorer.zip_progress(progress, spanish));
                 });
@@ -829,6 +965,12 @@ impl Explorer {
 
     fn zip_progress(&self, progress: ZipProgress, spanish: bool) {
         let Some(window) = self.window.upgrade() else { return };
+        if progress.calculating {
+            window.set_zip_file(self.say("Calculating...", "Calculando...").into());
+            window.set_zip_detail(Default::default());
+            window.set_zip_progress(0.0);
+            return;
+        }
         let ratio = if progress.total == 0 {
             1.0
         } else {
@@ -2259,6 +2401,9 @@ impl Explorer {
         if window.get_menu() == 3 && !self.shell_raw_items.borrow().is_empty() {
             self.apply_shell_items();
         }
+        if let Some(state) = self.compress_options.borrow().as_ref() {
+            sync_child_look(&window, &state.window.global::<Look>(), &state.window.global::<Say>());
+        }
     }
 
     fn save(&self) {
@@ -2990,6 +3135,9 @@ impl Explorer {
         look.set_motion(system::animations());
         look.set_scale(system::text_scale());
         window.set_click_pause(system::double_click());
+        if let Some(state) = self.compress_options.borrow().as_ref() {
+            sync_child_look(&window, &state.window.global::<Look>(), &state.window.global::<Say>());
+        }
     }
 
     fn awake(&self) {
@@ -3065,6 +3213,38 @@ impl Explorer {
 
 fn hex([r, g, b]: [u8; 3]) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+fn sync_child_look(main: &AppWindow, target_look: &Look<'_>, target_say: &Say<'_>) {
+    let src_look = main.global::<Look>();
+    let src_say = main.global::<Say>();
+    target_look.set_dark(src_look.get_dark());
+    target_look.set_window(src_look.get_window());
+    target_look.set_pane(src_look.get_pane());
+    target_look.set_ink(src_look.get_ink());
+    target_look.set_muted(src_look.get_muted());
+    target_look.set_line(src_look.get_line());
+    target_look.set_hover(src_look.get_hover());
+    target_look.set_selected(src_look.get_selected());
+    target_look.set_nav(src_look.get_nav());
+    target_look.set_accent(src_look.get_accent());
+    target_look.set_menu(src_look.get_menu());
+    target_look.set_bar(src_look.get_bar());
+    target_look.set_motion(src_look.get_motion());
+    target_look.set_scale(src_look.get_scale());
+    target_say.set_spanish(src_say.get_spanish());
+}
+
+fn window_hwnd(window: &slint::Window) -> isize {
+    use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use slint::winit_030::WinitWindowAccessor;
+    let owner = Cell::new(0);
+    window.with_winit_window(|native| {
+        if let Ok(RawWindowHandle::Win32(handle)) = native.window_handle().map(|handle| handle.as_raw()) {
+            owner.set(handle.hwnd.get());
+        }
+    });
+    owner.get()
 }
 
 trait Frame {
@@ -3181,6 +3361,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         open_with_turn: Cell::new(0),
         open_with_ids: RefCell::default(),
         zip_cancel: RefCell::default(),
+        compress_options: RefCell::default(),
         shell_session: RefCell::default(),
         shell_turn: Cell::new(0),
         shell_raw_items: RefCell::default(),
@@ -3217,6 +3398,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     window.show()?;
     watch(&window);
     let result = slint::run_event_loop();
+    explorer.close_compress_options();
     explorer.cancel_preload();
     explorer.menu_closed();
     explorer.save();
@@ -3457,7 +3639,8 @@ fn connect(window: &AppWindow) {
     window.on_prepare_open_with(|| with(|e| e.prepare_open_with()));
     window.on_open_with(|i| with(|e| if let Ok(index) = usize::try_from(i) { e.open_with(index); }));
     window.on_choose_app(|| with(|e| e.choose_app()));
-    window.on_compress(|| with(|e| e.compress()));
+    window.on_compress_quick(|i| with(|e| e.compress_quick(i)));
+    window.on_open_compress_options(|| with(|e| e.open_compress_options()));
     window.on_cancel_zip(|| with(|e| e.cancel_zip()));
     window.on_request_context_menu(|x, y, by_key| with(|e| e.request_context_menu(x, y, by_key)));
     window.on_menu_closed(|| with(|e| e.menu_closed()));

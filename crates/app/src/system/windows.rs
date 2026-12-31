@@ -33,19 +33,21 @@ use windows::Win32::System::Time::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetDoubleClickTime};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    AssocQueryStringW, BHID_DataObject, IShellItemImageFactory, IShellLinkW, SHAssocEnumHandlers,
-    SHCreateItemFromIDList, SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists,
-    SHDefExtractIconW, SHGetFileInfoW, SHLoadIndirectString, SHOpenWithDialog, SHParseDisplayName,
+    AssocQueryStringW, BHID_DataObject, FileOpenDialog, IFileOpenDialog, IShellItem,
+    IShellItemImageFactory, IShellLinkW, SHAssocEnumHandlers, SHCreateItemFromIDList,
+    SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists, SHDefExtractIconW,
+    SHGetFileInfoW, SHLoadIndirectString, SHOpenWithDialog, SHParseDisplayName,
     SHSimpleIDListFromPath, ShellExecuteW, ShellLink, ASSOCF_NONE, ASSOCSTR,
-    ASSOCSTR_FRIENDLYAPPNAME, ASSOC_FILTER_RECOMMENDED, OAIF_EXEC, OAIF_HIDE_REGISTRATION,
-    OPENASINFO, SHFILEINFOW, SHGFI_DISPLAYNAME, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES,
-    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SLGP_RAWPATH,
+    ASSOCSTR_FRIENDLYAPPNAME, ASSOC_FILTER_RECOMMENDED, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+    FOS_PICKFOLDERS, OAIF_EXEC, OAIF_HIDE_REGISTRATION, OPENASINFO, SHFILEINFOW, SHGFI_DISPLAYNAME,
+    SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES, SIGDN_FILESYSPATH, SIIGBF_BIGGERSIZEOK,
+    SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, DispatchMessageW, DrawIconEx, GetIconInfo, GetMessageW, PeekMessageW,
-    PostThreadMessageW, PrivateExtractIconsW, SystemParametersInfoW, TranslateMessage, DI_NORMAL,
-    HICON, ICONINFO, MSG, PM_NOREMOVE, PM_REMOVE, SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_NULL,
+    PostThreadMessageW, PrivateExtractIconsW, SetWindowLongPtrW, SystemParametersInfoW,
+    TranslateMessage, DI_NORMAL, GWLP_HWNDPARENT, HICON, ICONINFO, MSG, PM_NOREMOVE, PM_REMOVE,
+    SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_NULL,
 };
 
 const REMOVABLE: u32 = 2;
@@ -1019,6 +1021,44 @@ pub fn choose_app(path: &str, owner: isize) {
         };
         let _ = SHOpenWithDialog(Some(HWND(owner as *mut _)), &info);
     });
+}
+
+pub fn pick_folder(initial: &str, owner: isize, done: impl FnOnce(Option<String>) + Send + 'static) {
+    let initial = initial.to_string();
+    on_host(move || {
+        let chosen = unsafe {
+            let dialog: Result<IFileOpenDialog, _> =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER);
+            dialog.ok().and_then(|dialog| {
+                let flags = dialog.GetOptions().ok()?;
+                dialog
+                    .SetOptions(flags | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+                    .ok()?;
+                if !initial.is_empty() {
+                    if let Ok(folder) =
+                        SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(&initial), None)
+                    {
+                        let _ = dialog.SetFolder(&folder);
+                    }
+                }
+                dialog.Show(Some(HWND(owner as *mut _))).ok()?;
+                let item = dialog.GetResult().ok()?;
+                let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+                let path = take_pwstr(raw);
+                (!path.is_empty()).then_some(path)
+            })
+        };
+        done(chosen);
+    });
+}
+
+pub fn set_window_owner(child: isize, owner: isize) {
+    if child == 0 || owner == 0 || child == owner {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowLongPtrW(HWND(child as *mut _), GWLP_HWNDPARENT, owner);
+    }
 }
 
 pub(super) fn reg_string(root: HKEY, subkey: &str, value: Option<&str>) -> Option<String> {

@@ -85,6 +85,12 @@ pub fn open_with(_paths: &[String], _extension: &str, _app_id: &str) {}
 
 pub fn choose_app(_path: &str, _owner: isize) {}
 
+pub fn pick_folder(_initial: &str, _owner: isize, done: impl FnOnce(Option<String>) + Send + 'static) {
+    done(None);
+}
+
+pub fn set_window_owner(_child: isize, _owner: isize) {}
+
 pub fn is_elevated() -> bool {
     false
 }

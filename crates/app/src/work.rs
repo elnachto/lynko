@@ -181,17 +181,30 @@ pub fn zip_stem(name: &str, folder: bool) -> String {
     }
 }
 
-pub fn free_zip_name(folder: &str, stem: &str) -> String {
+pub fn free_archive_name(folder: &str, stem: &str, extension: &str) -> String {
     let stem = if stem.trim().is_empty() { "Archive" } else { stem.trim() };
+    let ext = extension.trim_start_matches('.');
     let taken = |name: &str| std::fs::symlink_metadata(Path::new(folder).join(name)).is_ok();
-    let first = format!("{stem}.zip");
+    let first = format!("{stem}.{ext}");
     if !taken(&first) {
         return first;
     }
     (2..)
-        .map(|number| format!("{stem} ({number}).zip"))
+        .map(|number| format!("{stem} ({number}).{ext}"))
         .find(|name| !taken(name))
-        .unwrap_or_else(|| format!("{stem}.zip"))
+        .unwrap_or(first)
+}
+
+pub fn strip_archive_extension(name: &str, extension: &str) -> String {
+    let trimmed = name.trim();
+    let suffix = format!(".{}", extension.trim_start_matches('.'));
+    if trimmed.len() > suffix.len()
+        && trimmed[trimmed.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
+    {
+        trimmed[..trimmed.len() - suffix.len()].trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 pub fn zip_destination(paths: &[String], focused: Option<&str>, location: &str, virtual_location: bool) -> Option<String> {
@@ -379,11 +392,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::create_dir_all(&root);
         let folder = root.to_string_lossy().into_owned();
-        assert_eq!(free_zip_name(&folder, "notes"), "notes.zip");
+        assert_eq!(free_archive_name(&folder, "notes", "zip"), "notes.zip");
         let _ = std::fs::write(root.join("notes.zip"), b"");
-        assert_eq!(free_zip_name(&folder, "notes"), "notes (2).zip");
+        assert_eq!(free_archive_name(&folder, "notes", "zip"), "notes (2).zip");
         let _ = std::fs::write(root.join("notes (2).zip"), b"");
-        assert_eq!(free_zip_name(&folder, "notes"), "notes (3).zip");
+        assert_eq!(free_archive_name(&folder, "notes", "zip"), "notes (3).zip");
+        let _ = std::fs::write(root.join("notes.7z"), b"a");
+        assert_eq!(free_archive_name(&folder, "notes", "7z"), "notes (2).7z");
+        assert_eq!(free_archive_name(&folder, "notes", "tar.gz"), "notes.tar.gz");
+        assert_eq!(strip_archive_extension("pack.tar.gz", "tar.gz"), "pack");
+        assert_eq!(strip_archive_extension("pack.7Z", "7z"), "pack");
+        assert_eq!(strip_archive_extension("pack", "zip"), "pack");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

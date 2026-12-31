@@ -1,9 +1,11 @@
 use crate::folder::extension;
 use crate::system;
-use crate::work::{free_zip_name, join, name_of};
+use crate::work::{free_archive_name, join, name_of};
 use crc32fast::Hasher;
-use flate2::write::DeflateEncoder;
+use flate2::write::{DeflateEncoder, GzEncoder};
 use flate2::Compression;
+use sevenz_rust2::encoder_options::Lzma2Options;
+use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, NtTime, SourceReader};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -26,7 +28,117 @@ const SAMPLE_SIZE: usize = 64 * 1024;
 const STREAM_CHUNK: usize = 256 * 1024;
 const PARALLEL_LIMIT: u64 = 2 * 1024 * 1024;
 const BUDGET_BYTES: usize = 48 * 1024 * 1024;
-const COMPRESSION_LEVEL: u32 = 5;
+const SOLID_BLOCK_BYTES: u64 = 16 * 1024 * 1024;
+const SOLID_BLOCK_FILES: usize = 2048;
+const TAR_OCTAL_MAX_SIZE: u64 = 0o777_7777_7777;
+const EPOCH_GAP_SECS: i64 = 11_644_473_600;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveFormat {
+    Zip,
+    SevenZ,
+    Tar,
+    TarGz,
+}
+
+impl ArchiveFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Zip => "zip",
+            Self::SevenZ => "7z",
+            Self::Tar => "tar",
+            Self::TarGz => "tar.gz",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        self.extension()
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "7z" => Self::SevenZ,
+            "tar" => Self::Tar,
+            "tar.gz" | "tgz" => Self::TarGz,
+            _ => Self::Zip,
+        }
+    }
+
+    pub fn index(self) -> i32 {
+        match self {
+            Self::Zip => 0,
+            Self::SevenZ => 1,
+            Self::Tar => 2,
+            Self::TarGz => 3,
+        }
+    }
+
+    pub fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::SevenZ,
+            2 => Self::Tar,
+            3 => Self::TarGz,
+            _ => Self::Zip,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompressLevel {
+    Fast,
+    Normal,
+    Maximum,
+}
+
+impl CompressLevel {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Normal => "normal",
+            Self::Maximum => "maximum",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "fast" => Self::Fast,
+            "maximum" => Self::Maximum,
+            _ => Self::Normal,
+        }
+    }
+
+    pub fn index(self) -> i32 {
+        match self {
+            Self::Fast => 0,
+            Self::Normal => 1,
+            Self::Maximum => 2,
+        }
+    }
+
+    pub fn from_index(index: i32) -> Self {
+        match index {
+            0 => Self::Fast,
+            2 => Self::Maximum,
+            _ => Self::Normal,
+        }
+    }
+
+    fn deflate_level(self) -> u32 {
+        match self {
+            Self::Fast => 5,
+            Self::Normal => 6,
+            Self::Maximum => 9,
+        }
+    }
+
+    fn gzip_level(self) -> u32 {
+        match self {
+            Self::Fast => 1,
+            Self::Normal => 6,
+            Self::Maximum => 9,
+        }
+    }
+}
 
 const STORED_EXTENSIONS: [&str; 43] = [
     "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif", "jxl",
@@ -41,6 +153,7 @@ pub struct ZipProgress {
     pub done: u64,
     pub total: u64,
     pub current: String,
+    pub calculating: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -173,11 +286,11 @@ pub fn is_precompressed_extension(name: &str) -> bool {
     STORED_EXTENSIONS.contains(&ext.as_str()) || matches!(ext.as_str(), "ods" | "odp")
 }
 
-pub fn should_deflate_sample(sample: &[u8]) -> Option<Vec<u8>> {
+fn should_deflate_sample_level(sample: &[u8], level: u32) -> Option<Vec<u8>> {
     if sample.is_empty() {
         return None;
     }
-    let mut encoder = DeflateEncoder::new(Vec::with_capacity(sample.len()), Compression::new(COMPRESSION_LEVEL));
+    let mut encoder = DeflateEncoder::new(Vec::with_capacity(sample.len()), Compression::new(level));
     if encoder.write_all(sample).is_err() {
         return None;
     }
@@ -331,7 +444,12 @@ fn walk_folder(
     }
 }
 
-fn prepare_small(item: &PlanItem, cancel: &AtomicBool, done: &AtomicU64) -> io::Result<Option<PreparedFile>> {
+fn prepare_small(
+    item: &PlanItem,
+    level: u32,
+    cancel: &AtomicBool,
+    done: &AtomicU64,
+) -> io::Result<Option<PreparedFile>> {
     let mut file = File::open(&item.disk)?;
     let mut sample = vec![0u8; (item.size as usize).min(SAMPLE_SIZE)];
     let mut filled = 0;
@@ -358,7 +476,7 @@ fn prepare_small(item: &PlanItem, cancel: &AtomicBool, done: &AtomicU64) -> io::
     let mut hasher = Hasher::new();
     hasher.update(&sample);
     let mut uncompressed = sample.len() as u64;
-    let first_deflated = should_deflate_sample(&sample);
+    let first_deflated = should_deflate_sample_level(&sample, level);
     let mut probe = [0u8; 65536];
     let first_extra = file.read(&mut probe)?;
     if first_extra == 0 {
@@ -381,7 +499,7 @@ fn prepare_small(item: &PlanItem, cancel: &AtomicBool, done: &AtomicU64) -> io::
     hasher.update(&probe[..first_extra]);
     uncompressed += first_extra as u64;
     if first_deflated.is_some() {
-        let mut encoder = DeflateEncoder::new(Vec::with_capacity(item.size as usize), Compression::new(COMPRESSION_LEVEL));
+        let mut encoder = DeflateEncoder::new(Vec::with_capacity(item.size as usize), Compression::new(level));
         encoder.write_all(&sample)?;
         encoder.write_all(&probe[..first_extra])?;
         loop {
@@ -543,6 +661,7 @@ impl ZipWriter {
     fn stream_file(
         &mut self,
         item: &PlanItem,
+        level: u32,
         cancel: &AtomicBool,
         done: &AtomicU64,
         tick: &mut impl FnMut(&str),
@@ -576,7 +695,7 @@ impl ZipWriter {
                 }
             }
             sample.truncate(filled);
-            if should_deflate_sample(&sample).is_some() {
+            if should_deflate_sample_level(&sample, level).is_some() {
                 METHOD_DEFLATE
             } else {
                 METHOD_STORED
@@ -617,7 +736,7 @@ impl ZipWriter {
                 }
             }
         } else {
-            let mut encoder = DeflateEncoder::new(&mut self.out, Compression::new(COMPRESSION_LEVEL));
+            let mut encoder = DeflateEncoder::new(&mut self.out, Compression::new(level));
             if !sample.is_empty() {
                 hasher.update(&sample);
                 uncompressed += sample.len() as u64;
@@ -779,7 +898,7 @@ fn create_temp(folder: &str) -> io::Result<(PathBuf, File)> {
     let pid = std::process::id();
     for _ in 0..64 {
         let turn = TEMP_TURN.fetch_add(1, Ordering::Relaxed);
-        let path = Path::new(folder).join(format!(".lynko-zip-{pid}-{turn}.tmp"));
+        let path = Path::new(folder).join(format!(".lynko-arch-{pid}-{turn}.tmp"));
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(file) => {
                 system::set_hidden(&path, true);
@@ -803,13 +922,21 @@ fn worker_count() -> usize {
         .max(1)
 }
 
-pub fn compress(
+pub fn compress_with(
     paths: &[String],
     folder: &str,
     stem: &str,
+    format: ArchiveFormat,
+    level: CompressLevel,
     cancel: Arc<AtomicBool>,
     progress: impl Fn(ZipProgress) + Send + Sync,
 ) -> ZipOutcome {
+    progress(ZipProgress {
+        done: 0,
+        total: 0,
+        current: String::new(),
+        calculating: true,
+    });
     let (plan, mut skipped, total) = collect_plan(paths, &cancel);
     if cancel.load(Ordering::Relaxed) {
         return ZipOutcome {
@@ -838,19 +965,25 @@ pub fn compress(
     let last_report = Mutex::new(Instant::now() - Duration::from_secs(1));
     let report = |name: &str, force: bool| {
         if let Ok(mut last) = last_report.lock() {
-            if force || last.elapsed() >= Duration::from_millis(60) {
+            if force || last.elapsed() >= Duration::from_millis(80) {
                 *last = Instant::now();
                 progress(ZipProgress {
                     done: done.load(Ordering::Relaxed).min(total),
                     total,
                     current: name.to_string(),
+                    calculating: false,
                 });
             }
         }
     };
     report("", true);
 
-    let write_result = write_archive(&plan, file, &cancel, &done, &mut skipped, &report);
+    let write_result = match format {
+        ArchiveFormat::Zip => write_zip(&plan, file, level.deflate_level(), &cancel, &done, &mut skipped, &report),
+        ArchiveFormat::SevenZ => write_7z(&plan, file, level, &cancel, &done, &mut skipped, &report),
+        ArchiveFormat::Tar => write_tar(&plan, file, None, &cancel, &done, &mut skipped, &report),
+        ArchiveFormat::TarGz => write_tar(&plan, file, Some(level.gzip_level()), &cancel, &done, &mut skipped, &report),
+    };
 
     if cancel.load(Ordering::Relaxed) {
         let _ = std::fs::remove_file(&temp_path);
@@ -869,7 +1002,7 @@ pub fn compress(
     }
     system::set_hidden(&temp_path, false);
     for _ in 0..16 {
-        let final_name = free_zip_name(folder, stem);
+        let final_name = free_archive_name(folder, stem, format.extension());
         let final_path = join(folder, &final_name);
         if std::fs::symlink_metadata(&final_path).is_ok() {
             continue;
@@ -903,9 +1036,10 @@ pub fn compress(
     }
 }
 
-fn write_archive(
+fn write_zip(
     plan: &[PlanItem],
     file: File,
+    deflate_level: u32,
     cancel: &AtomicBool,
     done: &AtomicU64,
     skipped: &mut Vec<String>,
@@ -948,7 +1082,7 @@ fn write_archive(
                         }
                         let item = &plan[index];
                         report(&item.entry, false);
-                        let prepared = prepare_small(item, cancel, done);
+                        let prepared = prepare_small(item, deflate_level, cancel, done);
                         let _ = tx_w.send((index, cost, prepared));
                     }
                 });
@@ -1003,7 +1137,7 @@ fn write_archive(
                 }
             } else {
                 let mut tick = |name: &str| report(name, false);
-                match writer.stream_file(item, cancel, done, &mut tick) {
+                match writer.stream_file(item, deflate_level, cancel, done, &mut tick) {
                     Ok(Some(true)) => {}
                     Ok(Some(false)) => {
                         budget.abort();
@@ -1027,6 +1161,409 @@ fn write_archive(
         return Ok(());
     }
     writer.finish()
+}
+
+fn nt_time_from_unix(seconds: i64) -> NtTime {
+    let ticks = seconds.saturating_add(EPOCH_GAP_SECS).max(0) as u64;
+    NtTime::new(ticks.saturating_mul(10_000_000))
+}
+
+fn sevenz_entry(item: &PlanItem) -> ArchiveEntry {
+    let name = item.entry.trim_end_matches('/');
+    let mut entry = if item.folder {
+        ArchiveEntry::new_directory(name)
+    } else {
+        ArchiveEntry::new_file(name)
+    };
+    if item.modified > 0 {
+        entry.last_modified_date = nt_time_from_unix(item.modified);
+        entry.has_last_modified_date = true;
+    }
+    entry.has_windows_attributes = true;
+    entry.windows_attributes = if item.folder { 0x10 } else { 0x20 };
+    entry
+}
+
+fn lzma2_methods(level: CompressLevel, cancel: &Arc<AtomicBool>) -> Vec<EncoderConfiguration> {
+    let workers = worker_count();
+    let mut opts = match level {
+        CompressLevel::Fast => {
+            let threads = workers.min(4).max(1) as u32;
+            let mut o = Lzma2Options::from_level_mt(1, threads, 2 * 1024 * 1024);
+            o.set_dictionary_size(1 << 20);
+            o
+        }
+        CompressLevel::Normal => {
+            let threads = workers.min(3).max(1) as u32;
+            let mut o = Lzma2Options::from_level_mt(4, threads, 4 * 1024 * 1024);
+            o.set_dictionary_size(1 << 21);
+            o
+        }
+        CompressLevel::Maximum => {
+            let threads = workers.min(2).max(1) as u32;
+            let mut o = Lzma2Options::from_level_mt(6, threads, 8 * 1024 * 1024);
+            o.set_dictionary_size(1 << 21);
+            o.set_nice_len(128);
+            o
+        }
+    };
+    opts.set_cancellation(Arc::clone(cancel));
+    vec![opts.into()]
+}
+
+struct LazyProgressReader<'a> {
+    disk: PathBuf,
+    entry: String,
+    file: Option<File>,
+    finished: bool,
+    done: &'a AtomicU64,
+    cancel: &'a AtomicBool,
+    report: &'a (dyn Fn(&str, bool) + Sync),
+}
+
+impl<'a> LazyProgressReader<'a> {
+    fn new(
+        item: &PlanItem,
+        done: &'a AtomicU64,
+        cancel: &'a AtomicBool,
+        report: &'a (dyn Fn(&str, bool) + Sync),
+    ) -> Self {
+        Self {
+            disk: item.disk.clone(),
+            entry: item.entry.clone(),
+            file: None,
+            finished: false,
+            done,
+            cancel,
+            report,
+        }
+    }
+}
+
+impl Read for LazyProgressReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        if self.finished {
+            return Ok(0);
+        }
+        if self.file.is_none() {
+            (self.report)(&self.entry, false);
+            self.file = Some(File::open(&self.disk)?);
+        }
+        let Some(file) = self.file.as_mut() else { return Ok(0) };
+        let read = file.read(buf)?;
+        if read == 0 {
+            self.file = None;
+            self.finished = true;
+        } else {
+            self.done.fetch_add(read as u64, Ordering::Relaxed);
+            (self.report)(&self.entry, false);
+        }
+        Ok(read)
+    }
+}
+
+fn write_7z(
+    plan: &[PlanItem],
+    file: File,
+    level: CompressLevel,
+    cancel: &Arc<AtomicBool>,
+    done: &AtomicU64,
+    skipped: &mut Vec<String>,
+    report: &(impl Fn(&str, bool) + Sync),
+) -> io::Result<()> {
+    let mut writer = ArchiveWriter::new(BufWriter::with_capacity(STREAM_CHUNK, file))
+        .map_err(|err| io::Error::other(err.to_string()))?;
+    let copy_cfg = vec![EncoderConfiguration::new(EncoderMethod::COPY)];
+    let mut solid_entries: Vec<ArchiveEntry> = Vec::new();
+    let mut solid_readers: Vec<SourceReader<LazyProgressReader<'_>>> = Vec::new();
+    let mut solid_bytes: u64 = 0;
+
+    let flush_solid = |writer: &mut ArchiveWriter<BufWriter<File>>,
+                       entries: &mut Vec<ArchiveEntry>,
+                       readers: &mut Vec<SourceReader<LazyProgressReader<'_>>>,
+                       bytes: &mut u64|
+     -> io::Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        writer.set_content_methods(lzma2_methods(level, cancel));
+        let batch_entries = std::mem::take(entries);
+        let batch_readers = std::mem::take(readers);
+        *bytes = 0;
+        writer
+            .push_archive_entries(batch_entries, batch_readers)
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        Ok(())
+    };
+
+    for item in plan {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if item.folder {
+            flush_solid(&mut writer, &mut solid_entries, &mut solid_readers, &mut solid_bytes)?;
+            writer
+                .push_archive_entry(sevenz_entry(item), None::<io::Empty>)
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            continue;
+        }
+        match File::open(&item.disk) {
+            Ok(_) => {}
+            Err(error) if is_source_read_error(&error) => {
+                skipped.push(item.entry.clone());
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+        if item.size == 0 {
+            flush_solid(&mut writer, &mut solid_entries, &mut solid_readers, &mut solid_bytes)?;
+            let mut empty = sevenz_entry(item);
+            empty.has_stream = false;
+            writer
+                .push_archive_entry(empty, None::<io::Empty>)
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            continue;
+        }
+        if item.precompressed {
+            flush_solid(&mut writer, &mut solid_entries, &mut solid_readers, &mut solid_bytes)?;
+            writer.set_content_methods(copy_cfg.clone());
+            let reader = LazyProgressReader::new(item, done, cancel, report);
+            if let Err(err) = writer.push_archive_entry(sevenz_entry(item), Some(reader)) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                return Err(io::Error::other(err.to_string()));
+            }
+            continue;
+        }
+        if item.size > SOLID_BLOCK_BYTES {
+            flush_solid(&mut writer, &mut solid_entries, &mut solid_readers, &mut solid_bytes)?;
+            writer.set_content_methods(lzma2_methods(level, cancel));
+            let reader = LazyProgressReader::new(item, done, cancel, report);
+            if let Err(err) = writer.push_archive_entry(sevenz_entry(item), Some(reader)) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                return Err(io::Error::other(err.to_string()));
+            }
+            continue;
+        }
+        solid_entries.push(sevenz_entry(item));
+        solid_readers.push(SourceReader::new(LazyProgressReader::new(item, done, cancel, report)));
+        solid_bytes = solid_bytes.saturating_add(item.size);
+        if solid_bytes >= SOLID_BLOCK_BYTES || solid_entries.len() >= SOLID_BLOCK_FILES {
+            if let Err(err) = flush_solid(&mut writer, &mut solid_entries, &mut solid_readers, &mut solid_bytes) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    if let Err(err) = flush_solid(&mut writer, &mut solid_entries, &mut solid_readers, &mut solid_bytes) {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        return Err(err);
+    }
+    let mut out = writer.finish()?;
+    out.flush()
+}
+
+fn push_pax_record(buf: &mut Vec<u8>, key: &str, value: &str) {
+    let body = format!(" {key}={value}\n");
+    let mut len = body.len() + 1;
+    loop {
+        let total = len.to_string().len() + body.len();
+        if total == len {
+            buf.extend_from_slice(len.to_string().as_bytes());
+            buf.extend_from_slice(body.as_bytes());
+            break;
+        }
+        len = total;
+    }
+}
+
+fn write_octal(slot: &mut [u8], value: u64) {
+    let digits = slot.len().saturating_sub(1);
+    let mut n = value;
+    for i in (0..digits).rev() {
+        slot[i] = b'0' + (n & 7) as u8;
+        n >>= 3;
+    }
+    if let Some(last) = slot.last_mut() {
+        *last = 0;
+    }
+}
+
+fn write_ustar_header(
+    out: &mut impl Write,
+    name: &str,
+    size: u64,
+    modified: i64,
+    typeflag: u8,
+    mode: u64,
+) -> io::Result<()> {
+    let mut header = [0u8; 512];
+    let bytes = name.as_bytes();
+    let copy_len = bytes.len().min(100);
+    header[..copy_len].copy_from_slice(&bytes[..copy_len]);
+    write_octal(&mut header[100..108], mode);
+    write_octal(&mut header[108..116], 0);
+    write_octal(&mut header[116..124], 0);
+    write_octal(&mut header[124..136], size.min(TAR_OCTAL_MAX_SIZE));
+    write_octal(&mut header[136..148], modified.max(0) as u64);
+    header[148..156].fill(b' ');
+    header[156] = typeflag;
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+    write_octal(&mut header[148..155], u64::from(sum));
+    header[155] = b' ';
+    out.write_all(&header)
+}
+
+fn write_tar_pad(out: &mut impl Write, written: u64) -> io::Result<()> {
+    let rem = (written % 512) as usize;
+    if rem != 0 {
+        let zeros = [0u8; 512];
+        out.write_all(&zeros[..512 - rem])?;
+    }
+    Ok(())
+}
+
+fn write_tar_entries(
+    out: &mut impl Write,
+    plan: &[PlanItem],
+    cancel: &AtomicBool,
+    done: &AtomicU64,
+    skipped: &mut Vec<String>,
+    report: &(impl Fn(&str, bool) + Sync),
+) -> io::Result<()> {
+    let mut chunk = vec![0u8; STREAM_CHUNK];
+    for item in plan {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if item.folder {
+            let need_pax = !item.entry.is_ascii() || item.entry.len() > 100;
+            if need_pax {
+                let mut pax = Vec::new();
+                push_pax_record(&mut pax, "path", &item.entry);
+                write_ustar_header(out, "PaxHeader", pax.len() as u64, item.modified, b'x', 0o644)?;
+                out.write_all(&pax)?;
+                write_tar_pad(out, pax.len() as u64)?;
+            }
+            let fallback: String = item
+                .entry
+                .chars()
+                .map(|c| if c.is_ascii() { c } else { '_' })
+                .take(99)
+                .collect();
+            let ustar_name = if need_pax { fallback.as_str() } else { item.entry.as_str() };
+            write_ustar_header(out, ustar_name, 0, item.modified, b'5', 0o755)?;
+            continue;
+        }
+        let mut file = match File::open(&item.disk) {
+            Ok(file) => file,
+            Err(error) if is_source_read_error(&error) => {
+                skipped.push(item.entry.clone());
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let size = file.metadata().map_or(item.size, |m| m.len());
+        let need_path_pax = !item.entry.is_ascii() || item.entry.len() > 100;
+        let need_size_pax = size > TAR_OCTAL_MAX_SIZE;
+        if need_path_pax || need_size_pax {
+            let mut pax = Vec::new();
+            if need_path_pax {
+                push_pax_record(&mut pax, "path", &item.entry);
+            }
+            if need_size_pax {
+                push_pax_record(&mut pax, "size", &size.to_string());
+            }
+            write_ustar_header(out, "PaxHeader", pax.len() as u64, item.modified, b'x', 0o644)?;
+            out.write_all(&pax)?;
+            write_tar_pad(out, pax.len() as u64)?;
+        }
+        let fallback: String = item
+            .entry
+            .chars()
+            .map(|c| if c.is_ascii() { c } else { '_' })
+            .take(99)
+            .collect();
+        let ustar_name = if need_path_pax { fallback.as_str() } else { item.entry.as_str() };
+        write_ustar_header(out, ustar_name, size, item.modified, b'0', 0o644)?;
+        report(&item.entry, false);
+        let mut remaining = size;
+        while remaining > 0 {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let want = (remaining as usize).min(chunk.len());
+            match file.read(&mut chunk[..want]) {
+                Ok(0) => {
+                    chunk[..want].fill(0);
+                    out.write_all(&chunk[..want])?;
+                    remaining -= want as u64;
+                }
+                Ok(read) => {
+                    out.write_all(&chunk[..read])?;
+                    remaining -= read as u64;
+                    done.fetch_add(read as u64, Ordering::Relaxed);
+                    report(&item.entry, false);
+                }
+                Err(error) if is_source_read_error(&error) => {
+                    skipped.push(item.entry.clone());
+                    let zeros = [0u8; 4096];
+                    while remaining > 0 {
+                        let pad = (remaining as usize).min(zeros.len());
+                        out.write_all(&zeros[..pad])?;
+                        remaining -= pad as u64;
+                    }
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        write_tar_pad(out, size)?;
+    }
+    out.write_all(&[0u8; 1024])
+}
+
+fn write_tar(
+    plan: &[PlanItem],
+    file: File,
+    gzip_level: Option<u32>,
+    cancel: &AtomicBool,
+    done: &AtomicU64,
+    skipped: &mut Vec<String>,
+    report: &(impl Fn(&str, bool) + Sync),
+) -> io::Result<()> {
+    let buffered = BufWriter::with_capacity(STREAM_CHUNK, file);
+    if let Some(level) = gzip_level {
+        let mut gz = GzEncoder::new(buffered, Compression::new(level));
+        write_tar_entries(&mut gz, plan, cancel, done, skipped, report)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let mut out = gz.finish()?;
+        out.flush()
+    } else {
+        let mut out = buffered;
+        write_tar_entries(&mut out, plan, cancel, done, skipped, report)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        out.flush()
+    }
 }
 
 fn is_source_read_error(error: &io::Error) -> bool {
@@ -1054,7 +1591,7 @@ mod tests {
             assert!(!is_precompressed_extension(name), "{name}");
         }
         let repeated = vec![b'a'; 8192];
-        assert!(should_deflate_sample(&repeated).is_some());
+        assert!(should_deflate_sample_level(&repeated, CompressLevel::Fast.deflate_level()).is_some());
         let mut x = 0x1234_5678_9abc_def0u64;
         let random: Vec<u8> = (0..8192)
             .map(|_| {
@@ -1064,7 +1601,7 @@ mod tests {
                 x as u8
             })
             .collect();
-        assert!(should_deflate_sample(&random).is_none());
+        assert!(should_deflate_sample_level(&random, CompressLevel::Fast.deflate_level()).is_none());
     }
 
     #[test]
@@ -1081,7 +1618,7 @@ mod tests {
             nested.to_string_lossy().into_owned(),
         ];
         let cancel = Arc::new(AtomicBool::new(false));
-        let out = compress(&sources, &dir.to_string_lossy(), "pack", cancel, |_| {});
+        let out = compress_with(&sources, &dir.to_string_lossy(), "pack", ArchiveFormat::Zip, CompressLevel::Fast, cancel, |_| {});
         assert!(!out.cancelled);
         assert!(out.error.is_none(), "{:?}", out.error);
         assert!(out.skipped.is_empty());
@@ -1095,7 +1632,7 @@ mod tests {
         assert!(text.contains("Proyecto/vacía/"));
         assert!(text.contains("Proyecto/notas_año.txt"));
         assert!(text.contains("Proyecto/foto.jpg"));
-        let second = compress(&sources, &dir.to_string_lossy(), "pack", Arc::new(AtomicBool::new(false)), |_| {});
+        let second = compress_with(&sources, &dir.to_string_lossy(), "pack", ArchiveFormat::Zip, CompressLevel::Fast, Arc::new(AtomicBool::new(false)), |_| {});
         assert!(second.path.as_deref().unwrap_or("").ends_with("pack (2).zip"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1109,10 +1646,12 @@ mod tests {
         let _ = std::fs::write(&src, "abc ".repeat(5000));
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancel);
-        let out = compress(
+        let out = compress_with(
             &[src.to_string_lossy().into_owned()],
             &dir.to_string_lossy(),
             "keep",
+            ArchiveFormat::Zip,
+            CompressLevel::Fast,
             cancel,
             move |_| {
                 stop.store(true, Ordering::Relaxed);
@@ -1125,9 +1664,75 @@ mod tests {
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".lynko-zip-"))
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".lynko-arch-"))
             .collect();
         assert!(temps.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writes_7z_tar_and_targz_with_utf8_and_empty_folders() {
+        let dir = temp_dir("formats");
+        let empty = dir.join("Vacía");
+        let nested = dir.join("Proyecto");
+        let long_dir = nested.join("carpeta_con_un_nombre_muy_largo_para_forzar_cabecera_pax_en_tar_ustar_1234567890_1234567890");
+        let _ = std::fs::create_dir_all(&empty);
+        let _ = std::fs::create_dir_all(&long_dir);
+        let _ = std::fs::write(long_dir.join("notas_año.txt"), "hello world ".repeat(400));
+        let _ = std::fs::write(nested.join("foto.jpg"), vec![0xABu8; 4096]);
+        let sources = vec![
+            empty.to_string_lossy().into_owned(),
+            nested.to_string_lossy().into_owned(),
+        ];
+
+        let out_7z = compress_with(
+            &sources,
+            &dir.to_string_lossy(),
+            "pack",
+            ArchiveFormat::SevenZ,
+            CompressLevel::Fast,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        );
+        assert!(out_7z.error.is_none(), "{:?}", out_7z.error);
+        let p7z = out_7z.path.as_deref().unwrap_or("");
+        assert!(p7z.ends_with("pack.7z"));
+        let b7z = std::fs::read(p7z).unwrap_or_default();
+        assert!(b7z.starts_with(b"7z\xBC\xAF\x27\x1C"));
+
+        let out_tar = compress_with(
+            &sources,
+            &dir.to_string_lossy(),
+            "pack",
+            ArchiveFormat::Tar,
+            CompressLevel::Normal,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        );
+        assert!(out_tar.error.is_none(), "{:?}", out_tar.error);
+        let ptar = out_tar.path.as_deref().unwrap_or("");
+        assert!(ptar.ends_with("pack.tar"));
+        let btar = std::fs::read(ptar).unwrap_or_default();
+        assert_eq!(btar.len() % 512, 0);
+        let tar_text = String::from_utf8_lossy(&btar);
+        assert!(tar_text.contains("Vacía/"));
+        assert!(tar_text.contains("notas_año.txt"));
+
+        let out_tgz = compress_with(
+            &sources,
+            &dir.to_string_lossy(),
+            "pack",
+            ArchiveFormat::TarGz,
+            CompressLevel::Normal,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        );
+        assert!(out_tgz.error.is_none(), "{:?}", out_tgz.error);
+        let ptgz = out_tgz.path.as_deref().unwrap_or("");
+        assert!(ptgz.ends_with("pack.tar.gz"));
+        let btgz = std::fs::read(ptgz).unwrap_or_default();
+        assert!(btgz.starts_with(&[0x1F, 0x8B]));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
