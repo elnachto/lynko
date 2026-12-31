@@ -115,10 +115,13 @@ export component Choice inherits Rectangle {
     in property <string> shape;
     in property <image> icon;
     in property <bool> has-icon;
+    in property <bool> icon-slot;
     in property <string> key;
     in property <bool> checked;
     in property <bool> checkable;
     in property <bool> submenu;
+    in property <bool> pinnable;
+    in property <bool> pinned;
     in property <bool> enabled: true;
     in property <bool> first;
     in property <bool> by-key;
@@ -126,26 +129,70 @@ export component Choice inherits Rectangle {
     callback hovered;
     callback right-key;
     callback left-key;
+    callback toggle-pin;
     property <color> shade: enabled ? Look.ink : Look.ink.mix(Look.menu, 0.4);
     property <length> icon-side: round(18 * Look.scale) * 1px;
-    property <length> lead: (root.checkable ? 40px : 12px) + (root.shape != "" || root.has-icon ? root.icon-side + 12px : 0px);
+    property <length> lead: (root.checkable ? 40px : 12px) + (root.shape != "" || root.has-icon || root.icon-slot ? root.icon-side + 12px : 0px);
+    property <bool> hot: touch.has-hover || pin-touch.has-hover;
+    property <bool> show-pin: root.pinnable && (root.hot || reach.has-focus);
+    property <length> pin-x: self.width - (root.submenu ? 50px : 30px);
+    property <length> right-reserve: (root.submenu ? 28px : 12px) + (root.show-pin ? 28px : 0px) + (root.key != "" ? 76px : 0px);
     height: 33px * Look.scale;
     border-radius: 7px;
-    background: (touch.has-hover && root.enabled) || reach.has-focus ? Look.hover : transparent;
+    background: (root.hot && root.enabled) || reach.has-focus ? Look.hover : transparent;
     accessible-role: button;
-    accessible-label: text;
+    accessible-label: root.pinnable ? (root.text + ", " + (root.pinned ? Say.t("Pinned, press P to move to More options", "Fijado, pulsa P para mover a Más opciones") : Say.t("Press P to pin to main menu", "Pulsa P para fijar en el menú principal"))) : root.text;
     accessible-checked: root.checkable && root.checked;
     accessible-action-default => { root.clicked(); }
     if checkable && checked: Glyph { x: 11px; side: 17px; commands: "M4.5 10.5l3.5 3.5 7.5-8"; }
     if has-icon: Image { x: root.checkable ? 40px : 12px; width: root.icon-side; height: root.icon-side; source: root.icon; image-fit: contain; opacity: root.enabled ? 1 : 0.45; }
     if !has-icon && shape != "": Glyph { x: root.checkable ? 40px : 12px; side: 18px; stroke: root.shade; commands: root.shape; }
-    Text { x: root.lead; width: max(0px, parent.width - root.lead - (root.submenu ? 30px : root.key != "" ? 86px : 12px)); text: root.text; color: root.shade; overflow: elide; }
+    Text { x: root.lead; width: max(0px, parent.width - root.lead - root.right-reserve); text: root.text; color: root.shade; overflow: elide; }
     if root.key != "": Text { x: parent.width - self.width - 12px; text: root.key; color: root.enabled ? Look.muted : root.shade; font-size: Look.small; }
     if root.submenu: Glyph { x: parent.width - 24px; side: 13px; stroke: root.enabled ? Look.muted : root.shade; commands: Shape.forward; }
     touch := TouchArea {
         enabled: root.enabled;
         clicked => { root.clicked(); }
         changed has-hover => { if (self.has-hover && root.enabled) { root.hovered(); } }
+    }
+    if root.pinnable && pin-touch.has-hover: Rectangle {
+        x: max(4px, root.pin-x - self.width - 4px);
+        y: (parent.height - self.height) / 2;
+        width: pin-tip.preferred-width + 12px;
+        height: 22px * Look.scale;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: Look.line;
+        background: Look.menu;
+        pin-tip := Text {
+            text: root.pinned ? Say.t("Move to More (P)", "Mover a Más (P)") : Say.t("Pin (P)", "Fijar (P)");
+            color: Look.ink;
+            font-size: Look.small;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+    Rectangle {
+        x: root.pin-x;
+        y: (parent.height - self.height) / 2;
+        width: 24px;
+        height: 24px;
+        visible: root.show-pin;
+        border-radius: 6px;
+        background: pin-touch.has-hover ? Look.selected : transparent;
+        animate background { duration: Look.quick; }
+        accessible-role: button;
+        accessible-label: root.pinned ? Say.t("Move to More options (P)", "Mover a Más opciones (P)") : Say.t("Pin to main menu (P)", "Fijar en el menú principal (P)");
+        accessible-action-default => { root.toggle-pin(); }
+        Glyph {
+            side: 14px;
+            stroke: pin-touch.has-hover ? Look.accent : Look.muted;
+            commands: root.pinned ? Shape.unpin : Shape.pin;
+        }
+        pin-touch := TouchArea {
+            enabled: root.pinnable;
+            clicked => { root.toggle-pin(); }
+        }
     }
     reach := FocusScope {
         enabled: root.enabled;
@@ -156,6 +203,7 @@ export component Choice inherits Rectangle {
             if (event.text == Key.UpArrow) { Nav.move(false); return accept; }
             if (event.text == Key.RightArrow && root.submenu) { root.right-key(); return accept; }
             if (event.text == Key.LeftArrow) { root.left-key(); return accept; }
+            if (root.pinnable && (event.text == "p" || event.text == "P")) { root.toggle-pin(); return accept; }
             return reject;
         }
     }

@@ -18,6 +18,7 @@ pub struct Settings {
     pub file_extensions: bool,
     pub folder_colors: BTreeMap<String, String>,
     pub pinned: Vec<String>,
+    pub menu_pins: BTreeMap<String, bool>,
 }
 
 impl Default for Settings {
@@ -36,6 +37,7 @@ impl Default for Settings {
             file_extensions: true,
             folder_colors: BTreeMap::new(),
             pinned: Vec::new(),
+            menu_pins: BTreeMap::new(),
         }
     }
 }
@@ -80,5 +82,16 @@ mod tests {
         assert!(!parsed.folder_sizes);
         assert!(!parsed.hidden_files);
         assert!(parsed.file_extensions);
+        assert!(parsed.menu_pins.is_empty());
+    }
+
+    #[test]
+    fn menu_pins_roundtrip_in_settings_json() {
+        let mut settings = Settings::default();
+        settings.menu_pins.insert("shellex:{00000000-0000-0000-0000-000000000001}:archive".to_string(), true);
+        settings.menu_pins.insert("pkg:example.app_1234567890abc:share".to_string(), false);
+        let raw = serde_json::to_string(&settings).unwrap();
+        let loaded: Settings = serde_json::from_str(&raw).unwrap();
+        assert_eq!(loaded.menu_pins, settings.menu_pins);
     }
 }

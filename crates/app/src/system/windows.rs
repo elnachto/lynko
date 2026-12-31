@@ -9,8 +9,9 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{FILETIME, HANDLE, HWND, LPARAM, SIZE, SYSTEMTIME, WPARAM};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDIBits, GetObjectW,
-    SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetDIBits, GetDeviceCaps,
+    GetObjectW, ReleaseDC, SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
+    HBITMAP, LOGPIXELSX,
 };
 use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
@@ -23,8 +24,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Diagnostics::Debug::{MiniDumpNormal, MiniDumpWriteDump};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
-    HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Time::{
     FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
@@ -37,13 +38,14 @@ use windows::Win32::UI::Shell::{
     SHDefExtractIconW, SHGetFileInfoW, SHLoadIndirectString, SHOpenWithDialog, SHParseDisplayName,
     SHSimpleIDListFromPath, ShellExecuteW, ShellLink, ASSOCF_NONE, ASSOCSTR,
     ASSOCSTR_FRIENDLYAPPNAME, ASSOC_FILTER_RECOMMENDED, OAIF_EXEC, OAIF_HIDE_REGISTRATION,
-    OPENASINFO, SHFILEINFOW, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES, SIIGBF_BIGGERSIZEOK,
-    SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SLGP_RAWPATH,
+    OPENASINFO, SHFILEINFOW, SHGFI_DISPLAYNAME, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES,
+    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, DispatchMessageW, DrawIconEx, GetMessageW, PeekMessageW, PostThreadMessageW,
-    SystemParametersInfoW, TranslateMessage, DI_NORMAL, HICON, MSG, PM_NOREMOVE, PM_REMOVE,
-    SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_NULL,
+    PrivateExtractIconsW, SystemParametersInfoW, TranslateMessage, DI_NORMAL, HICON, MSG,
+    PM_NOREMOVE, PM_REMOVE, SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_NULL,
 };
 
 const REMOVABLE: u32 = 2;
@@ -461,18 +463,145 @@ unsafe fn icon_pixels(icon: HICON, size: u32) -> Option<Picture> {
     })
 }
 
+pub(super) unsafe fn bitmap_pixels_min(bitmap: HBITMAP, min_size: u32) -> (Option<Picture>, bool) {
+    let mut shape: BITMAP = zeroed();
+    let read = GetObjectW(
+        bitmap.into(),
+        size_of::<BITMAP>() as i32,
+        Some(&mut shape as *mut BITMAP as *mut _),
+    );
+    let (width, height) = (shape.bmWidth, shape.bmHeight.abs());
+    if read == 0 || width <= 0 || height <= 0 || width > 1024 || height > 1024 {
+        return (None, false);
+    }
+    if (width as u32) < min_size || (height as u32) < min_size {
+        return (None, true);
+    }
+    (pixels(bitmap), false)
+}
+
+pub(super) fn menu_icon_pixels() -> u32 {
+    let dpi = unsafe {
+        let dc = GetDC(None);
+        if dc.is_invalid() {
+            96
+        } else {
+            let value = GetDeviceCaps(Some(dc), LOGPIXELSX);
+            let _ = ReleaseDC(None, dc);
+            if value > 0 { value } else { 96 }
+        }
+    };
+    (18.0 * text_scale() * (dpi as f32 / 96.0)).round().clamp(18.0, 96.0) as u32
+}
+
+pub(super) fn shell_display_name(path: &str) -> Option<String> {
+    unsafe {
+        let mut info: SHFILEINFOW = zeroed();
+        let found = SHGetFileInfoW(
+            &HSTRING::from(path),
+            FILE_ATTRIBUTE_NORMAL,
+            Some(&mut info),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_DISPLAYNAME,
+        );
+        let name = info.szDisplayName;
+        (found != 0).then(|| text(&name)).filter(|name| !name.is_empty())
+    }
+}
+
+pub(super) fn png_dimensions(path: &std::path::Path) -> Option<(u32, u32)> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 24];
+    file.read_exact(&mut header).ok()?;
+    if &header[..8] != b"\x89PNG\r\n\x1a\n" || &header[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
+    let height = u32::from_be_bytes([header[20], header[21], header[22], header[23]]);
+    Some((width, height))
+}
+
+pub(super) fn expand_env_vars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let Some(end) = raw[i + 1..].find('%') {
+                let name = &raw[i + 1..i + 1 + end];
+                if !name.is_empty() {
+                    if let Ok(value) = std::env::var(name) {
+                        out.push_str(&value);
+                        i += end + 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(ch) = raw[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 pub(super) unsafe fn handler_icon(path: &str, index: i32, size: u32) -> Option<Picture> {
     if path.is_empty() {
         return None;
     }
+    let expanded = expand_env_vars(path);
+    let path = expanded.trim().trim_matches('"');
     if path.starts_with('@') {
         let mut buffer = [0u16; 1024];
         if SHLoadIndirectString(&HSTRING::from(path), &mut buffer, None).is_ok() {
             let resolved = text(&buffer);
             if !resolved.is_empty() {
-                if let Some(found) = picture(&resolved, size, true) {
+                if let Some(found) = handler_icon(&resolved, 0, size) {
                     return Some(found);
                 }
+            }
+        }
+        return None;
+    }
+    let file_path = std::path::Path::new(path);
+    let ext = file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp") {
+        if ext == "png" {
+            if let Some((w, h)) = png_dimensions(file_path) {
+                if w < size || h < size {
+                    return None;
+                }
+            }
+        }
+        return file_path.is_file().then(|| picture(path, size, true)).flatten();
+    }
+    let wide: Vec<u16> = path.encode_utf16().collect();
+    if wide.len() < 260 {
+        let mut fixed = [0u16; 260];
+        fixed[..wide.len()].copy_from_slice(&wide);
+        let mut icons = [HICON::default()];
+        let extracted = PrivateExtractIconsW(
+            &fixed,
+            index,
+            size as i32,
+            size as i32,
+            Some(&mut icons),
+            None,
+            0,
+        );
+        if extracted > 0 && extracted != u32::MAX && !icons[0].is_invalid() {
+            let result = icon_pixels(icons[0], size);
+            let _ = DestroyIcon(icons[0]);
+            if result.is_some() {
+                return result;
             }
         }
     }
@@ -485,7 +614,7 @@ pub(super) unsafe fn handler_icon(path: &str, index: i32, size: u32) -> Option<P
             return result;
         }
     }
-    if index == 0 && std::path::Path::new(path).exists() {
+    if index == 0 && file_path.exists() {
         return picture(path, size, false);
     }
     None
@@ -629,27 +758,16 @@ pub(super) fn reg_string(root: HKEY, subkey: &str, value: Option<&str>) -> Optio
     (!found.is_empty()).then_some(found)
 }
 
-fn clean_exe(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let candidate = if let Some(rest) = trimmed.strip_prefix('"') {
-        rest.split('"').next()?
-    } else {
-        trimmed.split(',').next()?
-    }
-    .trim();
-    std::path::Path::new(candidate).is_file().then(|| candidate.to_string())
-}
-
-fn vscode_from_uninstall(root: HKEY, subkey: &str) -> Option<String> {
+pub(super) fn reg_enum_subkeys(root: HKEY, subkey: &str) -> Vec<String> {
+    let mut names = Vec::new();
     unsafe {
         let mut key = HKEY::default();
         if RegOpenKeyExW(root, &HSTRING::from(subkey), Some(0), KEY_READ, &mut key).is_err() {
-            return None;
+            return names;
         }
-        let mut found = None;
         let mut index = 0u32;
         loop {
-            let mut name_buf = [0u16; 256];
+            let mut name_buf = [0u16; 260];
             let mut name_len = name_buf.len() as u32;
             let status = RegEnumKeyExW(
                 key,
@@ -665,62 +783,23 @@ fn vscode_from_uninstall(root: HKEY, subkey: &str) -> Option<String> {
                 break;
             }
             index += 1;
-            let child = String::from_utf16_lossy(&name_buf[..name_len as usize]);
-            let full = format!("{subkey}\\{child}");
-            let Some(display) = reg_string(root, &full, Some("DisplayName")) else { continue };
-            if !display.to_lowercase().contains("visual studio code") {
-                continue;
-            }
-            if let Some(loc) = reg_string(root, &full, Some("InstallLocation")) {
-                let exe = std::path::Path::new(loc.trim_matches('"')).join("Code.exe");
-                if exe.is_file() {
-                    found = Some(exe.to_string_lossy().into_owned());
-                    break;
-                }
-            }
-            if let Some(icon) = reg_string(root, &full, Some("DisplayIcon")) {
-                if let Some(exe) = clean_exe(&icon) {
-                    if exe.to_lowercase().ends_with("code.exe") {
-                        found = Some(exe);
-                        break;
-                    }
-                }
-            }
+            names.push(String::from_utf16_lossy(&name_buf[..name_len as usize]));
         }
         let _ = RegCloseKey(key);
-        found
     }
+    names
 }
 
-pub fn vscode_path() -> Option<String> {
-    let app_path = "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Code.exe";
-    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
-        if let Some(raw) = reg_string(root, app_path, None) {
-            if let Some(exe) = clean_exe(&raw) {
-                return Some(exe);
-            }
+pub(super) fn reg_key_exists(root: HKEY, subkey: &str) -> bool {
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(root, &HSTRING::from(subkey), Some(0), KEY_READ, &mut key).is_ok() {
+            let _ = RegCloseKey(key);
+            true
+        } else {
+            false
         }
     }
-    let uninstall = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
-    let wow = "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
-    vscode_from_uninstall(HKEY_CURRENT_USER, uninstall)
-        .or_else(|| vscode_from_uninstall(HKEY_LOCAL_MACHINE, uninstall))
-        .or_else(|| vscode_from_uninstall(HKEY_LOCAL_MACHINE, wow))
-}
-
-pub fn open_with_vscode(exe: &str, targets: &[String]) {
-    if exe.is_empty() || targets.is_empty() {
-        return;
-    }
-    let exe = exe.to_string();
-    let targets = targets.to_vec();
-    on_host(move || {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new(exe)
-            .args(&targets)
-            .creation_flags(0x0800_0000)
-            .spawn();
-    });
 }
 
 pub fn double_click() -> i64 {

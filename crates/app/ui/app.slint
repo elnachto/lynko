@@ -21,7 +21,7 @@ export struct Shortcut { name: string, keys: [string] }
 export struct ToneInfo { name: string, tone: color }
 export struct ThemeInfo { name: string, icon: image }
 export struct AppEntry { name: string, icon: image, has-icon: bool }
-export struct ShellEntry { id: int, index: int, text: string, icon: image, has-icon: bool, enabled: bool, submenu: bool, separator: bool }
+export struct ShellEntry { id: int, index: int, text: string, icon: image, has-icon: bool, no-placeholder: bool, enabled: bool, submenu: bool, separator: bool, pin-id: string, pinned: bool }
 
 export component AppWindow inherits Window {
     in property <[TabInfo]> tabs;
@@ -107,10 +107,8 @@ export component AppWindow inherits Window {
     in property <bool> can-choose-app;
     in property <[AppEntry]> open-with-apps;
     in property <[ShellEntry]> shell-items;
+    in property <[ShellEntry]> more-items;
     in property <[ShellEntry]> shell-sub-items;
-    in property <bool> show-vscode;
-    in property <image> vscode-icon;
-    in property <bool> has-vscode-icon;
     in property <bool> zip-running;
     in property <string> zip-file;
     in property <string> zip-detail;
@@ -210,11 +208,11 @@ export component AppWindow inherits Window {
     callback choose-app;
     callback compress;
     callback cancel-zip;
-    callback prepare-shell-menu(float, float);
+    callback request-context-menu(float, float, bool);
     callback menu-closed;
     callback expand-shell(int);
     callback invoke-shell(int);
-    callback open-vscode;
+    callback toggle-pin(string);
     callback more-options(float, float);
 
     property <length> cell-width: view == 0 ? 196px : view == 1 ? 148px : view == 2 ? 112px * Look.scale : 236px * Look.scale;
@@ -222,6 +220,8 @@ export component AppWindow inherits Window {
     property <length> icon-side: view == 0 ? 128px : view == 1 ? 88px : view == 2 ? 52px : 22px;
     property <length> menu-x;
     property <length> menu-y;
+    property <length> click-x;
+    property <length> click-y;
     property <bool> closing;
     property <bool> sliding;
     property <bool> lassoing;
@@ -233,8 +233,12 @@ export component AppWindow inherits Window {
     property <bool> open-with-shown;
     property <bool> open-with-by-key;
     property <length> open-with-y;
-    property <int> shell-sub-index: -1;
+    property <bool> more-shown;
+    property <bool> more-by-key;
+    property <length> more-y;
+    in-out property <int> shell-sub-index: -1;
     property <bool> shell-sub-by-key;
+    property <bool> shell-sub-from-more;
     property <length> shell-sub-y;
     property <int> menu-place: -1;
     property <bool> writing: filter-input.has-focus || address-input.has-focus || renaming >= 0;
@@ -303,9 +307,13 @@ export component AppWindow inherits Window {
     function close-menu() {
         root.open-with-shown = false;
         root.open-with-by-key = false;
+        root.more-shown = false;
+        root.more-by-key = false;
         root.shell-sub-index = -1;
         root.shell-sub-by-key = false;
+        root.shell-sub-from-more = false;
         if (root.menu == 3) { root.menu-closed(); }
+        keys.focus();
         if (Look.motion) {
             root.closing = true;
             closer.running = true;
@@ -319,13 +327,25 @@ export component AppWindow inherits Window {
         root.closing = false;
         root.open-with-shown = false;
         root.open-with-by-key = false;
+        root.more-shown = false;
+        root.more-by-key = false;
         root.shell-sub-index = -1;
         root.shell-sub-by-key = false;
+        root.shell-sub-from-more = false;
         root.menu-started = animation-tick();
         root.menu-moving = Look.motion;
         root.menu-by-key = false;
         root.menu-held = false;
         root.menu = kind;
+    }
+
+    public function show-context-menu(x: length, y: length, by-key: bool) {
+        root.click-x = x;
+        root.click-y = y;
+        root.menu-x = x;
+        root.menu-y = y;
+        root.open-menu(3);
+        root.menu-by-key = by-key;
     }
 
     pure function arrival(index: int) -> float {
@@ -362,21 +382,35 @@ export component AppWindow inherits Window {
     }
 
     function context(x: length, y: length) {
-        root.menu-x = min(x, root.width - 290px * Look.scale);
-        root.menu-y = min(y, root.height - (root.selected < 0 ? 290px : 330px) * Look.scale);
-        root.open-menu(root.mode == 1 && root.selected >= 0 ? 5 : 3);
-        if (root.menu == 3 && root.selected >= 0 && root.can-open-with) { root.prepare-open-with(); }
-        if (root.menu == 3) { root.prepare-shell-menu(root.menu-x / 1px, root.menu-y / 1px); }
+        if (root.mode == 1 && root.selected >= 0) {
+            root.click-x = x;
+            root.click-y = y;
+            root.menu-x = x;
+            root.menu-y = y;
+            root.open-menu(5);
+            return;
+        }
+        if (root.selected >= 0 && root.can-open-with) { root.prepare-open-with(); }
+        root.request-context-menu(x / 1px, y / 1px, false);
     }
 
     function context-by-key() {
         if (root.at-home) { return; }
-        root.menu-x = content.absolute-position.x + 60px;
-        root.menu-y = min(root.height - 330px * Look.scale, content.absolute-position.y + content.top + max(0px, root.top-of(root.shape, max(0, root.selected)) * 1px + root.offset) + 30px);
-        root.open-menu(root.mode == 1 && root.selected >= 0 ? 5 : 3);
-        root.menu-by-key = true;
-        if (root.menu == 3 && root.selected >= 0 && root.can-open-with) { root.prepare-open-with(); }
-        if (root.menu == 3) { root.prepare-shell-menu(root.menu-x / 1px, root.menu-y / 1px); }
+        if (root.mode == 1 && root.selected >= 0) {
+            root.click-x = content.absolute-position.x + 60px;
+            root.click-y = content.absolute-position.y + content.top + max(0px, root.top-of(root.shape, max(0, root.selected)) * 1px + root.offset) + 30px;
+            root.menu-x = root.click-x;
+            root.menu-y = root.click-y;
+            root.open-menu(5);
+            root.menu-by-key = true;
+            return;
+        }
+        if (root.selected >= 0 && root.can-open-with) { root.prepare-open-with(); }
+        root.request-context-menu(
+            (content.absolute-position.x + 60px) / 1px,
+            (content.absolute-position.y + content.top + max(0px, root.top-of(root.shape, max(0, root.selected)) * 1px + root.offset) + 30px) / 1px,
+            true,
+        );
     }
 
     function set-over(kind: int, index: int, on: bool) {
@@ -1391,10 +1425,16 @@ export component AppWindow inherits Window {
                 }
             }
             main-menu := Rectangle {
-                x: root.menu == 1 ? sort-tool.absolute-position.x : root.menu == 2 ? view-tool.absolute-position.x : clamp(root.menu-x, 8px, max(8px, root.width - self.width - 8px));
-                y: (root.menu >= 3 ? clamp(root.menu-y, 8px, max(8px, root.height - menu-rows.preferred-height - 8px)) : sort-tool.absolute-position.y + Look.tool + 4px) - (1 - root.menu-shown) * 10px;
-                width: (root.menu >= 3 ? 280px : root.menu == 2 ? 256px : 226px) * Look.scale;
-                height: menu-rows.preferred-height * (0.55 + 0.45 * root.menu-shown);
+                property <length> want-h: menu-rows.preferred-height;
+                property <bool> fits-below: root.click-y + want-h <= root.height - 8px;
+                property <bool> fits-above: root.click-y - want-h >= 8px;
+                property <length> side-x: root.click-x + 4px + self.width <= root.width - 8px ? root.click-x + 4px : max(8px, root.click-x - self.width - 4px);
+                x: root.menu == 1 ? sort-tool.absolute-position.x : root.menu == 2 ? view-tool.absolute-position.x : (fits-below || fits-above ? clamp(root.click-x, 8px, max(8px, root.width - self.width - 8px)) : side-x);
+                y: (root.menu >= 3 ? (fits-below ? max(8px, root.click-y) : fits-above ? root.click-y - want-h : clamp(root.click-y, 8px, max(8px, root.height - want-h - 8px))) : sort-tool.absolute-position.y + Look.tool + 4px) - (1 - root.menu-shown) * 10px;
+                width: (root.menu >= 3 ? 286px : root.menu == 2 ? 256px : 226px) * Look.scale;
+                height: want-h * (0.55 + 0.45 * root.menu-shown);
+                animate height { duration: root.menu-part >= 1 && !root.closing ? Look.quick : 0ms; easing: ease-out; }
+                animate y { duration: root.menu-part >= 1 && !root.closing ? Look.quick : 0ms; easing: ease-out; }
                 opacity: min(1, root.menu-shown * 1.6);
                 border-radius: 12px;
                 border-width: 1px;
@@ -1436,18 +1476,18 @@ export component AppWindow inherits Window {
                             Tool { shape: Shape.trash; stops: false; label: Say.t("Delete", "Eliminar"); clicked => { root.close-menu(); root.delete(false); } }
                         }
                         Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
-                        Choice { text: Say.t("Open", "Abrir"); shape: Shape.open; key: "Enter"; first: true; by-key: root.menu-by-key; hovered => { root.open-with-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.open(root.selected); } }
+                        Choice { text: Say.t("Open", "Abrir"); shape: Shape.open; key: "Enter"; first: true; by-key: root.menu-by-key; hovered => { root.open-with-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.open(root.selected); } }
                         if root.can-open-with: Choice {
                             text: Say.t("Open with", "Abrir con");
                             shape: Shape.open;
                             submenu: true;
-                            hovered => { root.shell-sub-index = -1; root.open-with-y = self.absolute-position.y; root.open-with-by-key = false; root.open-with-shown = true; }
-                            clicked => { root.shell-sub-index = -1; root.open-with-y = self.absolute-position.y; root.open-with-by-key = true; root.open-with-shown = true; }
-                            right-key => { root.shell-sub-index = -1; root.open-with-y = self.absolute-position.y; root.open-with-by-key = true; root.open-with-shown = true; }
+                            hovered => { root.more-shown = false; root.shell-sub-index = -1; root.open-with-y = self.absolute-position.y; root.open-with-by-key = false; root.open-with-shown = true; }
+                            clicked => { root.more-shown = false; root.shell-sub-index = -1; root.open-with-y = self.absolute-position.y; root.open-with-by-key = true; root.open-with-shown = true; }
+                            right-key => { root.more-shown = false; root.shell-sub-index = -1; root.open-with-y = self.absolute-position.y; root.open-with-by-key = true; root.open-with-shown = true; }
                         }
-                        if root.mode >= 2: Choice { text: Say.t("Open file location", "Abrir ubicación"); shape: Shape.up; hovered => { root.open-with-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.locate(); } }
-                        if root.shortcut-selected: Choice { text: Say.t("Open target location", "Abrir ubicación del destino"); shape: Shape.shortcut; hovered => { root.open-with-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.open-target(); } }
-                        if root.folder-selected: Choice { text: Say.t("Open in new tab", "Abrir en otra pestaña"); shape: Shape.tab; key: "Ctrl+Enter"; hovered => { root.open-with-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.open-in-tab(root.selected); } }
+                        if root.mode >= 2: Choice { text: Say.t("Open file location", "Abrir ubicación"); shape: Shape.up; hovered => { root.open-with-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.locate(); } }
+                        if root.shortcut-selected: Choice { text: Say.t("Open target location", "Abrir ubicación del destino"); shape: Shape.shortcut; hovered => { root.open-with-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.open-target(); } }
+                        if root.folder-selected: Choice { text: Say.t("Open in new tab", "Abrir en otra pestaña"); shape: Shape.tab; key: "Ctrl+Enter"; hovered => { root.open-with-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.open-in-tab(root.selected); } }
                         if root.folder-selected: Rectangle {
                             height: 38px;
                             Glyph { x: 12px; side: 18px; commands: Shape.palette; }
@@ -1461,21 +1501,13 @@ export component AppWindow inherits Window {
                                 for info[i] in root.tones: Swatch { side: 24px; tone: info.tone; label: info.name; on: i == root.folder-tone; clicked => { root.close-menu(); root.set-folder-tone(i == root.folder-tone ? -1 : i); } }
                             }
                         }
-                        if root.folder-selected: Choice { text: root.selected-pinned ? Say.t("Unpin from sidebar", "Quitar de la barra lateral") : Say.t("Pin to sidebar", "Fijar en la barra lateral"); shape: root.selected-pinned ? Shape.unpin : Shape.pin; hovered => { root.open-with-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.pin(); } }
-                        Choice { text: Say.t("Compress to ZIP", "Comprimir en ZIP"); shape: Shape.zip; enabled: !root.zip-running; hovered => { root.open-with-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.compress(); } }
-                        Choice { text: Say.t("Copy path", "Copiar ruta"); shape: Shape.link; key: Say.t("Ctrl+Shift+C", "Ctrl+Mayús+C"); hovered => { root.open-with-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.copy-path(); } }
-                        Choice { text: Say.t("Open in Terminal", "Abrir en Terminal"); shape: Shape.terminal; hovered => { root.open-with-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.terminal(); } }
+                        if root.folder-selected: Choice { text: root.selected-pinned ? Say.t("Unpin from sidebar", "Quitar de la barra lateral") : Say.t("Pin to sidebar", "Fijar en la barra lateral"); shape: root.selected-pinned ? Shape.unpin : Shape.pin; hovered => { root.open-with-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.pin(); } }
+                        Choice { text: Say.t("Compress to ZIP", "Comprimir en ZIP"); shape: Shape.zip; enabled: !root.zip-running; hovered => { root.open-with-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.compress(); } }
+                        Choice { text: Say.t("Copy path", "Copiar ruta"); shape: Shape.link; key: Say.t("Ctrl+Shift+C", "Ctrl+Mayús+C"); hovered => { root.open-with-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.copy-path(); } }
+                        Choice { text: Say.t("Open in Terminal", "Abrir en Terminal"); shape: Shape.terminal; hovered => { root.open-with-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.terminal(); } }
                         Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
-                        Choice { text: Say.t("Properties", "Propiedades"); shape: Shape.info; key: "Alt+Enter"; hovered => { root.open-with-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.properties(); } }
-                        if root.show-vscode || root.shell-items.length > 0: Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
-                        if root.show-vscode: Choice {
-                            text: Say.t("Open with Code", "Abrir con Code");
-                            icon: root.vscode-icon;
-                            has-icon: root.has-vscode-icon;
-                            shape: root.has-vscode-icon ? "" : Shape.open;
-                            hovered => { root.open-with-shown = false; root.shell-sub-index = -1; }
-                            clicked => { root.close-menu(); root.open-vscode(); }
-                        }
+                        Choice { text: Say.t("Properties", "Propiedades"); shape: Shape.info; key: "Alt+Enter"; hovered => { root.open-with-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.properties(); } }
+                        if root.shell-items.length > 0: Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
                         for entry in root.shell-items: Rectangle {
                             height: entry.separator ? 9px : 33px * Look.scale;
                             if entry.separator: Rectangle { height: 1px; background: Look.line; }
@@ -1484,14 +1516,20 @@ export component AppWindow inherits Window {
                                 text: entry.text;
                                 icon: entry.icon;
                                 has-icon: entry.has-icon;
-                                shape: entry.has-icon ? "" : Shape.more;
+                                icon-slot: true;
+                                shape: entry.has-icon || entry.no-placeholder ? "" : Shape.action;
                                 enabled: entry.enabled;
                                 submenu: entry.submenu;
+                                pinnable: entry.pin-id != "";
+                                pinned: true;
+                                toggle-pin => { root.toggle-pin(entry.pin-id); }
                                 hovered => {
                                     root.open-with-shown = false;
+                                    root.more-shown = false;
                                     if (entry.submenu) {
                                         root.shell-sub-y = self.absolute-position.y;
                                         root.shell-sub-by-key = false;
+                                        root.shell-sub-from-more = false;
                                         if (root.shell-sub-index != entry.index) {
                                             root.shell-sub-index = entry.index;
                                             root.expand-shell(entry.index);
@@ -1503,8 +1541,10 @@ export component AppWindow inherits Window {
                                 clicked => {
                                     if (entry.submenu) {
                                         root.open-with-shown = false;
+                                        root.more-shown = false;
                                         root.shell-sub-y = self.absolute-position.y;
                                         root.shell-sub-by-key = true;
+                                        root.shell-sub-from-more = false;
                                         root.shell-sub-index = entry.index;
                                         root.expand-shell(entry.index);
                                     } else {
@@ -1515,8 +1555,10 @@ export component AppWindow inherits Window {
                                 right-key => {
                                     if (entry.submenu) {
                                         root.open-with-shown = false;
+                                        root.more-shown = false;
                                         root.shell-sub-y = self.absolute-position.y;
                                         root.shell-sub-by-key = true;
+                                        root.shell-sub-from-more = false;
                                         root.shell-sub-index = entry.index;
                                         root.expand-shell(entry.index);
                                     }
@@ -1524,27 +1566,26 @@ export component AppWindow inherits Window {
                             }
                         }
                         Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
-                        Choice { text: Say.t("Show more options", "Mostrar más opciones"); shape: Shape.more; hovered => { root.open-with-shown = false; root.shell-sub-index = -1; } clicked => { root.more-options(main-menu.x / 1px, main-menu.y / 1px); root.close-menu(); } }
+                        Choice {
+                            text: Say.t("More options", "Más opciones");
+                            shape: Shape.more;
+                            submenu: true;
+                            hovered => { root.open-with-shown = false; root.shell-sub-index = -1; root.more-y = self.absolute-position.y; root.more-by-key = false; root.more-shown = true; }
+                            clicked => { root.open-with-shown = false; root.shell-sub-index = -1; root.more-y = self.absolute-position.y; root.more-by-key = true; root.more-shown = true; }
+                            right-key => { root.open-with-shown = false; root.shell-sub-index = -1; root.more-y = self.absolute-position.y; root.more-by-key = true; root.more-shown = true; }
+                        }
                     }
                     if root.menu == 3 && root.selected < 0: VerticalLayout {
-                        Choice { text: Say.t("New folder", "Nueva carpeta"); shape: Shape.new-folder; key: Say.t("Ctrl+Shift+N", "Ctrl+Mayús+N"); enabled: root.plain-folder; first: true; by-key: root.menu-by-key; hovered => { root.shell-sub-index = -1; } clicked => { root.close-menu(); root.new-folder(); } }
-                        Choice { text: Say.t("Paste", "Pegar"); shape: Shape.paste; key: "Ctrl+V"; enabled: root.can-paste && root.plain-folder; hovered => { root.shell-sub-index = -1; } clicked => { root.close-menu(); root.paste(); } }
-                        Choice { text: root.undo-name; shape: Shape.undo; key: "Ctrl+Z"; enabled: root.can-undo; hovered => { root.shell-sub-index = -1; } clicked => { root.close-menu(); root.undo(); } }
+                        Choice { text: Say.t("New folder", "Nueva carpeta"); shape: Shape.new-folder; key: Say.t("Ctrl+Shift+N", "Ctrl+Mayús+N"); enabled: root.plain-folder; first: true; by-key: root.menu-by-key; hovered => { root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.new-folder(); } }
+                        Choice { text: Say.t("Paste", "Pegar"); shape: Shape.paste; key: "Ctrl+V"; enabled: root.can-paste && root.plain-folder; hovered => { root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.paste(); } }
+                        Choice { text: root.undo-name; shape: Shape.undo; key: "Ctrl+Z"; enabled: root.can-undo; hovered => { root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.undo(); } }
                         Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
-                        Choice { text: Say.t("Select all", "Seleccionar todo"); shape: Shape.check; key: "Ctrl+A"; hovered => { root.shell-sub-index = -1; } clicked => { root.close-menu(); root.mark-all(); } }
-                        Choice { text: Say.t("Refresh", "Actualizar"); shape: Shape.reload; key: "F5"; hovered => { root.shell-sub-index = -1; } clicked => { root.close-menu(); root.refresh(); } }
-                        Choice { text: Say.t("Copy path", "Copiar ruta"); shape: Shape.link; key: Say.t("Ctrl+Shift+C", "Ctrl+Mayús+C"); enabled: root.plain-folder; hovered => { root.shell-sub-index = -1; } clicked => { root.close-menu(); root.copy-path(); } }
-                        Choice { text: Say.t("Open in Terminal", "Abrir en Terminal"); shape: Shape.terminal; enabled: root.plain-folder; hovered => { root.shell-sub-index = -1; } clicked => { root.close-menu(); root.terminal(); } }
-                        Choice { text: Say.t("Properties", "Propiedades"); shape: Shape.info; key: "Alt+Enter"; enabled: root.plain-folder; hovered => { root.shell-sub-index = -1; } clicked => { root.close-menu(); root.properties(); } }
-                        if root.plain-folder && (root.show-vscode || root.shell-items.length > 0): Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
-                        if root.plain-folder && root.show-vscode: Choice {
-                            text: Say.t("Open with Code", "Abrir con Code");
-                            icon: root.vscode-icon;
-                            has-icon: root.has-vscode-icon;
-                            shape: root.has-vscode-icon ? "" : Shape.open;
-                            hovered => { root.shell-sub-index = -1; }
-                            clicked => { root.close-menu(); root.open-vscode(); }
-                        }
+                        Choice { text: Say.t("Select all", "Seleccionar todo"); shape: Shape.check; key: "Ctrl+A"; hovered => { root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.mark-all(); } }
+                        Choice { text: Say.t("Refresh", "Actualizar"); shape: Shape.reload; key: "F5"; hovered => { root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.refresh(); } }
+                        Choice { text: Say.t("Copy path", "Copiar ruta"); shape: Shape.link; key: Say.t("Ctrl+Shift+C", "Ctrl+Mayús+C"); enabled: root.plain-folder; hovered => { root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.copy-path(); } }
+                        Choice { text: Say.t("Open in Terminal", "Abrir en Terminal"); shape: Shape.terminal; enabled: root.plain-folder; hovered => { root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.terminal(); } }
+                        Choice { text: Say.t("Properties", "Propiedades"); shape: Shape.info; key: "Alt+Enter"; enabled: root.plain-folder; hovered => { root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.properties(); } }
+                        if root.plain-folder && root.shell-items.length > 0: Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
                         if root.plain-folder: VerticalLayout {
                             for entry in root.shell-items: Rectangle {
                                 height: entry.separator ? 9px : 33px * Look.scale;
@@ -1554,13 +1595,19 @@ export component AppWindow inherits Window {
                                     text: entry.text;
                                     icon: entry.icon;
                                     has-icon: entry.has-icon;
-                                    shape: entry.has-icon ? "" : Shape.more;
+                                    icon-slot: true;
+                                    shape: entry.has-icon || entry.no-placeholder ? "" : Shape.action;
                                     enabled: entry.enabled;
                                     submenu: entry.submenu;
+                                    pinnable: entry.pin-id != "";
+                                    pinned: true;
+                                    toggle-pin => { root.toggle-pin(entry.pin-id); }
                                     hovered => {
+                                        root.more-shown = false;
                                         if (entry.submenu) {
                                             root.shell-sub-y = self.absolute-position.y;
                                             root.shell-sub-by-key = false;
+                                            root.shell-sub-from-more = false;
                                             if (root.shell-sub-index != entry.index) {
                                                 root.shell-sub-index = entry.index;
                                                 root.expand-shell(entry.index);
@@ -1571,8 +1618,10 @@ export component AppWindow inherits Window {
                                     }
                                     clicked => {
                                         if (entry.submenu) {
+                                            root.more-shown = false;
                                             root.shell-sub-y = self.absolute-position.y;
                                             root.shell-sub-by-key = true;
+                                            root.shell-sub-from-more = false;
                                             root.shell-sub-index = entry.index;
                                             root.expand-shell(entry.index);
                                         } else {
@@ -1582,8 +1631,10 @@ export component AppWindow inherits Window {
                                     }
                                     right-key => {
                                         if (entry.submenu) {
+                                            root.more-shown = false;
                                             root.shell-sub-y = self.absolute-position.y;
                                             root.shell-sub-by-key = true;
+                                            root.shell-sub-from-more = false;
                                             root.shell-sub-index = entry.index;
                                             root.expand-shell(entry.index);
                                         }
@@ -1592,7 +1643,15 @@ export component AppWindow inherits Window {
                             }
                         }
                         Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
-                        Choice { text: Say.t("Show more options", "Mostrar más opciones"); shape: Shape.more; enabled: root.plain-folder; hovered => { root.shell-sub-index = -1; } clicked => { root.more-options(main-menu.x / 1px, main-menu.y / 1px); root.close-menu(); } }
+                        Choice {
+                            text: Say.t("More options", "Más opciones");
+                            shape: Shape.more;
+                            submenu: true;
+                            enabled: root.plain-folder;
+                            hovered => { root.shell-sub-index = -1; root.more-y = self.absolute-position.y; root.more-by-key = false; root.more-shown = true; }
+                            clicked => { root.shell-sub-index = -1; root.more-y = self.absolute-position.y; root.more-by-key = true; root.more-shown = true; }
+                            right-key => { root.shell-sub-index = -1; root.more-y = self.absolute-position.y; root.more-by-key = true; root.more-shown = true; }
+                        }
                     }
                     if root.menu == 5: VerticalLayout {
                         Choice { text: Say.t("Restore", "Restaurar"); shape: Shape.undo; enabled: root.can-restore; first: true; by-key: root.menu-by-key; clicked => { root.close-menu(); root.restore(); } }
@@ -1642,9 +1701,95 @@ export component AppWindow inherits Window {
                     }
                 }
             }
-            if root.menu == 3 && root.shell-sub-index >= 0 && root.shell-sub-items.length > 0 && !root.closing: Rectangle {
-                property <length> sub-width: 260px * Look.scale;
+            more-menu := Rectangle {
+                visible: root.menu == 3 && root.more-shown && !root.closing;
+                property <length> sub-width: 286px * Look.scale;
                 x: main-menu.x + main-menu.width + sub-width <= root.width - 8px ? main-menu.x + main-menu.width - 4px : max(8px, main-menu.x - sub-width + 4px);
+                y: clamp(root.more-y - 6px, 8px, max(8px, root.height - more-rows.preferred-height - 8px));
+                width: sub-width;
+                height: more-rows.preferred-height;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: Look.line;
+                background: Look.menu;
+                drop-shadow-blur: 24px;
+                drop-shadow-offset-y: 8px;
+                drop-shadow-color: #000000.with-alpha(0.25);
+                clip: true;
+                TouchArea { }
+                more-rows := VerticalLayout {
+                    padding: 6px;
+                    for entry[i] in root.more-items: Rectangle {
+                        height: entry.separator ? 9px : 33px * Look.scale;
+                        if entry.separator: Rectangle { height: 1px; background: Look.line; }
+                        if !entry.separator: Choice {
+                            width: 100%;
+                            text: entry.text;
+                            icon: entry.icon;
+                            has-icon: entry.has-icon;
+                            icon-slot: true;
+                            shape: entry.has-icon || entry.no-placeholder ? "" : Shape.action;
+                            enabled: entry.enabled;
+                            submenu: entry.submenu;
+                            pinnable: entry.pin-id != "";
+                            pinned: false;
+                            first: i == 0;
+                            by-key: root.more-by-key;
+                            toggle-pin => { root.toggle-pin(entry.pin-id); }
+                            left-key => { root.more-shown = false; root.more-by-key = false; root.shell-sub-index = -1; }
+                            hovered => {
+                                if (entry.submenu) {
+                                    root.shell-sub-y = self.absolute-position.y;
+                                    root.shell-sub-by-key = false;
+                                    root.shell-sub-from-more = true;
+                                    if (root.shell-sub-index != entry.index) {
+                                        root.shell-sub-index = entry.index;
+                                        root.expand-shell(entry.index);
+                                    }
+                                } else {
+                                    root.shell-sub-index = -1;
+                                }
+                            }
+                            clicked => {
+                                if (entry.submenu) {
+                                    root.shell-sub-y = self.absolute-position.y;
+                                    root.shell-sub-by-key = true;
+                                    root.shell-sub-from-more = true;
+                                    root.shell-sub-index = entry.index;
+                                    root.expand-shell(entry.index);
+                                } else {
+                                    root.invoke-shell(entry.id);
+                                    root.close-menu();
+                                }
+                            }
+                            right-key => {
+                                if (entry.submenu) {
+                                    root.shell-sub-y = self.absolute-position.y;
+                                    root.shell-sub-by-key = true;
+                                    root.shell-sub-from-more = true;
+                                    root.shell-sub-index = entry.index;
+                                    root.expand-shell(entry.index);
+                                }
+                            }
+                        }
+                    }
+                    if root.more-items.length > 0: Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
+                    Choice {
+                        text: Say.t("Open Windows menu", "Abrir menú de Windows");
+                        shape: Shape.open;
+                        first: root.more-items.length == 0;
+                        by-key: root.more-by-key;
+                        hovered => { root.shell-sub-index = -1; }
+                        left-key => { root.more-shown = false; root.more-by-key = false; root.shell-sub-index = -1; }
+                        clicked => { root.more-options(main-menu.x / 1px, main-menu.y / 1px); root.close-menu(); }
+                    }
+                }
+            }
+            if root.menu == 3 && root.shell-sub-index >= 0 && root.shell-sub-items.length > 0 && !root.closing: Rectangle {
+                property <length> sub-width: 268px * Look.scale;
+                property <length> anchor-x: root.shell-sub-from-more ? more-menu.x : main-menu.x;
+                property <length> anchor-w: root.shell-sub-from-more ? more-menu.width : main-menu.width;
+                x: anchor-x + anchor-w + sub-width <= root.width - 8px ? anchor-x + anchor-w - 4px : max(8px, anchor-x - sub-width + 4px);
                 y: clamp(root.shell-sub-y - 6px, 8px, max(8px, root.height - shell-sub-rows.preferred-height - 8px));
                 width: sub-width;
                 height: shell-sub-rows.preferred-height;
@@ -1667,7 +1812,8 @@ export component AppWindow inherits Window {
                             text: entry.text;
                             icon: entry.icon;
                             has-icon: entry.has-icon;
-                            shape: entry.has-icon ? "" : Shape.more;
+                            icon-slot: true;
+                            shape: entry.has-icon || entry.no-placeholder ? "" : Shape.action;
                             enabled: entry.enabled;
                             first: i == 0;
                             by-key: root.shell-sub-by-key;

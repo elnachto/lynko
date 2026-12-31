@@ -85,12 +85,6 @@ pub fn open_with(_paths: &[String], _extension: &str, _app_id: &str) {}
 
 pub fn choose_app(_path: &str, _owner: isize) {}
 
-pub fn vscode_path() -> Option<String> {
-    None
-}
-
-pub fn open_with_vscode(_exe: &str, _targets: &[String]) {}
-
 pub fn is_elevated() -> bool {
     false
 }

@@ -27,6 +27,7 @@ pub struct Drive {
     pub free: u64,
 }
 
+#[derive(Clone)]
 pub struct Picture {
     pub width: u32,
     pub height: u32,
@@ -49,6 +50,7 @@ pub enum MenuOutcome {
     Hung,
 }
 
+#[derive(Clone)]
 pub struct ShellItem {
     pub id: u32,
     pub index: u32,
@@ -57,10 +59,13 @@ pub struct ShellItem {
     pub enabled: bool,
     pub submenu: bool,
     pub separator: bool,
+    pub modern: bool,
+    pub pin_id: String,
+    pub blurry_omitted: bool,
 }
 
 pub enum ShellMenuEvent {
-    Items { items: Vec<ShellItem>, has_vscode: bool },
+    Items(Vec<ShellItem>),
     Submenu { index: u32, items: Vec<ShellItem> },
     Done(MenuOutcome),
 }
