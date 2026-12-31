@@ -65,7 +65,11 @@ pub struct ShellItem {
 }
 
 pub enum ShellMenuEvent {
-    Items(Vec<ShellItem>),
+    Items {
+        items: Vec<ShellItem>,
+        timed_out: Vec<String>,
+    },
+    LateItems(Vec<ShellItem>),
     Submenu { index: u32, items: Vec<ShellItem> },
     Done(MenuOutcome),
 }

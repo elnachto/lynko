@@ -85,6 +85,22 @@ pub fn local_to_utc(local_seconds: i64) -> i64 {
     local_seconds
 }
 
+pub fn perceived_type(_extension: &str) -> String {
+    String::new()
+}
+
+pub struct MenuRegistryWatch;
+
+impl MenuRegistryWatch {
+    pub fn start(_on_change: impl Fn() + Send + 'static) -> Option<Self> {
+        None
+    }
+
+    pub fn generation(&self) -> u64 {
+        0
+    }
+}
+
 pub fn local_time(seconds: i64) -> i64 {
     seconds
 }

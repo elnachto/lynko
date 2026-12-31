@@ -12,7 +12,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{implement, w, Interface, IUnknown, BOOL, GUID, HSTRING, PCSTR, PCWSTR, PSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -67,6 +67,8 @@ const SUBMENU_BASE: u32 = 0x10000;
 const MODERN_SUB_TAG: u32 = 0x10000;
 const MODERN_SUB_BASE: u32 = 0x20000;
 const INITIAL_TIMEOUT: Duration = Duration::from_millis(3500);
+const MODERN_WAIT_AFTER_CLASSIC: Duration = Duration::from_millis(120);
+const PROBE_BUDGET: Duration = Duration::from_millis(150);
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
 const INVOKE_HANG_LIMIT: Duration = Duration::from_secs(15);
 
@@ -119,7 +121,7 @@ const HIDDEN_VERBS: &[&str] = &[
 
 static NATIVE_BUSY: AtomicBool = AtomicBool::new(false);
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MenuRequest {
     paths: Vec<String>,
@@ -175,7 +177,14 @@ struct WireItem {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind")]
 enum WireReply {
-    Items { items: Vec<WireItem> },
+    Items {
+        items: Vec<WireItem>,
+        #[serde(default)]
+        timed_out: Vec<String>,
+    },
+    LateItems {
+        items: Vec<WireItem>,
+    },
     Submenu { index: u32, items: Vec<WireItem> },
     Ready,
     Invoked,
@@ -519,9 +528,12 @@ fn run_session(
             break false;
         }
         match rx.recv_timeout(left.min(Duration::from_millis(25))) {
-            Ok(WireReply::Items { items }) => {
+            Ok(WireReply::Items { items, timed_out }) => {
                 if !shared.closed.load(Ordering::Acquire) {
-                    on_event(ShellMenuEvent::Items(from_wire(items)));
+                    on_event(ShellMenuEvent::Items {
+                        items: from_wire(items),
+                        timed_out,
+                    });
                 }
                 break true;
             }
@@ -537,7 +549,10 @@ fn run_session(
         let _ = child.kill();
         let _ = child.wait();
         if !shared.closed.load(Ordering::Acquire) {
-            on_event(ShellMenuEvent::Items(Vec::new()));
+            on_event(ShellMenuEvent::Items {
+                items: Vec::new(),
+                timed_out: Vec::new(),
+            });
         }
         return;
     }
@@ -572,6 +587,11 @@ fn run_session(
                 WireReply::Closed => {
                     stage = "closed";
                     closed_at = Some(Instant::now());
+                }
+                WireReply::LateItems { items } => {
+                    if !shared.closed.load(Ordering::Acquire) {
+                        on_event(ShellMenuEvent::LateItems(from_wire(items)));
+                    }
                 }
                 WireReply::Items { .. } => {}
             }
@@ -1621,120 +1641,240 @@ struct ModernEntry {
     clsid: String,
 }
 
-unsafe fn query_modern_commands(
-    packages: &[PackageInfo],
-    selection: &SelectionKind,
+struct ModernShared {
+    modern_clsids: HashSet<String>,
+    planned_pins: Vec<String>,
+    finished_pins: HashSet<String>,
+    pending_items: Vec<(String, usize, WireItem)>,
+    succeeded_packages: Vec<PackageInfo>,
+    failed_packages: Vec<PackageInfo>,
+    published: bool,
+    all_done: bool,
+}
+
+enum ModernCmd {
+    Expand {
+        slot: u32,
+        reply: mpsc::Sender<Vec<WireItem>>,
+    },
+    Invoke {
+        slot: u32,
+        released: Arc<AtomicBool>,
+        reply: mpsc::Sender<bool>,
+    },
+    Stop,
+}
+
+struct ModernWorker {
+    shared: Arc<(Mutex<ModernShared>, Condvar)>,
+    cmd_tx: mpsc::Sender<ModernCmd>,
+}
+
+fn spawn_modern_worker(request: MenuRequest, icon_size: u32, is_dark: bool) -> ModernWorker {
+    let shared = Arc::new((
+        Mutex::new(ModernShared {
+            modern_clsids: HashSet::new(),
+            planned_pins: Vec::new(),
+            finished_pins: HashSet::new(),
+            pending_items: Vec::new(),
+            succeeded_packages: Vec::new(),
+            failed_packages: Vec::new(),
+            published: false,
+            all_done: false,
+        }),
+        Condvar::new(),
+    ));
+    let worker_shared = Arc::clone(&shared);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<ModernCmd>();
+    std::thread::spawn(move || unsafe {
+        let ole_ok = OleInitialize(None).is_ok();
+        let selection = classify_selection(&request);
+        let shell_items = build_shell_item_array(&request);
+        let (packages, modern_clsids) = discover_modern_packages();
+        let mut planned_pins = Vec::new();
+        for pkg in &packages {
+            for verb in matching_package_verbs(pkg, &selection) {
+                if !verb.verb_id.eq_ignore_ascii_case("openterminalhere") {
+                    planned_pins.push(format!("pkg:{}:{}", pkg.family, verb.verb_id.to_ascii_lowercase()));
+                }
+            }
+        }
+        if let Ok(mut state) = worker_shared.0.lock() {
+            state.modern_clsids = modern_clsids;
+            state.planned_pins = planned_pins;
+            worker_shared.1.notify_all();
+        }
+        let mut store: Vec<ModernEntry> = Vec::new();
+        let mut discovery_idx = 0usize;
+        let is_bg = matches!(selection, SelectionKind::Background);
+        for pkg in &packages {
+            let matched_verbs = matching_package_verbs(pkg, &selection);
+            if matched_verbs.is_empty() {
+                continue;
+            }
+            let mut pkg_succeeded = false;
+            for verb in matched_verbs {
+                if verb.verb_id.eq_ignore_ascii_case("openterminalhere") {
+                    pkg_succeeded = true;
+                    continue;
+                }
+                let pin_id = format!("pkg:{}:{}", pkg.family, verb.verb_id.to_ascii_lowercase());
+                let produced = query_one_modern_verb(
+                    pkg,
+                    verb,
+                    shell_items.as_ref(),
+                    is_bg,
+                    icon_size,
+                    is_dark,
+                    &mut store,
+                    &pin_id,
+                );
+                let mut late_item = None;
+                if let Ok(mut state) = worker_shared.0.lock() {
+                    state.finished_pins.insert(pin_id);
+                    if let Some(item) = produced {
+                        pkg_succeeded = true;
+                        let idx = discovery_idx;
+                        discovery_idx += 1;
+                        if state.published {
+                            late_item = Some(item);
+                        } else {
+                            state.pending_items.push((verb.clsid.clone(), idx, item));
+                        }
+                    }
+                }
+                if let Some(item) = late_item {
+                    send_reply(&WireReply::LateItems { items: vec![item] });
+                }
+            }
+            if let Ok(mut state) = worker_shared.0.lock() {
+                if !state.published {
+                    if pkg_succeeded {
+                        state.succeeded_packages.push(pkg.clone());
+                    } else {
+                        state.failed_packages.push(pkg.clone());
+                    }
+                }
+            }
+        }
+        if let Ok(mut state) = worker_shared.0.lock() {
+            state.all_done = true;
+            worker_shared.1.notify_all();
+        }
+        while let Ok(cmd) = cmd_rx.recv() {
+            match cmd {
+                ModernCmd::Expand { slot, reply } => {
+                    let items = expand_modern_submenu(
+                        slot,
+                        shell_items.as_ref(),
+                        icon_size,
+                        is_dark,
+                        &mut store,
+                    );
+                    let _ = reply.send(items);
+                }
+                ModernCmd::Invoke { slot, released, reply } => {
+                    let ok = if let Some(entry) = store.get(slot as usize) {
+                        invoke_modern_command(&entry.cmd, shell_items.as_ref(), &released);
+                        true
+                    } else {
+                        false
+                    };
+                    let _ = reply.send(ok);
+                }
+                ModernCmd::Stop => break,
+            }
+        }
+        drop(store);
+        drop(shell_items);
+        finish_messages();
+        CoFreeUnusedLibrariesEx(0, None);
+        if ole_ok {
+            OleUninitialize();
+        }
+    });
+    ModernWorker { shared, cmd_tx }
+}
+
+unsafe fn query_one_modern_verb(
+    pkg: &PackageInfo,
+    verb: &PackageVerb,
     shell_items: Option<&IShellItemArray>,
-    classic_order: &HashMap<String, usize>,
+    is_bg: bool,
     icon_size: u32,
     is_dark: bool,
     store: &mut Vec<ModernEntry>,
-) -> (Vec<WireItem>, Vec<PackageInfo>) {
-    let mut collected: Vec<(usize, usize, WireItem)> = Vec::new();
-    let mut failed_packages: Vec<PackageInfo> = Vec::new();
-    let mut discovery_idx = 0usize;
-    for pkg in packages {
-        let matched_verbs = matching_package_verbs(pkg, selection);
-        if matched_verbs.is_empty() {
-            continue;
-        }
-        let mut pkg_succeeded = false;
-        for verb in matched_verbs {
-            if verb.verb_id.eq_ignore_ascii_case("openterminalhere") {
-                pkg_succeeded = true;
-                continue;
-            }
-            let Ok(guid) = CLSIDFromString(&HSTRING::from(&verb.clsid)) else {
-                continue;
-            };
-            let Ok(cmd) = CoCreateInstance::<_, IExplorerCommand>(&guid, None, CLSCTX_ALL) else {
-                continue;
-            };
-            if let Some(items) = shell_items {
-                if let Ok(sel) = cmd.cast::<IObjectWithSelection>() {
-                    let _ = sel.SetSelection(items);
-                }
-            }
-            let is_bg = matches!(selection, SelectionKind::Background);
-            let state_res = match shell_items {
-                Some(items) => cmd
-                    .GetState(items, true)
-                    .or_else(|_| cmd.GetState(items, false))
-                    .or_else(|err| if is_bg { cmd.GetState(None, true) } else { Err(err) }),
-                None => cmd.GetState(None, true).or_else(|_| cmd.GetState(None, false)),
-            };
-            let state = match state_res {
-                Ok(value) => value,
-                Err(err) if err.code().0 as u32 == 0x8000_4001 => 0,
-                Err(_) => {
-                    continue;
-                }
-            };
-            if (state & ECS_HIDDEN.0 as u32) != 0 {
-                continue;
-            }
-            let flags = cmd.GetFlags().unwrap_or(0);
-            if (flags & ECF_ISSEPARATOR_FLAG) != 0 {
-                continue;
-            }
-            let raw_title = match shell_items {
-                Some(items) => cmd
-                    .GetTitle(items)
-                    .or_else(|err| if is_bg { cmd.GetTitle(None) } else { Err(err) }),
-                None => cmd.GetTitle(None),
-            };
-            let title = raw_title.ok().map(|raw| clean_label(&take_pwstr(raw))).unwrap_or_default();
-            if title.is_empty() {
-                continue;
-            }
-            let has_sub = (flags & ECF_HASSUBCOMMANDS.0 as u32) != 0;
-            let enabled = (state & ECS_DISABLED.0 as u32) == 0;
-            let declared_icon = match shell_items {
-                Some(items) => cmd
-                    .GetIcon(items)
-                    .or_else(|err| if is_bg { cmd.GetIcon(None) } else { Err(err) }),
-                None => cmd.GetIcon(None),
-            }
-            .ok()
-            .map(|raw| take_pwstr(raw))
-            .unwrap_or_default();
-            let icon = package_logo_icon(pkg, icon_size, is_dark)
-                .or_else(|| resolve_package_icon_spec(pkg, &declared_icon, icon_size, "GetIcon"))
-                .or_else(|| package_binary_icon(pkg, &verb.clsid, icon_size))
-                .map(to_wire_icon);
-            let slot = store.len() as u32;
-            store.push(ModernEntry {
-                cmd,
-                pkg: pkg.clone(),
-                clsid: verb.clsid.clone(),
-            });
-            let pin_id = format!("pkg:{}:{}", pkg.family, verb.verb_id.to_ascii_lowercase());
-            let order_key = classic_order.get(&verb.clsid).copied().unwrap_or(usize::MAX);
-            collected.push((
-                order_key,
-                discovery_idx,
-                WireItem {
-                    id: MODERN_CMD_BASE + slot,
-                    index: if has_sub { MODERN_SUB_TAG + slot } else { 0 },
-                    text: title,
-                    icon,
-                    builtin_shape: String::new(),
-                    enabled,
-                    submenu: has_sub,
-                    separator: false,
-                    modern: true,
-                    pin_id,
-                },
-            ));
-            pkg_succeeded = true;
-            discovery_idx += 1;
-        }
-        if !pkg_succeeded {
-            failed_packages.push(pkg.clone());
+    pin_id: &str,
+) -> Option<WireItem> {
+    let guid = CLSIDFromString(&HSTRING::from(&verb.clsid)).ok()?;
+    let cmd = CoCreateInstance::<_, IExplorerCommand>(&guid, None, CLSCTX_ALL).ok()?;
+    if let Some(items) = shell_items {
+        if let Ok(sel) = cmd.cast::<IObjectWithSelection>() {
+            let _ = sel.SetSelection(items);
         }
     }
-    collected.sort_by_key(|(order, disc, _)| (*order, *disc));
-    (collected.into_iter().map(|(_, _, item)| item).collect(), failed_packages)
+    let state_res = match shell_items {
+        Some(items) => cmd
+            .GetState(items, true)
+            .or_else(|_| cmd.GetState(items, false))
+            .or_else(|err| if is_bg { cmd.GetState(None, true) } else { Err(err) }),
+        None => cmd.GetState(None, true).or_else(|_| cmd.GetState(None, false)),
+    };
+    let state = match state_res {
+        Ok(value) => value,
+        Err(err) if err.code().0 as u32 == 0x8000_4001 => 0,
+        Err(_) => return None,
+    };
+    if (state & ECS_HIDDEN.0 as u32) != 0 {
+        return None;
+    }
+    let flags = cmd.GetFlags().unwrap_or(0);
+    if (flags & ECF_ISSEPARATOR_FLAG) != 0 {
+        return None;
+    }
+    let raw_title = match shell_items {
+        Some(items) => cmd
+            .GetTitle(items)
+            .or_else(|err| if is_bg { cmd.GetTitle(None) } else { Err(err) }),
+        None => cmd.GetTitle(None),
+    };
+    let title = raw_title.ok().map(|raw| clean_label(&take_pwstr(raw))).unwrap_or_default();
+    if title.is_empty() {
+        return None;
+    }
+    let has_sub = (flags & ECF_HASSUBCOMMANDS.0 as u32) != 0;
+    let enabled = (state & ECS_DISABLED.0 as u32) == 0;
+    let declared_icon = match shell_items {
+        Some(items) => cmd
+            .GetIcon(items)
+            .or_else(|err| if is_bg { cmd.GetIcon(None) } else { Err(err) }),
+        None => cmd.GetIcon(None),
+    }
+    .ok()
+    .map(|raw| take_pwstr(raw))
+    .unwrap_or_default();
+    let icon = package_logo_icon(pkg, icon_size, is_dark)
+        .or_else(|| resolve_package_icon_spec(pkg, &declared_icon, icon_size, "GetIcon"))
+        .or_else(|| package_binary_icon(pkg, &verb.clsid, icon_size))
+        .map(to_wire_icon);
+    let slot = store.len() as u32;
+    store.push(ModernEntry {
+        cmd,
+        pkg: pkg.clone(),
+        clsid: verb.clsid.clone(),
+    });
+    Some(WireItem {
+        id: MODERN_CMD_BASE + slot,
+        index: if has_sub { MODERN_SUB_TAG + slot } else { 0 },
+        text: title,
+        icon,
+        builtin_shape: String::new(),
+        enabled,
+        submenu: has_sub,
+        separator: false,
+        modern: true,
+        pin_id: pin_id.to_string(),
+    })
 }
 
 unsafe fn expand_modern_submenu(
@@ -2207,7 +2347,16 @@ unsafe fn probe_shellex_handlers(
     let mut hkey = HKEY::default();
     let has_key = RegOpenKeyExW(HKEY_CLASSES_ROOT, scope_key_name, Some(0), KEY_READ, &mut hkey).is_ok();
 
+    let probe_started = Instant::now();
     for (clsid, dll) in handlers {
+        if probe_started.elapsed() > PROBE_BUDGET {
+            break;
+        }
+        let dll_path = Path::new(dll);
+        let in_sys = !dll.is_empty() && is_system_directory(dll_path.parent().unwrap_or(dll_path));
+        if in_sys && builtin_verb_shape("", Some(clsid.as_str())).is_empty() {
+            continue;
+        }
         let Ok(guid) = CLSIDFromString(&HSTRING::from(clsid)) else { continue };
         let Ok(init) = CoCreateInstance::<_, IShellExtInit>(&guid, None, CLSCTX_INPROC_SERVER)
             .or_else(|_| CoCreateInstance::<_, IShellExtInit>(&guid, None, CLSCTX_ALL))
@@ -2404,15 +2553,15 @@ fn path_inside_dir(file: &str, dir: &Path) -> bool {
     file_low == dir_low || file_low.starts_with(&format!("{dir_low}\\"))
 }
 
-fn match_failed_modern_package<'a>(
-    failed_modern: &'a [PackageInfo],
+fn match_package_for_shellex<'a>(
+    packages: &'a [PackageInfo],
     matched: Option<&ShellexMatch>,
 ) -> Option<&'a PackageInfo> {
     let dll = &matched?.dll;
     if dll.is_empty() {
         return None;
     }
-    failed_modern
+    packages
         .iter()
         .find(|pkg| path_inside_dir(dll, &pkg.package_root) || path_inside_dir(dll, &pkg.install_dir))
 }
@@ -2456,6 +2605,8 @@ unsafe fn read_classic_items(
     static_verbs: &HashSet<String>,
     shellex_map: &HashMap<String, ShellexMatch>,
     modern_clsids: &HashSet<String>,
+    succeeded_modern: &[PackageInfo],
+    modern_titles: &HashSet<String>,
     failed_modern: &[PackageInfo],
     sendto_map: Option<&HashMap<String, String>>,
     fallback_icon: Option<&ResolvedIcon>,
@@ -2538,8 +2689,14 @@ unsafe fn read_classic_items(
 
         let label_low = text.to_lowercase();
         let matched = if root { shellex_map.get(&label_low) } else { None };
+        if root
+            && modern_titles.contains(&label_low)
+            && match_package_for_shellex(succeeded_modern, matched).is_some()
+        {
+            continue;
+        }
         let promoted_pkg = if root {
-            match_failed_modern_package(failed_modern, matched)
+            match_package_for_shellex(failed_modern, matched)
         } else {
             None
         };
@@ -2769,13 +2926,11 @@ unsafe fn execute_session(
     };
     let icon_size = menu_icon_pixels();
     let is_dark = dark().unwrap_or(false);
-    let selection = classify_selection(request);
+    let modern_worker = spawn_modern_worker(request.clone(), icon_size, is_dark);
     let shell_items = build_shell_item_array(request);
-    let (packages, modern_clsids) = discover_modern_packages();
 
     let scopes = registry_scopes(request);
     let static_verbs = collect_static_verbs(&scopes);
-    let shellex_handlers = collect_shellex_handlers(&scopes, &modern_clsids);
 
     let classic_menu = bind_context_menu(request, hwnd);
     let popup = CreatePopupMenu().ok();
@@ -2796,35 +2951,64 @@ unsafe fn execute_session(
             popup_ready = true;
             cm2 = menu.cast::<IContextMenu2>().ok();
             cm3 = menu.cast::<IContextMenu3>().ok();
-            let count = GetMenuItemCount(Some(popup_handle)).max(0) as u32;
-            for i in 0..count {
-                let mut mii: MENUITEMINFOW = zeroed();
-                mii.cbSize = size_of::<MENUITEMINFOW>() as u32;
-                mii.fMask = MIIM_ID;
-                if GetMenuItemInfoW(popup_handle, i, true, &mut mii).is_ok() {
-                    let verb = canonical_verb(menu, mii.wID);
-                    if looks_like_braced_guid(&verb)
-                        && (modern_clsids.contains(&verb) || is_packaged_clsid(&verb))
-                    {
-                        modern_order.entry(verb).or_insert(i as usize);
-                    }
-                }
-            }
         }
     }
 
-    let mut modern_store: Vec<ModernEntry> = Vec::new();
-    let (modern_items, failed_modern) = query_modern_commands(
-        &packages,
-        &selection,
-        shell_items.as_ref(),
-        &modern_order,
-        icon_size,
-        is_dark,
-        &mut modern_store,
-    );
+    let (modern_clsids, pending_modern, succeeded_modern, failed_modern, timed_out) = {
+        let (lock, cvar) = &*modern_worker.shared;
+        let deadline = Instant::now() + MODERN_WAIT_AFTER_CLASSIC;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while !guard.all_done {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            guard = match cvar.wait_timeout(guard, left) {
+                Ok((g, _)) => g,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+        guard.published = true;
+        let clsids = guard.modern_clsids.clone();
+        let pending = std::mem::take(&mut guard.pending_items);
+        let succeeded = std::mem::take(&mut guard.succeeded_packages);
+        let failed = std::mem::take(&mut guard.failed_packages);
+        let timed_out: Vec<String> = if guard.all_done {
+            Vec::new()
+        } else {
+            guard
+                .planned_pins
+                .iter()
+                .filter(|pin| !guard.finished_pins.contains(*pin))
+                .cloned()
+                .collect()
+        };
+        (clsids, pending, succeeded, failed, timed_out)
+    };
+    let modern_titles: HashSet<String> = pending_modern
+        .iter()
+        .map(|(_, _, item)| item.text.to_lowercase())
+        .collect();
 
     if let (Some(menu), Some(popup_handle)) = (&classic_menu, popup.filter(|_| popup_ready)) {
+        let count = GetMenuItemCount(Some(popup_handle)).max(0) as u32;
+        for i in 0..count {
+            let mut mii: MENUITEMINFOW = zeroed();
+            mii.cbSize = size_of::<MENUITEMINFOW>() as u32;
+            mii.fMask = MIIM_ID;
+            if GetMenuItemInfoW(popup_handle, i, true, &mut mii).is_ok() {
+                let verb = canonical_verb(menu, mii.wID);
+                if looks_like_braced_guid(&verb)
+                    && (modern_clsids.contains(&verb) || is_packaged_clsid(&verb))
+                {
+                    modern_order.entry(verb).or_insert(i as usize);
+                }
+            }
+        }
+        let shellex_handlers = collect_shellex_handlers(&scopes, &modern_clsids);
         let (mut shellex_map, probed_clsids) =
             probe_shellex_handlers(request, shell_items.as_ref(), &shellex_handlers, flags);
         match_unprobed_shellex_resources(
@@ -2841,6 +3025,8 @@ unsafe fn execute_session(
             &static_verbs,
             &shellex_map,
             &modern_clsids,
+            &succeeded_modern,
+            &modern_titles,
             &failed_modern,
             None,
             None,
@@ -2852,10 +3038,23 @@ unsafe fn execute_session(
         classic_sub_icons = sub_icons;
     }
 
+    let mut modern_sorted: Vec<(usize, usize, WireItem)> = pending_modern
+        .into_iter()
+        .map(|(clsid, disc, item)| {
+            let order_key = modern_order.get(&clsid).copied().unwrap_or(usize::MAX);
+            (order_key, disc, item)
+        })
+        .collect();
+    modern_sorted.sort_by_key(|(order, disc, _)| (*order, *disc));
+    let modern_items: Vec<WireItem> = modern_sorted.into_iter().map(|(_, _, item)| item).collect();
+
     let mut all_items = Vec::with_capacity(modern_items.len() + classic_items.len());
     all_items.extend(modern_items);
     all_items.extend(classic_items);
-    send_reply(&WireReply::Items { items: all_items });
+    send_reply(&WireReply::Items {
+        items: all_items,
+        timed_out,
+    });
 
     let slot = Box::new(HandlerSlot {
         cm2: cm2.clone(),
@@ -2907,13 +3106,19 @@ unsafe fn execute_session(
             }
             Some(value) if value >= MODERN_SUB_BASE => {
                 let slot_idx = value - MODERN_SUB_BASE;
-                let sub_items = expand_modern_submenu(
-                    slot_idx,
-                    shell_items.as_ref(),
-                    icon_size,
-                    is_dark,
-                    &mut modern_store,
-                );
+                let (reply_tx, reply_rx) = mpsc::channel();
+                let sub_items = if modern_worker
+                    .cmd_tx
+                    .send(ModernCmd::Expand {
+                        slot: slot_idx,
+                        reply: reply_tx,
+                    })
+                    .is_ok()
+                {
+                    reply_rx.recv_timeout(Duration::from_millis(1500)).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 send_reply(&WireReply::Submenu {
                     index: MODERN_SUB_TAG + slot_idx,
                     items: sub_items,
@@ -2936,6 +3141,7 @@ unsafe fn execute_session(
                         }
                         finish_messages();
                         let sendto = sendto_cache.get_or_insert_with(build_sendto_icon_map);
+                        let empty_titles = HashSet::new();
                         read_classic_items(
                             sub,
                             menu,
@@ -2943,6 +3149,8 @@ unsafe fn execute_session(
                             &static_verbs,
                             &HashMap::new(),
                             &modern_clsids,
+                            &[],
+                            &empty_titles,
                             &[],
                             Some(sendto),
                             classic_sub_icons.get(&index),
@@ -2963,9 +3171,18 @@ unsafe fn execute_session(
                 });
             }
             Some(id) if (MODERN_CMD_BASE..SUBMENU_BASE).contains(&id) => {
-                let idx = (id - MODERN_CMD_BASE) as usize;
-                if let Some(entry) = modern_store.get(idx) {
-                    invoke_modern_command(&entry.cmd, shell_items.as_ref(), released);
+                let idx = id - MODERN_CMD_BASE;
+                let (reply_tx, reply_rx) = mpsc::channel();
+                let ok = modern_worker
+                    .cmd_tx
+                    .send(ModernCmd::Invoke {
+                        slot: idx,
+                        released: Arc::clone(released),
+                        reply: reply_tx,
+                    })
+                    .is_ok()
+                    && reply_rx.recv().unwrap_or(false);
+                if ok {
                     invoked = true;
                 } else {
                     send_reply(&WireReply::Closed);
@@ -2990,7 +3207,7 @@ unsafe fn execute_session(
     if let Some(popup_handle) = popup {
         let _ = DestroyMenu(popup_handle);
     }
-    drop(modern_store);
+    let _ = modern_worker.cmd_tx.send(ModernCmd::Stop);
     drop(shell_items);
     drop(cm3);
     drop(cm2);

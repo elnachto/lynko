@@ -116,9 +116,51 @@ struct PreloadedMenu {
     paths: Vec<String>,
     folder: String,
     extended: bool,
+    cache_key: MenuCacheKey,
+    cache_gen: u64,
     session: system::ShellMenuSession,
     items: Option<Vec<system::ShellItem>>,
     turn: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum MenuItemKind {
+    Background,
+    Drive,
+    Folder,
+    File { ext: String, perceived: String },
+    Multi { all_folders: bool, same_ext: Option<(String, String)> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MenuCacheKey {
+    kind: MenuItemKind,
+    extended: bool,
+    icon_px: u32,
+    dark: bool,
+}
+
+#[derive(Clone)]
+struct CachedMenu {
+    items: Vec<system::ShellItem>,
+    submenus: HashMap<String, Vec<system::ShellItem>>,
+}
+
+enum PendingShellAction {
+    Invoke {
+        pin_id: String,
+        text: String,
+        fallback_id: u32,
+    },
+    InvokeSub {
+        parent_key: String,
+        child_text: String,
+        fallback_id: u32,
+    },
+    Expand {
+        parent_key: String,
+        display_index: u32,
+    },
 }
 
 struct CompressOptionsState {
@@ -216,8 +258,22 @@ struct Explorer {
     shell_session: RefCell<Option<system::ShellMenuSession>>,
     shell_turn: Cell<u64>,
     shell_raw_items: RefCell<Vec<system::ShellItem>>,
+    shell_live_items: RefCell<Vec<system::ShellItem>>,
     shell_sub_cache: RefCell<HashMap<u32, Vec<ShellEntry>>>,
+    shell_live_subs: RefCell<HashMap<u32, Vec<system::ShellItem>>>,
+    shell_cached_subs: RefCell<HashMap<u32, (String, Vec<system::ShellItem>)>>,
     shell_icon_cache: RefCell<HashMap<ShellIconCacheKey, CachedMenuIcon>>,
+    menu_cache: RefCell<HashMap<MenuCacheKey, CachedMenu>>,
+    expected_counts: RefCell<HashMap<MenuItemKind, usize>>,
+    menu_cache_gen: Cell<u64>,
+    menu_reg_watch: Option<system::MenuRegistryWatch>,
+    shell_active_key: RefCell<Option<(MenuCacheKey, u64)>>,
+    shell_from_cache: Cell<bool>,
+    shell_session_ready: Cell<bool>,
+    shell_showing_placeholders: Cell<bool>,
+    shell_displayed_main: RefCell<Vec<system::ShellItem>>,
+    pending_shell_action: RefCell<Option<PendingShellAction>>,
+    pending_invoke_turn: Cell<u64>,
     preload_gen: Cell<u64>,
     preload_timer: slint::Timer,
     preload_expire: slint::Timer,
@@ -585,6 +641,194 @@ fn partition_shell_items(
         out
     };
     (clean(main_raw), clean(more_raw))
+}
+
+fn is_drive_root(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    (bytes.len() == 2 || (bytes.len() == 3 && (bytes[2] == b'\\' || bytes[2] == b'/')))
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+}
+
+fn classify_menu_kind(
+    paths: &[String],
+    is_dir: impl Fn(&str) -> bool,
+    perceived: impl Fn(&str) -> String,
+) -> MenuItemKind {
+    if paths.is_empty() {
+        return MenuItemKind::Background;
+    }
+    if paths.len() == 1 {
+        let first = &paths[0];
+        if is_drive_root(first) {
+            return MenuItemKind::Drive;
+        }
+        if is_dir(first) {
+            return MenuItemKind::Folder;
+        }
+        let ext = folder::extension(first).to_ascii_lowercase();
+        let kind = if ext.is_empty() { String::new() } else { perceived(&ext) };
+        return MenuItemKind::File { ext, perceived: kind };
+    }
+    let mut dirs = 0usize;
+    let mut files = 0usize;
+    let mut shared_ext: Option<Option<String>> = None;
+    for path in paths {
+        if is_dir(path) {
+            dirs += 1;
+        } else {
+            files += 1;
+            let ext = folder::extension(path).to_ascii_lowercase();
+            let cur = (!ext.is_empty()).then_some(ext);
+            shared_ext = match shared_ext {
+                None => Some(cur),
+                Some(prev) if prev == cur => Some(prev),
+                Some(_) => Some(None),
+            };
+        }
+    }
+    if dirs > 0 && files == 0 {
+        MenuItemKind::Multi {
+            all_folders: true,
+            same_ext: None,
+        }
+    } else if files > 0 && dirs == 0 {
+        let same_ext = shared_ext.flatten().map(|ext| {
+            let kind = perceived(&ext);
+            (ext, kind)
+        });
+        MenuItemKind::Multi {
+            all_folders: false,
+            same_ext,
+        }
+    } else {
+        MenuItemKind::Multi {
+            all_folders: false,
+            same_ext: None,
+        }
+    }
+}
+
+fn shell_item_key(item: &system::ShellItem) -> String {
+    if !item.pin_id.is_empty() {
+        item.pin_id.clone()
+    } else {
+        format!("text:{}", item.text.to_lowercase())
+    }
+}
+
+fn merge_timed_out_items(
+    previous: &[system::ShellItem],
+    mut fresh: Vec<system::ShellItem>,
+    timed_out: &[String],
+) -> Vec<system::ShellItem> {
+    if timed_out.is_empty() || previous.is_empty() {
+        return fresh;
+    }
+    let timed: HashSet<&str> = timed_out.iter().map(String::as_str).collect();
+    let present: HashSet<String> = fresh
+        .iter()
+        .filter(|item| !item.pin_id.is_empty())
+        .map(|item| item.pin_id.clone())
+        .collect();
+    let mut kept_modern = Vec::new();
+    let mut kept_classic = Vec::new();
+    for item in previous {
+        if !item.pin_id.is_empty() && timed.contains(item.pin_id.as_str()) && !present.contains(&item.pin_id) {
+            if item.modern {
+                kept_modern.push(item.clone());
+            } else {
+                kept_classic.push(item.clone());
+            }
+        }
+    }
+    if !kept_modern.is_empty() {
+        let insert_at = fresh.iter().position(|item| !item.modern).unwrap_or(fresh.len());
+        fresh.splice(insert_at..insert_at, kept_modern);
+    }
+    fresh.extend(kept_classic);
+    fresh
+}
+
+fn merge_late_items(current: &mut Vec<system::ShellItem>, late: Vec<system::ShellItem>) -> bool {
+    let mut changed = false;
+    for item in late {
+        if !item.pin_id.is_empty() {
+            if let Some(pos) = current.iter().position(|existing| existing.pin_id == item.pin_id) {
+                current[pos] = item;
+                changed = true;
+                continue;
+            }
+        }
+        if item.modern {
+            let insert_at = current.iter().position(|existing| !existing.modern).unwrap_or(current.len());
+            current.insert(insert_at, item);
+        } else {
+            current.push(item);
+        }
+        changed = true;
+    }
+    changed
+}
+
+fn row_height_units(items: &[system::ShellItem]) -> usize {
+    items.iter().map(|item| if item.separator { 9 } else { 33 }).sum()
+}
+
+fn same_shell_row(a: &system::ShellItem, b: &system::ShellItem) -> bool {
+    a.separator == b.separator && (a.separator || shell_item_key(a) == shell_item_key(b))
+}
+
+fn can_update_menu_in_place(
+    old_main: &[system::ShellItem],
+    new_main: &[system::ShellItem],
+    hover_index: i32,
+    fits_below: bool,
+) -> bool {
+    if hover_index <= -2 {
+        return true;
+    }
+    let same_height = row_height_units(old_main) == row_height_units(new_main);
+    if same_height {
+        if hover_index < 0 || hover_index as usize >= old_main.len() {
+            return true;
+        }
+        let idx = hover_index as usize;
+        return idx < new_main.len()
+            && same_shell_row(&old_main[idx], &new_main[idx])
+            && row_height_units(&old_main[..idx]) == row_height_units(&new_main[..idx]);
+    }
+    if !fits_below {
+        return false;
+    }
+    if hover_index == -1 {
+        return true;
+    }
+    if hover_index >= 0 && (hover_index as usize) < old_main.len() {
+        let idx = hover_index as usize;
+        return idx < new_main.len() && (0..=idx).all(|i| same_shell_row(&old_main[i], &new_main[i]));
+    }
+    false
+}
+
+fn placeholder_shell_entries(count: usize) -> Vec<ShellEntry> {
+    (0..count)
+        .map(|_| ShellEntry {
+            id: 0,
+            index: -1,
+            text: Default::default(),
+            icon: Image::default(),
+            has_icon: false,
+            icon_extra: 0.0,
+            builtin_shape: Default::default(),
+            enabled: false,
+            submenu: false,
+            separator: false,
+            pin_id: Default::default(),
+            pinned: false,
+            loading: true,
+        })
+        .collect()
 }
 
 impl Explorer {
@@ -1854,6 +2098,105 @@ impl Explorer {
         );
     }
 
+    fn sync_menu_cache_gen(&self) -> u64 {
+        let reg_gen = self
+            .menu_reg_watch
+            .as_ref()
+            .map_or(0, system::MenuRegistryWatch::generation);
+        if reg_gen != self.menu_cache_gen.get() {
+            self.menu_cache_gen.set(reg_gen);
+            self.menu_cache.borrow_mut().clear();
+            self.shell_icon_cache.borrow_mut().clear();
+            self.cancel_preload();
+        }
+        reg_gen
+    }
+
+    fn invalidate_menu_cache(&self) {
+        let _ = self.sync_menu_cache_gen();
+    }
+
+    fn menu_cache_key(&self, paths: &[String], extended: bool) -> MenuCacheKey {
+        let kind = classify_menu_kind(
+            paths,
+            |path| std::path::Path::new(path).is_dir(),
+            system::perceived_type,
+        );
+        MenuCacheKey {
+            kind,
+            extended,
+            icon_px: self.slot_pixels(18.0, true),
+            dark: self.dark.get(),
+        }
+    }
+
+    fn expected_main_count(&self, kind: &MenuItemKind) -> usize {
+        let counts = self.expected_counts.borrow();
+        if let Some(&exact) = counts.get(kind) {
+            return exact;
+        }
+        match kind {
+            MenuItemKind::File { perceived, .. } => {
+                if !perceived.is_empty() {
+                    if let Some((_, &c)) = counts.iter().find(|(k, _)| {
+                        matches!(k, MenuItemKind::File { perceived: p, .. } if p == perceived)
+                    }) {
+                        return c;
+                    }
+                }
+                counts
+                    .iter()
+                    .find(|(k, _)| matches!(k, MenuItemKind::File { .. }))
+                    .map(|(_, &c)| c)
+                    .unwrap_or(0)
+            }
+            MenuItemKind::Folder | MenuItemKind::Drive => counts
+                .iter()
+                .find(|(k, _)| matches!(k, MenuItemKind::Folder | MenuItemKind::Drive))
+                .map(|(_, &c)| c)
+                .unwrap_or(0),
+            MenuItemKind::Multi { all_folders, .. } => counts
+                .iter()
+                .find(|(k, _)| matches!(k, MenuItemKind::Multi { all_folders: af, .. } if af == all_folders))
+                .or_else(|| {
+                    counts.iter().find(|(k, _)| {
+                        if *all_folders {
+                            matches!(k, MenuItemKind::Folder)
+                        } else {
+                            matches!(k, MenuItemKind::File { .. })
+                        }
+                    })
+                })
+                .map(|(_, &c)| c)
+                .unwrap_or(0),
+            MenuItemKind::Background => 0,
+        }
+    }
+
+    fn store_menu_cache(&self, key: MenuCacheKey, gen: u64, items: &[system::ShellItem]) {
+        if gen != self.sync_menu_cache_gen() {
+            return;
+        }
+        let pins = &self.settings.borrow().menu_pins;
+        let (main_idx, _) = partition_shell_items(items, pins);
+        self.expected_counts.borrow_mut().insert(key.kind.clone(), main_idx.len());
+        let mut cache = self.menu_cache.borrow_mut();
+        if let Some(existing) = cache.get_mut(&key) {
+            existing.items = items.to_vec();
+        } else {
+            if cache.len() >= 64 {
+                cache.clear();
+            }
+            cache.insert(
+                key,
+                CachedMenu {
+                    items: items.to_vec(),
+                    submenus: HashMap::new(),
+                },
+            );
+        }
+    }
+
     fn start_preload(&self, gen: u64) {
         if gen != self.preload_gen.get() || self.mode() == 1 || system::is_elevated() {
             return;
@@ -1865,6 +2208,8 @@ impl Explorer {
         if paths.is_empty() {
             return;
         }
+        let cache_key = self.menu_cache_key(&paths, false);
+        let cache_gen = self.sync_menu_cache_gen();
         let turn = self.shell_turn.get().wrapping_add(1);
         self.shell_turn.set(turn);
         let Some(session) = system::ShellMenuSession::start(&paths, &folder, 0, 0, false, move |event| {
@@ -1878,6 +2223,8 @@ impl Explorer {
             paths,
             folder,
             extended: false,
+            cache_key,
+            cache_gen,
             session,
             items: None,
             turn,
@@ -1904,11 +2251,21 @@ impl Explorer {
     fn request_context_menu(&self, x: f32, y: f32, by_key: bool) {
         self.open_wait_timer.stop();
         self.pending_open.borrow_mut().take();
+        self.pending_shell_action.borrow_mut().take();
+        self.pending_invoke_turn.set(0);
         if let Some(old) = self.shell_session.borrow_mut().take() {
             old.close();
         }
         self.shell_sub_cache.borrow_mut().clear();
+        self.shell_live_subs.borrow_mut().clear();
+        self.shell_cached_subs.borrow_mut().clear();
         self.shell_raw_items.borrow_mut().clear();
+        self.shell_live_items.borrow_mut().clear();
+        self.shell_displayed_main.borrow_mut().clear();
+        self.shell_active_key.borrow_mut().take();
+        self.shell_from_cache.set(false);
+        self.shell_session_ready.set(false);
+        self.shell_showing_placeholders.set(false);
         let Some(window) = self.window.upgrade() else { return };
         window.set_shell_items(model(Vec::new()));
         window.set_more_items(model(Vec::new()));
@@ -1923,11 +2280,14 @@ impl Explorer {
             return;
         }
         let extended = !by_key && system::shift_held();
+        let cache_key = self.menu_cache_key(&paths, extended);
+        let cache_gen = self.sync_menu_cache_gen();
         let matched_preload = self.preloaded.borrow().as_ref().is_some_and(|p| {
             !paths.is_empty()
                 && p.paths == paths
                 && p.folder.eq_ignore_ascii_case(&folder)
                 && p.extended == extended
+                && p.cache_gen == cache_gen
         });
         if matched_preload {
             self.preload_timer.stop();
@@ -1935,17 +2295,29 @@ impl Explorer {
             if let Some(pre) = self.preloaded.borrow_mut().take() {
                 self.shell_turn.set(pre.turn);
                 *self.shell_session.borrow_mut() = Some(pre.session);
+                *self.shell_active_key.borrow_mut() = Some((cache_key.clone(), cache_gen));
                 if let Some(items) = pre.items {
+                    self.shell_session_ready.set(true);
+                    *self.shell_live_items.borrow_mut() = items.clone();
                     *self.shell_raw_items.borrow_mut() = items;
                     self.apply_shell_items();
                     window.invoke_show_context_menu(x, y, by_key);
                     return;
                 }
+                if let Some(cached) = self.menu_cache.borrow().get(&cache_key).cloned() {
+                    self.open_from_cache(&window, cached, x, y, by_key);
+                    return;
+                }
                 let turn = pre.turn;
+                let expected = self.expected_main_count(&cache_key.kind);
+                if expected > 0 {
+                    window.set_shell_items(model(placeholder_shell_entries(expected)));
+                    self.shell_showing_placeholders.set(true);
+                }
                 *self.pending_open.borrow_mut() = Some(PendingMenuOpen { turn, x, y, by_key });
                 self.open_wait_timer.start(
                     slint::TimerMode::SingleShot,
-                    Duration::from_millis(250),
+                    Duration::from_millis(if expected > 0 { 80 } else { 250 }),
                     move || {
                         current(|explorer| explorer.finish_pending_open(turn));
                     },
@@ -1954,8 +2326,10 @@ impl Explorer {
             }
         }
         self.cancel_preload();
+        let cached = self.menu_cache.borrow().get(&cache_key).cloned();
         let turn = self.shell_turn.get().wrapping_add(1);
         self.shell_turn.set(turn);
+        *self.shell_active_key.borrow_mut() = Some((cache_key.clone(), cache_gen));
         let (sx, sy) = self.screen_point(x, y);
         let session = system::ShellMenuSession::start(&paths, &folder, sx, sy, extended, move |event| {
             let _ = slint::invoke_from_event_loop(move || {
@@ -1963,7 +2337,18 @@ impl Explorer {
             });
         });
         *self.shell_session.borrow_mut() = session;
+        if let Some(cached) = cached {
+            self.open_from_cache(&window, cached, x, y, by_key);
+            return;
+        }
         if self.shell_session.borrow().is_none() {
+            window.invoke_show_context_menu(x, y, by_key);
+            return;
+        }
+        let expected = self.expected_main_count(&cache_key.kind);
+        if expected > 0 {
+            window.set_shell_items(model(placeholder_shell_entries(expected)));
+            self.shell_showing_placeholders.set(true);
             window.invoke_show_context_menu(x, y, by_key);
             return;
         }
@@ -1977,6 +2362,26 @@ impl Explorer {
         );
     }
 
+    fn open_from_cache(&self, window: &AppWindow, cached: CachedMenu, x: f32, y: f32, by_key: bool) {
+        self.shell_from_cache.set(true);
+        self.shell_showing_placeholders.set(false);
+        for item in &cached.items {
+            if item.submenu {
+                let parent_key = shell_item_key(item);
+                if let Some(sub_items) = cached.submenus.get(&parent_key) {
+                    let entries = self.shell_entries(sub_items, window);
+                    self.shell_sub_cache.borrow_mut().insert(item.index, entries);
+                    self.shell_cached_subs
+                        .borrow_mut()
+                        .insert(item.index, (parent_key, sub_items.clone()));
+                }
+            }
+        }
+        *self.shell_raw_items.borrow_mut() = cached.items;
+        self.apply_shell_items();
+        window.invoke_show_context_menu(x, y, by_key);
+    }
+
     fn finish_pending_open(&self, turn: u64) {
         self.open_wait_timer.stop();
         let pending = {
@@ -1988,6 +2393,18 @@ impl Explorer {
             }
         };
         if let (Some(open), Some(window)) = (pending, self.window.upgrade()) {
+            if !self.shell_session_ready.get() && !self.shell_showing_placeholders.get() {
+                let expected = self
+                    .shell_active_key
+                    .borrow()
+                    .as_ref()
+                    .map(|(k, _)| self.expected_main_count(&k.kind))
+                    .unwrap_or(0);
+                if expected > 0 {
+                    window.set_shell_items(model(placeholder_shell_entries(expected)));
+                    self.shell_showing_placeholders.set(true);
+                }
+            }
             window.invoke_show_context_menu(open.x, open.y, open.by_key);
         }
     }
@@ -2045,6 +2462,7 @@ impl Explorer {
             separator: item.separator,
             pin_id: item.pin_id.as_str().into(),
             pinned,
+            loading: false,
         }
     }
 
@@ -2057,6 +2475,7 @@ impl Explorer {
         let items = self.shell_raw_items.borrow();
         let pins = &self.settings.borrow().menu_pins;
         let (main_idx, more_idx) = partition_shell_items(&items, pins);
+        let main_items: Vec<system::ShellItem> = main_idx.iter().map(|&i| items[i].clone()).collect();
         let main_entries: Vec<ShellEntry> = main_idx
             .into_iter()
             .map(|i| self.shell_entry(&items[i], true, &window))
@@ -2065,8 +2484,132 @@ impl Explorer {
             .into_iter()
             .map(|i| self.shell_entry(&items[i], false, &window))
             .collect();
+        *self.shell_displayed_main.borrow_mut() = main_items;
+        self.shell_showing_placeholders.set(false);
         window.set_shell_items(model(main_entries));
         window.set_more_items(model(more_entries));
+    }
+
+    fn apply_verified_items_if_safe(&self, window: &AppWindow, items: &[system::ShellItem]) {
+        let pins = &self.settings.borrow().menu_pins;
+        let (main_idx, more_idx) = partition_shell_items(items, pins);
+        let new_main: Vec<system::ShellItem> = main_idx.iter().map(|&i| items[i].clone()).collect();
+        let old_main = self.shell_displayed_main.borrow().clone();
+        let hover = window.get_menu_hover_shell();
+        let scale = window.global::<Look>().get_scale();
+        let est_height = (360.0 + row_height_units(&new_main) as f32) * scale;
+        let fits_below = window.get_menu_room_below() >= est_height;
+        let can_main = self.shell_showing_placeholders.get()
+            || can_update_menu_in_place(&old_main, &new_main, hover, fits_below);
+        if can_main {
+            let main_entries: Vec<ShellEntry> = main_idx
+                .into_iter()
+                .map(|i| self.shell_entry(&items[i], true, window))
+                .collect();
+            *self.shell_displayed_main.borrow_mut() = new_main;
+            self.shell_showing_placeholders.set(false);
+            window.set_shell_items(model(main_entries));
+        }
+        if !window.get_menu_more_open() {
+            let more_entries: Vec<ShellEntry> = more_idx
+                .into_iter()
+                .map(|i| self.shell_entry(&items[i], false, window))
+                .collect();
+            window.set_more_items(model(more_entries));
+        }
+        if can_main && !window.get_menu_more_open() {
+            *self.shell_raw_items.borrow_mut() = items.to_vec();
+            self.shell_from_cache.set(false);
+        }
+    }
+
+    fn resolve_live_id(&self, pin_id: &str, text: &str, fallback_id: u32) -> u32 {
+        let live = self.shell_live_items.borrow();
+        if !pin_id.is_empty() {
+            if let Some(item) = live.iter().find(|item| item.pin_id == pin_id) {
+                return item.id;
+            }
+        }
+        if !text.is_empty() {
+            let low = text.to_lowercase();
+            if let Some(item) = live.iter().find(|item| item.text.to_lowercase() == low) {
+                return item.id;
+            }
+        }
+        fallback_id
+    }
+
+    fn resolve_live_index(&self, parent_key: &str, fallback_index: u32) -> Option<u32> {
+        let live = self.shell_live_items.borrow();
+        live.iter()
+            .find(|item| item.submenu && shell_item_key(item) == parent_key)
+            .map(|item| item.index)
+            .or_else(|| {
+                live.iter()
+                    .find(|item| item.submenu && item.index == fallback_index)
+                    .map(|item| item.index)
+            })
+    }
+
+    fn run_pending_shell_action(&self) {
+        let Some(action) = self.pending_shell_action.borrow_mut().take() else { return };
+        match action {
+            PendingShellAction::Invoke {
+                pin_id,
+                text,
+                fallback_id,
+            } => {
+                self.pending_invoke_turn.set(0);
+                let live_id = self.resolve_live_id(&pin_id, &text, fallback_id);
+                if let Some(session) = self.shell_session.borrow_mut().take() {
+                    session.invoke(live_id);
+                }
+            }
+            PendingShellAction::InvokeSub {
+                parent_key,
+                child_text,
+                fallback_id,
+            } => {
+                if let Some(live_index) = self.resolve_live_index(&parent_key, 0) {
+                    if let Some(sub_items) = self.shell_live_subs.borrow().get(&live_index) {
+                        self.pending_invoke_turn.set(0);
+                        let low = child_text.to_lowercase();
+                        let live_id = sub_items
+                            .iter()
+                            .find(|item| item.text.to_lowercase() == low)
+                            .map(|item| item.id)
+                            .unwrap_or(fallback_id);
+                        if let Some(session) = self.shell_session.borrow_mut().take() {
+                            session.invoke(live_id);
+                        }
+                        return;
+                    }
+                    *self.pending_shell_action.borrow_mut() = Some(PendingShellAction::InvokeSub {
+                        parent_key,
+                        child_text,
+                        fallback_id,
+                    });
+                    if let Some(session) = self.shell_session.borrow().as_ref() {
+                        session.expand(live_index);
+                    }
+                } else {
+                    self.pending_invoke_turn.set(0);
+                    if let Some(session) = self.shell_session.borrow_mut().take() {
+                        session.close();
+                    }
+                }
+            }
+            PendingShellAction::Expand {
+                parent_key,
+                display_index,
+            } => {
+                if let Some(live_index) = self.resolve_live_index(&parent_key, display_index) {
+                    if let Some(session) = self.shell_session.borrow().as_ref() {
+                        session.expand(live_index);
+                    }
+                }
+            }
+        }
     }
 
     fn toggle_pin(&self, pin_id: &str) {
@@ -2104,35 +2647,151 @@ impl Explorer {
     fn shell_event(&self, turn: u64, event: system::ShellMenuEvent) {
         match event {
             system::ShellMenuEvent::Done(outcome) => self.shell_menu_done(outcome),
-            system::ShellMenuEvent::Items(items) => {
-                if let Some(pre) = self.preloaded.borrow_mut().as_mut() {
-                    if pre.turn == turn {
-                        pre.items = Some(items);
-                        return;
+            system::ShellMenuEvent::Items { items, timed_out } => {
+                let is_preload = self.preloaded.borrow().as_ref().is_some_and(|p| p.turn == turn);
+                if is_preload {
+                    let key_gen = self
+                        .preloaded
+                        .borrow()
+                        .as_ref()
+                        .map(|p| (p.cache_key.clone(), p.cache_gen));
+                    let merged = if let Some((ref key, _)) = key_gen {
+                        let prev = self
+                            .menu_cache
+                            .borrow()
+                            .get(key)
+                            .map(|c| c.items.clone())
+                            .unwrap_or_default();
+                        merge_timed_out_items(&prev, items, &timed_out)
+                    } else {
+                        items
+                    };
+                    if let Some((key, gen)) = key_gen {
+                        self.store_menu_cache(key, gen, &merged);
                     }
+                    if let Some(pre) = self.preloaded.borrow_mut().as_mut() {
+                        if pre.turn == turn {
+                            pre.items = Some(merged);
+                        }
+                    }
+                    return;
                 }
                 if turn != self.shell_turn.get() {
                     return;
                 }
-                *self.shell_raw_items.borrow_mut() = items;
+                let active_key = self.shell_active_key.borrow().clone();
+                let merged = if let Some((ref key, _)) = active_key {
+                    let prev = self
+                        .menu_cache
+                        .borrow()
+                        .get(key)
+                        .map(|c| c.items.clone())
+                        .unwrap_or_default();
+                    merge_timed_out_items(&prev, items, &timed_out)
+                } else {
+                    items
+                };
+                if let Some((key, gen)) = active_key {
+                    self.store_menu_cache(key, gen, &merged);
+                }
+                self.shell_session_ready.set(true);
+                *self.shell_live_items.borrow_mut() = merged.clone();
+                self.run_pending_shell_action();
                 let has_pending = self.pending_open.borrow().as_ref().is_some_and(|p| p.turn == turn);
                 if has_pending {
+                    *self.shell_raw_items.borrow_mut() = merged;
                     self.apply_shell_items();
                     self.finish_pending_open(turn);
                     return;
                 }
-                if self.window.upgrade().is_some_and(|window| window.get_menu() == 3) {
-                    self.apply_shell_items();
+                if let Some(window) = self.window.upgrade().filter(|window| window.get_menu() == 3) {
+                    if self.shell_from_cache.get() || self.shell_showing_placeholders.get() {
+                        self.apply_verified_items_if_safe(&window, &merged);
+                    } else {
+                        *self.shell_raw_items.borrow_mut() = merged;
+                        self.apply_shell_items();
+                    }
+                }
+            }
+            system::ShellMenuEvent::LateItems(late) => {
+                if late.is_empty() {
+                    return;
+                }
+                let is_preload = self.preloaded.borrow().as_ref().is_some_and(|p| p.turn == turn);
+                if is_preload {
+                    let updated = {
+                        let mut slot = self.preloaded.borrow_mut();
+                        slot.as_mut().and_then(|pre| {
+                            if pre.turn != turn {
+                                return None;
+                            }
+                            let items = pre.items.get_or_insert_with(Vec::new);
+                            merge_late_items(items, late).then(|| (pre.cache_key.clone(), pre.cache_gen, items.clone()))
+                        })
+                    };
+                    if let Some((key, gen, items)) = updated {
+                        self.store_menu_cache(key, gen, &items);
+                    }
+                    return;
+                }
+                if turn != self.shell_turn.get() {
+                    return;
+                }
+                let merged = {
+                    let mut live = self.shell_live_items.borrow_mut();
+                    if !merge_late_items(&mut live, late) {
+                        return;
+                    }
+                    live.clone()
+                };
+                if let Some((key, gen)) = self.shell_active_key.borrow().clone() {
+                    self.store_menu_cache(key, gen, &merged);
+                }
+                if let Some(window) = self.window.upgrade().filter(|window| window.get_menu() == 3) {
+                    self.apply_verified_items_if_safe(&window, &merged);
                 }
             }
             system::ShellMenuEvent::Submenu { index, items } => {
                 if turn != self.shell_turn.get() {
                     return;
                 }
+                self.shell_live_subs.borrow_mut().insert(index, items.clone());
+                let parent_key = self
+                    .shell_live_items
+                    .borrow()
+                    .iter()
+                    .find(|item| item.submenu && item.index == index)
+                    .map(shell_item_key);
+                if let (Some(ref key), Some((cache_key, cache_gen))) =
+                    (&parent_key, self.shell_active_key.borrow().clone())
+                {
+                    if cache_gen == self.sync_menu_cache_gen() {
+                        if let Some(cached) = self.menu_cache.borrow_mut().get_mut(&cache_key) {
+                            cached.submenus.insert(key.clone(), items.clone());
+                        }
+                    }
+                }
+                let pending_sub = matches!(
+                    self.pending_shell_action.borrow().as_ref(),
+                    Some(PendingShellAction::InvokeSub { .. })
+                );
+                if pending_sub {
+                    self.run_pending_shell_action();
+                }
                 let Some(window) = self.window.upgrade() else { return };
                 let entries = self.shell_entries(&items, &window);
-                self.shell_sub_cache.borrow_mut().insert(index, entries.clone());
-                if window.get_menu() == 3 && window.get_shell_sub_index() == index as i32 {
+                let display_index = parent_key
+                    .as_deref()
+                    .and_then(|key| {
+                        self.shell_raw_items
+                            .borrow()
+                            .iter()
+                            .find(|item| item.submenu && shell_item_key(item) == key)
+                            .map(|item| item.index)
+                    })
+                    .unwrap_or(index);
+                self.shell_sub_cache.borrow_mut().insert(display_index, entries.clone());
+                if window.get_menu() == 3 && window.get_shell_sub_index() == display_index as i32 {
                     window.set_shell_sub_items(model(entries));
                 }
             }
@@ -2141,17 +2800,117 @@ impl Explorer {
 
     fn expand_shell(&self, index: u32) {
         let Some(window) = self.window.upgrade() else { return };
+        let parent_key = self
+            .shell_raw_items
+            .borrow()
+            .iter()
+            .find(|item| item.submenu && item.index == index)
+            .map(shell_item_key)
+            .unwrap_or_default();
         if let Some(cached) = self.shell_sub_cache.borrow().get(&index).cloned() {
             window.set_shell_sub_items(model(cached));
+            if self.shell_session_ready.get() {
+                if let Some(live_idx) = self.resolve_live_index(&parent_key, index) {
+                    if !self.shell_live_subs.borrow().contains_key(&live_idx) {
+                        if let Some(session) = self.shell_session.borrow().as_ref() {
+                            session.expand(live_idx);
+                        }
+                    }
+                }
+            } else {
+                *self.pending_shell_action.borrow_mut() = Some(PendingShellAction::Expand {
+                    parent_key,
+                    display_index: index,
+                });
+            }
             return;
         }
         window.set_shell_sub_items(model(Vec::new()));
-        if let Some(session) = self.shell_session.borrow().as_ref() {
-            session.expand(index);
+        if self.shell_session_ready.get() {
+            if let Some(live_idx) = self.resolve_live_index(&parent_key, index) {
+                if let Some(session) = self.shell_session.borrow().as_ref() {
+                    session.expand(live_idx);
+                }
+            }
+        } else {
+            *self.pending_shell_action.borrow_mut() = Some(PendingShellAction::Expand {
+                parent_key,
+                display_index: index,
+            });
         }
     }
 
     fn invoke_shell(&self, id: u32) {
+        let top_match = self
+            .shell_raw_items
+            .borrow()
+            .iter()
+            .find(|item| !item.submenu && item.id == id)
+            .map(|item| (item.pin_id.clone(), item.text.clone()));
+        if let Some((pin_id, text)) = top_match {
+            if self.shell_session_ready.get() {
+                let live_id = self.resolve_live_id(&pin_id, &text, id);
+                if let Some(session) = self.shell_session.borrow_mut().take() {
+                    session.invoke(live_id);
+                }
+            } else if self.shell_session.borrow().is_some() {
+                self.pending_invoke_turn.set(self.shell_turn.get());
+                *self.pending_shell_action.borrow_mut() = Some(PendingShellAction::Invoke {
+                    pin_id,
+                    text,
+                    fallback_id: id,
+                });
+            }
+            return;
+        }
+        let sub_match = self
+            .shell_cached_subs
+            .borrow()
+            .values()
+            .find_map(|(parent_key, items)| {
+                items
+                    .iter()
+                    .find(|item| item.id == id)
+                    .map(|item| (parent_key.clone(), item.text.clone()))
+            });
+        if let Some((parent_key, child_text)) = sub_match {
+            if self.shell_session_ready.get() {
+                if let Some(live_idx) = self.resolve_live_index(&parent_key, 0) {
+                    if let Some(live_sub) = self.shell_live_subs.borrow().get(&live_idx) {
+                        let low = child_text.to_lowercase();
+                        let live_id = live_sub
+                            .iter()
+                            .find(|item| item.text.to_lowercase() == low)
+                            .map(|item| item.id)
+                            .unwrap_or(id);
+                        if let Some(session) = self.shell_session.borrow_mut().take() {
+                            session.invoke(live_id);
+                        }
+                        return;
+                    }
+                    if self.shell_session.borrow().is_some() {
+                        self.pending_invoke_turn.set(self.shell_turn.get());
+                        *self.pending_shell_action.borrow_mut() = Some(PendingShellAction::InvokeSub {
+                            parent_key,
+                            child_text,
+                            fallback_id: id,
+                        });
+                        if let Some(session) = self.shell_session.borrow().as_ref() {
+                            session.expand(live_idx);
+                        }
+                    }
+                    return;
+                }
+            } else if self.shell_session.borrow().is_some() {
+                self.pending_invoke_turn.set(self.shell_turn.get());
+                *self.pending_shell_action.borrow_mut() = Some(PendingShellAction::InvokeSub {
+                    parent_key,
+                    child_text,
+                    fallback_id: id,
+                });
+                return;
+            }
+        }
         if let Some(session) = self.shell_session.borrow_mut().take() {
             session.invoke(id);
         }
@@ -2160,9 +2919,25 @@ impl Explorer {
     fn menu_closed(&self) {
         self.open_wait_timer.stop();
         self.pending_open.borrow_mut().take();
-        self.shell_turn.set(self.shell_turn.get().wrapping_add(1));
         self.shell_sub_cache.borrow_mut().clear();
+        self.shell_cached_subs.borrow_mut().clear();
+        self.shell_displayed_main.borrow_mut().clear();
+        self.shell_from_cache.set(false);
+        self.shell_showing_placeholders.set(false);
+        let keeping_for_invoke = self.pending_invoke_turn.get() == self.shell_turn.get()
+            && self.pending_invoke_turn.get() != 0
+            && self.pending_shell_action.borrow().is_some();
+        if keeping_for_invoke {
+            return;
+        }
+        self.pending_shell_action.borrow_mut().take();
+        self.pending_invoke_turn.set(0);
+        self.shell_turn.set(self.shell_turn.get().wrapping_add(1));
         self.shell_raw_items.borrow_mut().clear();
+        self.shell_live_items.borrow_mut().clear();
+        self.shell_live_subs.borrow_mut().clear();
+        self.shell_active_key.borrow_mut().take();
+        self.shell_session_ready.set(false);
         if let Some(session) = self.shell_session.borrow_mut().take() {
             session.close();
         }
@@ -4293,8 +5068,26 @@ pub fn run() -> Result<(), slint::PlatformError> {
         shell_session: RefCell::default(),
         shell_turn: Cell::new(0),
         shell_raw_items: RefCell::default(),
+        shell_live_items: RefCell::default(),
         shell_sub_cache: RefCell::default(),
+        shell_live_subs: RefCell::default(),
+        shell_cached_subs: RefCell::default(),
         shell_icon_cache: RefCell::default(),
+        menu_cache: RefCell::default(),
+        expected_counts: RefCell::default(),
+        menu_cache_gen: Cell::new(0),
+        menu_reg_watch: system::MenuRegistryWatch::start(|| {
+            let _ = slint::invoke_from_event_loop(|| {
+                current(|explorer| explorer.invalidate_menu_cache());
+            });
+        }),
+        shell_active_key: RefCell::default(),
+        shell_from_cache: Cell::new(false),
+        shell_session_ready: Cell::new(false),
+        shell_showing_placeholders: Cell::new(false),
+        shell_displayed_main: RefCell::default(),
+        pending_shell_action: RefCell::default(),
+        pending_invoke_turn: Cell::new(0),
         preload_gen: Cell::new(0),
         preload_timer: slint::Timer::default(),
         preload_expire: slint::Timer::default(),
@@ -4788,6 +5581,82 @@ mod tests {
         assert!(outlined.rgba[4 + 3] > 0);
         let center_o = (4 * 10 + 4) * 4;
         assert_eq!(&outlined.rgba[center_o..center_o + 4], &[20, 20, 20, 255]);
+    }
+
+    #[test]
+    fn menu_cache_kind_safe_updates_and_slow_handler_merge() {
+        let mk = |id: u32, text: &str, modern: bool, pin_id: &str| system::ShellItem {
+            id,
+            index: 0,
+            text: text.to_string(),
+            icon: None,
+            builtin_shape: String::new(),
+            enabled: true,
+            submenu: false,
+            separator: false,
+            modern,
+            pin_id: pin_id.to_string(),
+        };
+        let is_dir = |p: &str| p.ends_with("\\folder") || p == "C:\\";
+        let perceived = |ext: &str| match ext {
+            "txt" => "text".to_string(),
+            "png" => "image".to_string(),
+            _ => String::new(),
+        };
+        assert_eq!(classify_menu_kind(&[], is_dir, perceived), MenuItemKind::Background);
+        assert_eq!(classify_menu_kind(&["C:\\".to_string()], is_dir, perceived), MenuItemKind::Drive);
+        assert_eq!(
+            classify_menu_kind(&["C:\\work\\folder".to_string()], is_dir, perceived),
+            MenuItemKind::Folder
+        );
+        assert_eq!(
+            classify_menu_kind(&["C:\\a.txt".to_string()], is_dir, perceived),
+            MenuItemKind::File {
+                ext: "txt".to_string(),
+                perceived: "text".to_string()
+            }
+        );
+        assert_eq!(
+            classify_menu_kind(&["C:\\a.txt".to_string(), "C:\\b.TXT".to_string()], is_dir, perceived),
+            MenuItemKind::Multi {
+                all_folders: false,
+                same_ext: Some(("txt".to_string(), "text".to_string()))
+            }
+        );
+        assert_eq!(
+            classify_menu_kind(&["C:\\a.txt".to_string(), "C:\\b.png".to_string()], is_dir, perceived),
+            MenuItemKind::Multi {
+                all_folders: false,
+                same_ext: None
+            }
+        );
+
+        let a = mk(1, "A", true, "pkg:a:1");
+        let b = mk(2, "B", true, "pkg:b:2");
+        let c = mk(3, "C", true, "pkg:c:3");
+        let old = vec![a.clone(), b.clone()];
+        let grown = vec![a.clone(), b.clone(), c.clone()];
+        let shifted = vec![c.clone(), a.clone(), b.clone()];
+
+        assert!(can_update_menu_in_place(&old, &grown, -2, false));
+        assert!(can_update_menu_in_place(&old, &grown, -1, true));
+        assert!(!can_update_menu_in_place(&old, &grown, -1, false));
+        assert!(can_update_menu_in_place(&old, &grown, 1, true));
+        assert!(!can_update_menu_in_place(&old, &shifted, 0, true));
+        assert!(!can_update_menu_in_place(&old, &grown, 10000, true));
+        assert!(can_update_menu_in_place(&old, &old, 10000, true));
+
+        let prev = vec![a.clone(), b.clone(), mk(4, "Classic", false, "verb:x")];
+        let fresh = vec![a.clone(), mk(4, "Classic", false, "verb:x")];
+        let merged = merge_timed_out_items(&prev, fresh, &["pkg:b:2".to_string()]);
+        assert_eq!(merged.len(), 3);
+        assert!(merged.iter().any(|i| i.pin_id == "pkg:b:2"));
+
+        let mut live = merged;
+        let updated = merge_late_items(&mut live, vec![mk(99, "B updated", true, "pkg:b:2")]);
+        assert!(updated);
+        assert_eq!(live.len(), 3);
+        assert_eq!(live.iter().find(|i| i.pin_id == "pkg:b:2").map(|i| i.id), Some(99));
     }
 
     #[test]

@@ -24,10 +24,15 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
 };
 use windows::Win32::System::Diagnostics::Debug::{MiniDumpNormal, MiniDumpWriteDump};
-use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, SetEvent,
+    WaitForMultipleObjects, INFINITE,
+};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
-    RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY,
+    HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_NOTIFY, KEY_READ,
+    REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME, RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ,
+    RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Time::{
     FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
@@ -249,6 +254,98 @@ pub fn local_to_utc(local_seconds: i64) -> i64 {
     }
     let ticks = (utc.dwHighDateTime as u64) << 32 | utc.dwLowDateTime as u64;
     (ticks / 10_000_000) as i64 - EPOCH_GAP
+}
+
+pub fn perceived_type(extension: &str) -> String {
+    if extension.is_empty() {
+        return String::new();
+    }
+    let key = format!(".{}", extension.trim_start_matches('.').to_ascii_lowercase());
+    reg_string(HKEY_CLASSES_ROOT, &key, Some("PerceivedType"))
+        .map(|v| v.trim().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+pub struct MenuRegistryWatch {
+    stop: isize,
+    gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl MenuRegistryWatch {
+    pub fn start(on_change: impl Fn() + Send + 'static) -> Option<Self> {
+        let stop_handle = unsafe { CreateEventW(None, true, false, None) }.ok()?;
+        let stop_raw = stop_handle.0 as isize;
+        let gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let gen_bg = std::sync::Arc::clone(&gen);
+        std::thread::spawn(move || {
+            let stop = HANDLE(stop_raw as *mut _);
+            let specs: [(HKEY, &str); 3] = [
+                (HKEY_CURRENT_USER, "Software\\Classes"),
+                (HKEY_LOCAL_MACHINE, "SOFTWARE\\Classes"),
+                (
+                    HKEY_CURRENT_USER,
+                    "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages",
+                ),
+            ];
+            let mut keys: Vec<HKEY> = Vec::new();
+            let mut events: Vec<HANDLE> = vec![stop];
+            let flags = REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET;
+            for (root, sub) in specs {
+                let mut hkey = HKEY::default();
+                let open = unsafe {
+                    RegOpenKeyExW(root, &HSTRING::from(sub), Some(0), KEY_NOTIFY, &mut hkey)
+                };
+                if open.is_err() {
+                    continue;
+                }
+                let Ok(ev) = (unsafe { CreateEventW(None, false, false, None) }) else {
+                    let _ = unsafe { RegCloseKey(hkey) };
+                    continue;
+                };
+                if unsafe { RegNotifyChangeKeyValue(hkey, true, flags, Some(ev), true) }.is_err() {
+                    let _ = unsafe { CloseHandle(ev) };
+                    let _ = unsafe { RegCloseKey(hkey) };
+                    continue;
+                }
+                keys.push(hkey);
+                events.push(ev);
+            }
+            if keys.is_empty() {
+                let _ = unsafe { CloseHandle(stop) };
+                return;
+            }
+            loop {
+                let res = unsafe { WaitForMultipleObjects(&events, false, INFINITE) };
+                let idx = res.0 as usize;
+                if idx == 0 || idx >= events.len() {
+                    break;
+                }
+                let key_idx = idx - 1;
+                let _ = unsafe {
+                    RegNotifyChangeKeyValue(keys[key_idx], true, flags, Some(events[idx]), true)
+                };
+                gen_bg.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                on_change();
+            }
+            for ev in events {
+                let _ = unsafe { CloseHandle(ev) };
+            }
+            for k in keys {
+                let _ = unsafe { RegCloseKey(k) };
+            }
+        });
+        Some(Self { stop: stop_raw, gen })
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.gen.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl Drop for MenuRegistryWatch {
+    fn drop(&mut self) {
+        let _ = unsafe { SetEvent(HANDLE(self.stop as *mut _)) };
+    }
 }
 
 pub fn local_time(seconds: i64) -> i64 {
