@@ -22,6 +22,7 @@ fn frame(attributes: WindowAttributes) -> WindowAttributes {
     use slint::winit_030::winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
     attributes
         .with_decorations(false)
+        .with_drag_and_drop(false)
         .with_undecorated_shadow(true)
         .with_corner_preference(CornerPreference::Round)
 }

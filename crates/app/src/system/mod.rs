@@ -1,11 +1,13 @@
 #[cfg(windows)]
+mod drag;
+#[cfg(windows)]
 mod files;
 #[cfg(windows)]
 mod pipe;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use {files::*, pipe::*, windows::*};
+pub use {drag::*, files::*, pipe::*, windows::*};
 
 #[cfg(not(windows))]
 mod other;
@@ -27,4 +29,28 @@ pub struct Picture {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+}
+
+#[derive(Clone, Default)]
+pub struct Held {
+    pub control: bool,
+    pub shift: bool,
+    pub allowed: u32,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum Visit {
+    Over {
+        paths: std::sync::Arc<Vec<String>>,
+        x: i32,
+        y: i32,
+        held: Held,
+    },
+    Drop {
+        paths: std::sync::Arc<Vec<String>>,
+        x: i32,
+        y: i32,
+        held: Held,
+    },
+    Leave,
 }

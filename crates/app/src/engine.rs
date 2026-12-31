@@ -20,6 +20,7 @@ pub enum Ask {
     Folder { path: String },
     Large,
     Modules,
+    Search { text: String, limit: usize },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -36,6 +37,7 @@ pub struct Answer {
     pub total: u64,
     pub count: usize,
     pub newest: i64,
+    pub lost: usize,
     pub missing: bool,
     pub problems: Vec<String>,
 }
@@ -180,6 +182,7 @@ fn reply(drives: &[Drive], ask: Ask) -> Answer {
         Ask::Folder { path } => measured(&indexes, &path),
         Ask::Large => large(&indexes),
         Ask::Modules => modules(&indexes),
+        Ask::Search { text, limit } => search(&indexes, &histories, &text, limit),
     }
 }
 
@@ -211,6 +214,28 @@ pub fn remembered(text: &str, limit: usize) -> Answer {
         .filter(|path| path.extension().is_some_and(|extension| extension == "deleted"));
     let histories: Vec<History> = files.filter_map(|path| History::load(Some(path)).ok()).collect();
     deleted(&histories.iter().collect::<Vec<_>>(), text, limit)
+}
+
+fn search(indexes: &[&Index], histories: &[&History], text: &str, limit: usize) -> Answer {
+    let mut count = 0;
+    let mut hits = Vec::new();
+    for index in indexes {
+        let found = index.search(text, limit);
+        count += found.total;
+        hits.extend(found.best.into_iter().map(|hit| (hit, *index)));
+    }
+    hits.sort_by_key(|(hit, _)| hit.rank);
+    hits.truncate(limit);
+    let rows = hits.into_iter().map(|(hit, index)| {
+        let folder = index.is_folder(hit.entry_id);
+        row(index, hit.entry_id, if folder { 0 } else { index.size(hit.entry_id) })
+    });
+    Answer {
+        rows: rows.collect(),
+        count,
+        lost: histories.iter().map(|history| history.search(text, 0).0).sum(),
+        ..Default::default()
+    }
 }
 
 fn row(index: &Index, entry: u32, size: u64) -> Row {

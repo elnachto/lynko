@@ -43,8 +43,10 @@ export component AppWindow inherits Window {
     in property <string> saving-title;
     in property <bool> can-restore;
     out property <float> content-width: (content.width - 40px) / 1px;
+    property <bool> scoped: filter != "" && ((mode == 0 && !at-home) || (mode == 4 && can-narrow));
+    property <bool> placed: mode == 1 || mode == 2 || mode == 4;
     property <bool> plain-folder: !at-home && mode == 0;
-    property <bool> needs-permit: permit < 2 && (mode == 3 || (mode == 2 && count == 0 && message == ""));
+    property <bool> needs-permit: permit < 2 && (mode == 3 || mode == 4 || (mode == 2 && count == 0 && message == ""));
     in property <string> status;
     in property <string> message;
     in property <bool> can-back;
@@ -69,6 +71,18 @@ export component AppWindow inherits Window {
     in-out property <string> rename-start;
     in-out property <int> rename-end;
     in-out property <bool> rename-wrong;
+    in property <image> rename-icon;
+    in property <bool> rename-live;
+    in property <duration> click-pause: 500ms;
+    in property <bool> can-narrow;
+    in-out property <bool> dragging;
+    in property <int> drop-kind;
+    in property <int> drop-index: -1;
+    out property <int> over-kind;
+    out property <int> over-index: -1;
+    out property <float> tab-wide: header.tab-width / 1px;
+    out property <float> side-top: (places-area.absolute-position.y + 10px + places-list.content-y) / 1px;
+    out property <float> row-height: Look.row / 1px;
     in property <int> appearance;
     in property <[ToneInfo]> tones;
     in property <int> tone;
@@ -134,6 +148,12 @@ export component AppWindow inherits Window {
     callback delete(bool);
     callback rename;
     callback renamed(string);
+    callback typing-name(string);
+    callback click-name;
+    callback start-drag;
+    callback drag-inside(float, float, bool, bool);
+    callback drop-inside(float, float, bool, bool);
+    callback search-all(bool);
     callback undo;
     callback properties;
     callback pin;
@@ -264,6 +284,36 @@ export component AppWindow inherits Window {
         root.menu-by-key = true;
     }
 
+    function set-over(kind: int, index: int, on: bool) {
+        if (on) {
+            root.over-kind = kind;
+            root.over-index = index;
+        } else if (root.over-kind == kind && root.over-index == index) {
+            root.over-kind = 0;
+            root.over-index = -1;
+        }
+    }
+
+    public function over-side(x: float, y: float) -> bool {
+        return x >= 0 && x * 1px < places-area.width && y * 1px >= places-area.absolute-position.y && y * 1px < places-area.absolute-position.y + places-area.height;
+    }
+
+    public function over-list(x: float, y: float) -> bool {
+        return x * 1px >= content.absolute-position.x && x * 1px < content.absolute-position.x + content.width && y * 1px >= content.absolute-position.y && y * 1px < content.absolute-position.y + content.height;
+    }
+
+    public function over-row(x: float, y: float) -> int {
+        return content.hit(x * 1px - content.absolute-position.x, y * 1px - content.absolute-position.y);
+    }
+
+    public function drag-scroll(y: float) {
+        if (!root.at-home && y * 1px - content.absolute-position.y < content.top + 28px) {
+            root.offset = min(0px, root.offset + 14px);
+        } else if (!root.at-home && y * 1px - content.absolute-position.y > content.height - 28px) {
+            root.offset = max(min(0px, content.space - root.cell-height * ceil(root.count / root.columns)), root.offset - 14px);
+        }
+    }
+
     public function stop-renaming() {
         root.renaming = -1;
         root.rename-wrong = false;
@@ -330,6 +380,16 @@ export component AppWindow inherits Window {
         }
     }
 
+    patience := Timer {
+        property <int> target: -1;
+        interval: root.click-pause;
+        running: false;
+        triggered => {
+            self.running = false;
+            if (self.target == root.selected && root.marked == 1 && root.menu == 0 && root.renaming < 0 && !root.lassoing && !root.writing) { root.click-name(); }
+        }
+    }
+
     settle := Timer {
         interval: 480ms;
         running: false;
@@ -342,6 +402,7 @@ export component AppWindow inherits Window {
             if (reason == FocusReason.tab-navigation && root.menu != 0) { root.close-menu(); }
         }
         key-pressed(event) => {
+            patience.running = false;
             if (event.text == Key.Escape && root.help) { root.help = false; return accept; }
             if (event.text == Key.Escape && root.menu != 0) { root.close-menu(); return accept; }
             if (event.text == Key.F1) { root.help = !root.help; return accept; }
@@ -433,6 +494,7 @@ export component AppWindow inherits Window {
                         for info in root.tabs: TabView {
                             info: info;
                             full: header.tab-width;
+                            aimed: root.drop-kind == 4 && root.drop-index == info.id;
                             picked => { root.pick-tab(info.id); }
                             closed => { root.close-tab(info.id); }
                         }
@@ -507,12 +569,14 @@ export component AppWindow inherits Window {
                                     Rectangle {
                                         height: 28px * Look.scale;
                                         border-radius: 7px;
+                                        border-width: root.drop-kind == 5 && root.drop-index == i ? 2px : 0px;
+                                        border-color: Look.accent;
                                         background: crumb-touch.has-hover ? Look.nav : transparent;
                                         accessible-role: button;
                                         accessible-label: name;
                                         accessible-action-default => { root.crumb(i); }
                                         HorizontalLayout { padding-left: 8px; padding-right: 8px; Text { text: name; color: Look.ink; font-weight: i == root.crumbs.length - 1 ? 700 : 500; vertical-alignment: center; } }
-                                        crumb-touch := TouchArea { clicked => { root.crumb(i); } }
+                                        crumb-touch := TouchArea { clicked => { root.crumb(i); } changed has-hover => { root.set-over(5, i, self.has-hover); } }
                                         Reach { radius: 7px; chosen => { root.crumb(i); } }
                                     }
                                 }
@@ -527,7 +591,7 @@ export component AppWindow inherits Window {
                         border-width: filter-input.has-focus ? 2px : 0px;
                         border-color: Look.accent;
                         Glyph { x: 12px; side: 17px; commands: Shape.search; }
-                        if root.filter == "": Text { x: 40px; text: (root.mode == 1 ? Say.t("Search what was deleted", "Buscar en lo borrado") : Say.t("Filter this folder", "Filtrar esta carpeta")); color: Look.muted; }
+                        if root.filter == "": Text { x: 40px; text: (root.mode == 1 ? Say.t("Search what was deleted", "Buscar en lo borrado") : root.mode == 4 || root.at-home ? Say.t("Search this PC", "Buscar en el equipo") : Say.t("Search", "Buscar")); color: Look.muted; }
                         filter-input := TextInput {
                             x: 40px;
                             width: parent.width - 76px;
@@ -537,9 +601,9 @@ export component AppWindow inherits Window {
                             color: Look.ink;
                             selection-background-color: Look.accent;
                             selection-foreground-color: Look.pane;
-                            accessible-label: (root.mode == 1 ? Say.t("Search what was deleted", "Buscar en lo borrado") : Say.t("Filter this folder", "Filtrar esta carpeta"));
+                            accessible-label: (root.mode == 1 ? Say.t("Search what was deleted", "Buscar en lo borrado") : root.mode == 4 || root.at-home ? Say.t("Search this PC", "Buscar en el equipo") : Say.t("Search", "Buscar"));
                             edited => { root.filtered(self.text); }
-                            accepted => { keys.focus(); root.step(0, false); }
+                            accepted => { if (root.mode == 0 && self.text != "") { root.search-all(true); } else { keys.focus(); root.step(0, false); } }
                         }
                         if root.filter != "": Tool { x: parent.width - 33px; width: 28px; height: 28px; side: 14px; shape: Shape.close; label: Say.t("Clear", "Limpiar"); clicked => { root.filter = ""; root.filtered(""); keys.focus(); } }
                     }
@@ -577,9 +641,9 @@ export component AppWindow inherits Window {
                 Rectangle { y: parent.height - 1px; height: 1px; background: Look.line; }
             }
             HorizontalLayout {
-                Rectangle {
+                places-area := Rectangle {
                     width: 212px * Look.scale;
-                    ScrollView {
+                    places-list := ScrollView {
                         content-height: 44px + root.places.length * Look.row + 3 * 21px;
                         content-width: 212px * Look.scale;
                         if root.place >= 0: Rectangle {
@@ -601,7 +665,7 @@ export component AppWindow inherits Window {
                                 border-radius: 8px;
                                 background: place-touch.has-hover && i != root.place ? Look.nav : transparent;
                                 animate background { duration: Look.quick; }
-                                border-width: side-keys.has-focus && side-keys.aim == i ? 2px : 0px;
+                                border-width: (side-keys.has-focus && side-keys.aim == i) || (root.drop-kind == 3 && root.drop-index == i) ? 2px : 0px;
                                 border-color: Look.accent;
                             }
                             accessible-role: button;
@@ -635,11 +699,11 @@ export component AppWindow inherits Window {
                     }
                 }
                 content := Rectangle {
-                    out property <bool> dates: self.width > (root.mode == 1 ? 460px : root.mode == 2 ? 760px : 640px) * Look.scale;
+                    out property <bool> dates: self.width > (root.mode == 1 ? 460px : root.placed ? 760px : 640px) * Look.scale;
                     out property <bool> kinds: self.width > (root.mode == 1 ? 760px : 460px) * Look.scale;
-                    out property <length> kind-part: (root.mode == 1 || root.mode == 2 ? 270px : 160px) * Look.scale;
+                    out property <length> kind-part: (root.placed ? 270px : 160px) * Look.scale;
                     out property <length> tail: 118px * Look.scale + (kinds ? kind-part : 0px) + (dates ? 150px * Look.scale : 0px);
-                    out property <length> crown: root.at-home ? 0px : root.mode == 3 && root.blocks.length > 0 ? 260px : root.mode == 1 && root.permit < 2 ? Look.row + 22px : 0px;
+                    out property <length> crown: root.at-home ? 0px : root.mode == 3 && root.blocks.length > 0 ? 260px : root.mode == 1 && root.permit < 2 ? Look.row + 22px : root.scoped ? 34px * Look.scale + 18px : 0px;
                     out property <length> space: self.height - self.crown - (root.view == 4 ? 16px + Look.row : 16px);
                     horizontal-stretch: 1;
                     background: Look.pane;
@@ -656,20 +720,42 @@ export component AppWindow inherits Window {
                         if (floor((y - self.top - root.offset) / root.cell-height) * root.columns + floor((x - 8px) / self.part) >= root.count) { return -1; }
                         return floor((y - self.top - root.offset) / root.cell-height) * root.columns + floor((x - 8px) / self.part);
                     }
+                    pure public function on-name(x: length, y: length) -> bool {
+                        if (root.view == 4) { return x > 46px && x < self.wide - self.tail; }
+                        if (root.view == 3) { return mod(x - 8px, self.part) > 34px; }
+                        return mod(y - self.top - root.offset, root.cell-height) > root.icon-side + 10px;
+                    }
+                    pure public function on-item(x: length, y: length, index: int) -> bool {
+                        if (index < 0) { return false; }
+                        if (root.view == 4) { return x < 58px + root.items[index].name.character-count * 7.2px * Look.scale; }
+                        if (root.view == 3) { return mod(x - 8px, self.part) < 48px + root.items[index].name.character-count * 7.2px * Look.scale; }
+                        return abs(mod(x - 8px, self.part) - self.part / 2) < max(root.icon-side / 2 + 6px, min(self.part / 2 - 6px, root.items[index].name.character-count * 3.6px * Look.scale));
+                    }
                     property <int> hovered: field.has-hover && !root.lassoing ? self.hit(field.mouse-x, field.mouse-y) : -1;
                     field := TouchArea {
                         property <bool> armed;
                         property <bool> adding;
-                        double-clicked => { if (content.hit(self.mouse-x, self.mouse-y) >= 0) { root.open(content.hit(self.mouse-x, self.mouse-y)); } }
+                        property <int> again: -1;
+                        property <int> later: -1;
+                        property <bool> carrying;
+                        property <bool> control;
+                        property <bool> shift;
+                        double-clicked => { patience.running = false; self.again = -1; if (content.hit(self.mouse-x, self.mouse-y) >= 0) { root.open(content.hit(self.mouse-x, self.mouse-y)); } }
                         pointer-event(event) => {
                             if (event.kind == PointerEventKind.down) {
+                                patience.running = false;
+                                self.again = event.button == PointerEventButton.left && keys.has-focus && !event.modifiers.control && !event.modifiers.shift && root.marked == 1 && root.mode != 1 && content.on-name(self.mouse-x, self.mouse-y) && content.hit(self.mouse-x, self.mouse-y) == root.selected ? root.selected : -1;
                                 keys.focus();
                                 if (event.button == PointerEventButton.left) {
                                     self.adding = event.modifiers.control || event.modifiers.shift;
-                                    self.armed = !root.at-home && (content.hit(self.mouse-x, self.mouse-y) < 0 || !root.items[content.hit(self.mouse-x, self.mouse-y)].marked);
+                                    self.later = -1;
+                                    self.carrying = root.mode != 1 && content.hit(self.mouse-x, self.mouse-y) >= 0 && !event.modifiers.shift && (root.items[content.hit(self.mouse-x, self.mouse-y)].marked || (!event.modifiers.control && content.on-item(self.mouse-x, self.mouse-y, content.hit(self.mouse-x, self.mouse-y))));
+                                    self.armed = !root.at-home && !self.carrying && (content.hit(self.mouse-x, self.mouse-y) < 0 || !root.items[content.hit(self.mouse-x, self.mouse-y)].marked);
                                     root.lasso-x = clamp(self.mouse-x, 0px, content.width) - 8px;
                                     root.lasso-y = self.mouse-y - content.top - root.offset;
-                                    if (content.hit(self.mouse-x, self.mouse-y) >= 0) {
+                                    if (self.carrying && root.items[content.hit(self.mouse-x, self.mouse-y)].marked && (root.marked > 1 || event.modifiers.control)) {
+                                        self.later = content.hit(self.mouse-x, self.mouse-y);
+                                    } else if (content.hit(self.mouse-x, self.mouse-y) >= 0) {
                                         root.pick(content.hit(self.mouse-x, self.mouse-y), event.modifiers.control, event.modifiers.shift);
                                     } else if (!self.adding) {
                                         root.choose(-1);
@@ -684,16 +770,45 @@ export component AppWindow inherits Window {
                                 }
                             } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
                                 self.armed = false;
+                                self.carrying = false;
+                                if (root.dragging) {
+                                    self.again = -1;
+                                    self.later = -1;
+                                    if (event.kind == PointerEventKind.up && self.mouse-x > -content.absolute-position.x) { root.drop-inside((content.absolute-position.x + self.mouse-x) / 1px, (content.absolute-position.y + self.mouse-y) / 1px, event.modifiers.control, event.modifiers.shift); }
+                                }
+                                if (event.kind == PointerEventKind.up && self.later >= 0) { root.pick(self.later, event.modifiers.control, false); }
+                                self.later = -1;
+                                if (event.kind == PointerEventKind.up && self.again >= 0 && abs(self.mouse-x - self.pressed-x) < 5px && abs(self.mouse-y - self.pressed-y) < 5px) {
+                                    patience.target = self.again;
+                                    patience.running = true;
+                                }
                                 root.end-lasso();
                             }
                         }
                         moved => {
+                            if (self.carrying && self.pressed && !root.dragging && (abs(self.mouse-x - self.pressed-x) > 5px || abs(self.mouse-y - self.pressed-y) > 5px)) {
+                                self.carrying = false;
+                                self.later = -1;
+                                self.again = -1;
+                                root.start-drag();
+                            }
+                            if (root.dragging && self.pressed) { root.drag-inside((content.absolute-position.x + self.mouse-x) / 1px, (content.absolute-position.y + self.mouse-y) / 1px, false, false); }
                             if (self.armed && self.pressed && !root.lassoing && (abs(self.mouse-x - self.pressed-x) > 5px || abs(self.mouse-y - self.pressed-y) > 5px)) {
                                 root.lassoing = true;
                                 root.lasso-start(self.adding);
                             }
                             if (root.lassoing) { root.apply-lasso(); }
                         }
+                    }
+
+                    if root.scoped: Segment {
+                        x: 12px;
+                        y: 10px;
+                        width: min(340px * Look.scale, parent.width - 24px);
+                        height: 34px * Look.scale;
+                        texts: [Say.t("This folder", "Esta carpeta"), Say.t("Whole PC", "Todo el equipo")];
+                        current: root.mode == 4 ? 1 : 0;
+                        picked(i) => { root.search-all(i == 1); }
                     }
 
                     if root.at-home && root.show-space: ScrollView {
@@ -756,7 +871,7 @@ export component AppWindow inherits Window {
                         alignment: center;
                         spacing: 16px;
                         HorizontalLayout { alignment: center; Image { width: 72px; height: 72px; source: root.location-icon; } }
-                        Text { text: Say.t("To measure your drives, Lynko needs administrator permission", "Para medir tus discos, Lynko necesita permiso de administrador"); color: Look.ink; font-size: Look.title; font-weight: 600; horizontal-alignment: center; wrap: word-wrap; }
+                        Text { text: root.mode == 4 ? Say.t("To search every drive, Lynko needs administrator permission", "Para buscar en todos tus discos, Lynko necesita permiso de administrador") : Say.t("To measure your drives, Lynko needs administrator permission", "Para medir tus discos, Lynko necesita permiso de administrador"); color: Look.ink; font-size: Look.title; font-weight: 600; horizontal-alignment: center; wrap: word-wrap; }
                         HorizontalLayout { alignment: center; Plain { strong: true; enabled: root.permit == 0; text: root.permit == 0 ? Say.t("Allow", "Permitir") : Say.t("Reading your drives...", "Leyendo tus discos..."); clicked => { root.ask-permit(); } } }
                     }
 
@@ -781,13 +896,15 @@ export component AppWindow inherits Window {
                                     height: 120px;
                                     opacity: 1 - rest;
                                     border-radius: 12px;
+                                    border-width: root.drop-kind == 6 && root.drop-index == i ? 2px : 0px;
+                                    border-color: Look.accent;
                                     background: quick-touch.has-hover ? Look.hover : transparent;
                                     accessible-role: button;
                                     accessible-label: info.name;
                                     accessible-action-default => { root.visit-quick(i); }
                                     Image { y: 14px; width: 64px; height: 64px; source: info.icon; }
                                     Text { y: 88px; width: parent.width - 12px; text: info.name; color: Look.ink; font-weight: 600; horizontal-alignment: center; overflow: elide; }
-                                    quick-touch := TouchArea { clicked => { root.visit-quick(i); } }
+                                    quick-touch := TouchArea { clicked => { root.visit-quick(i); } changed has-hover => { root.set-over(6, i, self.has-hover); } }
                                     Reach { radius: 12px; chosen => { root.visit-quick(i); } }
                                 }
                             }
@@ -805,8 +922,8 @@ export component AppWindow inherits Window {
                                     height: 88px * Look.scale;
                                     opacity: 1 - rest;
                                     border-radius: 12px;
-                                    border-width: 1px;
-                                    border-color: Look.line;
+                                    border-width: root.drop-kind == 7 && root.drop-index == i ? 2px : 1px;
+                                    border-color: root.drop-kind == 7 && root.drop-index == i ? Look.accent : Look.line;
                                     background: drive-touch.has-hover ? Look.hover : transparent;
                                     accessible-role: button;
                                     accessible-label: info.name;
@@ -836,7 +953,7 @@ export component AppWindow inherits Window {
                                         Rectangle { x: 0px; width: parent.width * info.used; border-radius: 3.5px; background: Look.bar; }
                                     }
                                     Text { x: 76px; y: 55px * Look.scale; text: info.free; color: Look.muted; font-size: Look.small; }
-                                    drive-touch := TouchArea { clicked => { root.visit-drive(i); } }
+                                    drive-touch := TouchArea { clicked => { root.visit-drive(i); } changed has-hover => { root.set-over(7, i, self.has-hover); } }
                                     Reach { radius: 12px; chosen => { root.visit-drive(i); } }
                                 }
                             }
@@ -848,7 +965,7 @@ export component AppWindow inherits Window {
                         padding-top: 8px + content.crown;
                         Rectangle {
                             height: Look.row;
-                            for title[i] in [Say.t("Name", "Nombre"), root.mode == 1 ? Say.t("Deleted", "Borrado") : Say.t("Modified", "Modificado"), root.mode == 1 || root.mode == 2 ? Say.t("Location", "Ubicación") : Say.t("Type", "Tipo"), Say.t("Size", "Tamaño")]: Rectangle {
+                            for title[i] in [Say.t("Name", "Nombre"), root.mode == 1 ? Say.t("Deleted", "Borrado") : Say.t("Modified", "Modificado"), root.placed ? Say.t("Location", "Ubicación") : Say.t("Type", "Tipo"), Say.t("Size", "Tamaño")]: Rectangle {
                                 x: i == 0 ? 0px : i == 1 ? content.wide - content.tail : i == 2 ? content.wide - 118px * Look.scale - content.kind-part : content.wide - 118px * Look.scale;
                                 visible: i == 0 || i == 3 || (i == 1 ? content.dates : content.kinds);
                                 width: i == 0 ? content.wide - content.tail - 12px : i == 1 ? 146px * Look.scale : i == 2 ? content.kind-part - 4px : 110px * Look.scale;
@@ -872,15 +989,17 @@ export component AppWindow inherits Window {
                                     width: content.wide;
                                     height: Look.row - 1px;
                                     border-radius: 8px;
+                                    border-width: root.drop-kind == 2 && root.drop-index == i ? 2px : 0px;
+                                    border-color: Look.accent;
                                     opacity: 1 - rest;
                                     background: item.marked ? Look.selected : content.hovered == i ? Look.hover : transparent;
                                     accessible-role: list-item;
                                     accessible-label: item.name;
                                     accessible-item-selected: item.marked;
                                     accessible-action-default => { root.open(i); }
-                                    Image { x: 12px; width: 22px; height: 22px; source: item.icon; opacity: item.faded || item.gone ? 0.45 : 1; }
+                                    Image { x: 12px; width: 22px; height: 22px; source: root.renaming == i && root.rename-live ? root.rename-icon : item.icon; opacity: item.faded || item.gone ? 0.45 : 1; }
                                     Text { x: 44px; width: parent.width - content.tail - 50px; text: item.name; color: item.gone ? Look.muted : Look.ink; font-size: Look.body; font-weight: 500; overflow: elide; visible: root.renaming != i; }
-                                    if root.renaming == i: NameBox { x: 38px; width: min(420px, parent.width - content.tail - 46px); height: parent.height - 4px; start: root.rename-start; end: root.rename-end; wrong: root.rename-wrong; done(text) => { root.renamed(text); } cancel => { root.renamed(""); } }
+                                    if root.renaming == i: NameBox { x: 38px; width: min(420px, parent.width - content.tail - 46px); height: parent.height - 4px; start: root.rename-start; end: root.rename-end; wrong: root.rename-wrong; typed(text) => { root.typing-name(text); } done(text) => { root.renamed(text); } cancel => { root.renamed(""); } }
                                     if content.dates: Text { x: parent.width - content.tail + 22px * Look.scale; text: item.modified; color: Look.muted; }
                                     if content.kinds: Text { x: parent.width - 96px * Look.scale - content.kind-part; width: content.kind-part - 16px * Look.scale; text: item.kind; color: Look.muted; overflow: elide; }
                                     Text { x: parent.width - 96px * Look.scale; text: item.size; color: Look.muted; }
@@ -891,6 +1010,7 @@ export component AppWindow inherits Window {
 
                     if !root.at-home && root.view != 4: VerticalLayout {
                         padding: 8px;
+                        padding-top: 8px + content.crown;
                         ListView {
                             content-y <=> root.offset;
                             for line in ceil(root.count / root.columns): Rectangle {
@@ -908,6 +1028,8 @@ export component AppWindow inherits Window {
                                     visible: real;
                                     opacity: 1 - rest;
                                     border-radius: 10px;
+                                    border-width: root.drop-kind == 2 && root.drop-index == i ? 2px : 0px;
+                                    border-color: Look.accent;
                                     background: item.marked ? Look.selected : content.hovered == i ? Look.hover : transparent;
                                     accessible-role: list-item;
                                     accessible-label: item.name;
@@ -918,7 +1040,7 @@ export component AppWindow inherits Window {
                                         y: root.view == 3 ? (parent.height - self.height) / 2 : 8px;
                                         width: root.icon-side;
                                         height: root.icon-side;
-                                        source: item.icon;
+                                        source: root.renaming == i && root.rename-live ? root.rename-icon : item.icon;
                                         opacity: item.faded ? 0.45 : 1;
                                         image-fit: contain;
                                     }
@@ -945,13 +1067,14 @@ export component AppWindow inherits Window {
                                         start: root.rename-start;
                                         end: root.rename-end;
                                         wrong: root.rename-wrong;
-                                        done(text) => { root.renamed(text); }
+                                        typed(text) => { root.typing-name(text); } done(text) => { root.renamed(text); }
                                         cancel => { root.renamed(""); }
                                     }
                                 }
                             }
                         }
                     }
+                    if root.drop-kind == 1: Rectangle { x: 4px; y: 4px; width: parent.width - 8px; height: parent.height - 8px; border-radius: 10px; border-width: 2px; border-color: Look.accent; background: Look.accent.with-alpha(0.06); }
                     if root.lassoing: Rectangle {
                         x: min(root.lasso-x, content.lasso-to-x) + 8px;
                         y: max(content.top, min(root.lasso-y, content.lasso-to-y) + content.top + root.offset);

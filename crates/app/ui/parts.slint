@@ -236,6 +236,7 @@ export component Caption inherits Rectangle {
 export component TabView inherits Rectangle {
     in property <TabInfo> info;
     in property <length> full;
+    in property <bool> aimed;
     callback picked;
     callback closed;
     property <bool> closing: info.closing;
@@ -265,6 +266,8 @@ export component TabView inherits Rectangle {
         height: 100%;
         border-top-left-radius: 10px;
         border-top-right-radius: 10px;
+        border-width: root.aimed ? 2px : 0px;
+        border-color: Look.accent;
         background: root.info.active ? Look.pane : touch.has-hover ? Look.nav : transparent;
         animate background { duration: Look.soft; }
         touch := TouchArea {
@@ -318,6 +321,7 @@ export component NameBox inherits Rectangle {
     in property <bool> wrong;
     in property <bool> centered;
     callback done(string);
+    callback typed(string);
     callback cancel;
     property <bool> finished;
     border-radius: 5px;
@@ -335,6 +339,7 @@ export component NameBox inherits Rectangle {
         selection-background-color: Look.accent;
         selection-foreground-color: Look.pane;
         accessible-label: Say.t("New name", "Nuevo nombre");
+        edited => { root.typed(self.text); }
         accepted => { root.done(self.text); }
         key-pressed(event) => {
             if (event.text == Key.Escape) { root.finished = true; root.cancel(); return accept; }

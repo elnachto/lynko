@@ -15,16 +15,17 @@ use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
     FILE_ATTRIBUTE_NORMAL,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Diagnostics::Debug::{MiniDumpNormal, MiniDumpWriteDump};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Time::{
     FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetDoubleClickTime};
 use windows::Win32::UI::Shell::{
-    AssocQueryStringW, IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW,
+    AssocQueryStringW, IShellItemImageFactory, SHCreateItemFromIDList, SHCreateItemFromParsingName,
+    SHGetFileInfoW, SHSimpleIDListFromPath,
     ShellExecuteW, ASSOCF_NONE, ASSOCSTR, ASSOCSTR_FRIENDLYAPPNAME, SHFILEINFOW, SHGFI_TYPENAME,
     SHGFI_USEFILEATTRIBUTES, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
 };
@@ -161,15 +162,19 @@ pub fn wake_window(owner: isize) {
     let _ = unsafe { EnableWindow(HWND(owner as *mut _), true) };
 }
 
-pub fn finish_thread() {
+pub fn finish_messages() {
     let mut message = MSG::default();
     unsafe {
         while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        CoUninitialize();
     }
+}
+
+pub fn finish_thread() {
+    finish_messages();
+    unsafe { CoUninitialize() };
 }
 
 pub fn photograph(path: &std::path::Path) {
@@ -199,8 +204,19 @@ pub fn picture(path: &str, size: u32, thumbnail: bool) -> Option<Picture> {
         SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK
     };
     unsafe {
-        let factory: IShellItemImageFactory =
-            SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
+        let name = HSTRING::from(path);
+        let factory: IShellItemImageFactory = match SHCreateItemFromParsingName(&name, None) {
+            Ok(factory) => factory,
+            Err(_) => {
+                let list = SHSimpleIDListFromPath(&name);
+                if list.is_null() {
+                    return None;
+                }
+                let made = SHCreateItemFromIDList(list);
+                CoTaskMemFree(Some(list as *const _));
+                made.ok()?
+            }
+        };
         let side = size as i32;
         let bitmap = factory.GetImage(SIZE { cx: side, cy: side }, flags).ok()?;
         let picture = pixels(bitmap);
@@ -324,6 +340,10 @@ pub fn open_terminal(folder: &str) {
             ShellExecuteW(None, w!("open"), w!("cmd.exe"), None, &folder, SW_SHOWNORMAL);
         }
     });
+}
+
+pub fn double_click() -> i64 {
+    unsafe { GetDoubleClickTime() as i64 }
 }
 
 pub fn animations() -> bool {

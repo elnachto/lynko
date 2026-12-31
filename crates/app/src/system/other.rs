@@ -1,4 +1,4 @@
-use super::{Drive, Picture};
+use super::{Drive, Picture, Visit};
 use crate::engine::{Reader, Writer};
 use crate::work::{free_name, join, name_of, Binned, Change, Job, Outcome};
 use std::fs::Metadata;
@@ -66,6 +66,10 @@ pub fn opens_with(_extension: &str) -> Option<String> {
 pub fn open(_path: &str) {}
 
 pub fn open_terminal(_folder: &str) {}
+
+pub fn double_click() -> i64 {
+    500
+}
 
 pub fn animations() -> bool {
     true
@@ -230,3 +234,15 @@ pub fn start_engine(_owner: isize) -> std::io::Result<(Reader, Writer)> {
 pub fn join_window(_line: &str) -> std::io::Result<(Reader, Writer)> {
     Ok((Box::new(std::io::stdin()), Box::new(std::io::stdout())))
 }
+
+pub fn prepare_window() {}
+
+pub fn begin_drag(_paths: &[String], _allowed: u32, _owner: isize, _done: impl FnOnce() + Send + 'static) -> bool {
+    false
+}
+
+pub fn accept_drags(_owner: isize, _tell: impl Fn(Visit) + 'static) {}
+
+pub fn answer_drag(_effect: u32) {}
+
+pub fn drag_heard() {}

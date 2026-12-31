@@ -87,6 +87,27 @@ impl Pictures {
         None
     }
 
+    pub fn plain(&mut self, extension: &str, size: u32) -> Option<slint::Image> {
+        if !OWN_ICON.contains(&extension) {
+            if let Some(Some(image)) = self.kept.get(&(format!("*{extension}"), size)) {
+                return Some(image.clone());
+            }
+        }
+        let key = (format!("?{extension}"), size);
+        if let Some(image) = self.kept.get(&key) {
+            return image.clone();
+        }
+        if self.waiting.insert(key.clone()) {
+            self.queue.jobs.lock().unwrap().push_back(Job {
+                key,
+                path: format!("C:\\lynko-name.{extension}"),
+                thumbnail: false,
+            });
+            self.queue.ready.notify_one();
+        }
+        None
+    }
+
     pub fn put(&mut self, key: Key, picture: Option<Picture>) {
         self.waiting.remove(&key);
         let size = picture.as_ref().map_or(64, |picture| picture.rgba.len());

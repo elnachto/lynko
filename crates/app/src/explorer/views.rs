@@ -1,4 +1,4 @@
-use super::{current, model, paint, Explorer, DELETED, FOUND, SPACE, STEP};
+use super::{current, model, paint, virtual_place, Explorer, BY_RELEVANCE, DELETED, FOUND, SEARCH, SPACE, STEP};
 use crate::blocks;
 use crate::engine::{self, Answer, Ask, Engine, Row};
 use crate::folder::{self, Entry, State};
@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 const MOST: usize = 3000;
+const MOST_HITS: usize = 500;
 const SHOWN_BLOCKS: usize = 14;
 const LARGE: &str = "large";
 const MODULES: &str = "modules";
@@ -112,6 +113,9 @@ impl Explorer {
         if path == SPACE {
             return Some(self.say("Space", "Espacio"));
         }
+        if let Some(text) = path.strip_prefix(SEARCH) {
+            return Some(self.say(&format!("Search: {text}"), &format!("Buscar: {text}")));
+        }
         if let Some(name) = path.strip_prefix(FOUND) {
             return Some(self.saving_name(name));
         }
@@ -131,7 +135,7 @@ impl Explorer {
     }
 
     pub(super) fn view_above(&self, path: &str) -> Option<String> {
-        if path == DELETED || path == SPACE {
+        if path == DELETED || path == SPACE || path.starts_with(SEARCH) {
             return Some(String::new());
         }
         if path.starts_with(FOUND) {
@@ -148,6 +152,8 @@ impl Explorer {
         let location = self.location();
         if location == DELETED {
             1
+        } else if location.starts_with(SEARCH) {
+            4
         } else if location.starts_with(FOUND) {
             2
         } else if location.starts_with(SPACE) && location != SPACE {
@@ -239,6 +245,7 @@ impl Explorer {
             _ => *self.permit.borrow_mut() = Permit::Missing,
         }
         self.show_permit();
+        self.shown.borrow_mut().clear();
         if self.location() == SPACE || self.mode() != 0 {
             self.load(0.0, 0.0, false);
         }
@@ -270,6 +277,16 @@ impl Explorer {
         if location == format!("{FOUND}{INSTALLERS}") {
             let downloads = self.downloads();
             std::thread::spawn(move || finish(engine::installers(&downloads)));
+            return;
+        }
+        if let Some(text) = location.strip_prefix(SEARCH) {
+            let ask = Ask::Search {
+                text: text.to_string(),
+                limit: MOST_HITS,
+            };
+            if !self.ask(ask, finish) {
+                self.answered(turn, Answer::default(), x, y, fresh);
+            }
             return;
         }
         let ask = match location.strip_prefix(FOUND) {
@@ -312,6 +329,90 @@ impl Explorer {
         }
     }
 
+    pub(super) fn search_origin(&self) -> Option<String> {
+        let tabs = self.tabs.borrow();
+        let tab = &tabs[self.tab.get()];
+        if !tab.location().starts_with(SEARCH) {
+            return None;
+        }
+        let before = tab.past.get(tab.position.checked_sub(1)?)?;
+        (!virtual_place(before)).then(|| before.clone())
+    }
+
+    pub(super) fn filtered(&self) {
+        let Some(window) = self.window.upgrade() else { return };
+        let text = window.get_filter().trim().to_string();
+        match self.mode() {
+            1 => self.load(0.0, 0.0, false),
+            4 if text.is_empty() => self.leave_search(String::new()),
+            4 => self.search(&text),
+            0 if virtual_place(&self.location()) => {
+                if !text.is_empty() {
+                    self.search(&text);
+                }
+            }
+            _ => self.arrange(false),
+        }
+    }
+
+    pub(super) fn search_all(&self, all: bool) {
+        let Some(window) = self.window.upgrade() else { return };
+        let text = window.get_filter().trim().to_string();
+        if all && !text.is_empty() {
+            self.search(&text);
+        } else if !all && self.mode() == 4 {
+            self.leave_search(text);
+        }
+    }
+
+    fn search(&self, text: &str) {
+        let location = format!("{SEARCH}{text}");
+        {
+            let mut tabs = self.tabs.borrow_mut();
+            let tab = &mut tabs[self.tab.get()];
+            if tab.location() == location {
+                return;
+            }
+            if tab.location().starts_with(SEARCH) {
+                let position = tab.position;
+                tab.past[position] = location;
+            } else {
+                tab.past.truncate(tab.position + 1);
+                tab.past.push(location);
+                tab.position += 1;
+                self.other_sort.set((BY_RELEVANCE, false));
+            }
+        }
+        self.load(0.0, 0.0, false);
+        if let Some(window) = self.window.upgrade() {
+            window.invoke_enter(0.0, 0.0);
+        }
+    }
+
+    fn leave_search(&self, text: String) {
+        {
+            let mut tabs = self.tabs.borrow_mut();
+            let tab = &mut tabs[self.tab.get()];
+            if tab.position == 0 {
+                tab.past = vec![String::new()];
+            } else {
+                tab.position -= 1;
+                tab.past.truncate(tab.position + 1);
+            }
+        }
+        *self.keep_filter.borrow_mut() = Some(text);
+        self.load(0.0, 0.0, true);
+    }
+
+    pub(super) fn update_paths(&self, changes: &[Change]) {
+        for entry in self.items.entries.borrow_mut().iter_mut() {
+            if let Some(change) = changes.iter().find(|change| key(&change.from) == key(&entry.path)) {
+                entry.path.clone_from(&change.to);
+                entry.name = folder::last_name(&change.to);
+            }
+        }
+    }
+
     fn follow_deletions(&self) {
         if !matches!(*self.permit.borrow(), Permit::Given(_)) || self.pulse.running() {
             return;
@@ -341,6 +442,7 @@ impl Explorer {
         }
         let allowed = matches!(*self.permit.borrow(), Permit::Given(_)) || self.free_view();
         self.total.set(answer.count);
+        self.lost.set(answer.lost);
         if self.mode() == 3 {
             self.show_blocks(&answer);
         }
@@ -542,6 +644,13 @@ impl Explorer {
         if self.mode() == 3 && entry.folder {
             return self.go(&format!("{SPACE}:{}", entry.path), STEP, 0.0);
         }
+        if self.mode() == 4 {
+            return if entry.folder {
+                self.go(&entry.path, STEP, 0.0)
+            } else {
+                system::open(&entry.path)
+            };
+        }
         self.locate(&entry.path);
     }
 
@@ -585,12 +694,19 @@ impl Explorer {
         let gone: HashSet<String> = changes.iter().map(|change| key(&change.from)).collect();
         self.items.entries.borrow_mut().retain(|entry| !gone.contains(&key(&entry.path)));
         self.arrange(true);
-        let location = self.location();
+        self.reload_later(self.location());
+    }
+
+    fn reload_later(&self, location: String) {
         slint::Timer::single_shot(Duration::from_millis(1500), move || {
             current(|explorer| {
-                if explorer.location() == location {
-                    explorer.load(0.0, 0.0, false);
+                if explorer.location() != location {
+                    return;
                 }
+                if explorer.naming.borrow().is_some() {
+                    return explorer.reload_later(location);
+                }
+                explorer.load(0.0, 0.0, false);
             });
         });
     }
@@ -603,6 +719,23 @@ impl Explorer {
         let size: u64 = entries.iter().map(|entry| entry.size).sum();
         let size = folder::size(size, self.spanish);
         let total = self.total.get();
+        if self.mode() > 2 && !matches!(*self.permit.borrow(), Permit::Given(_)) {
+            return Some(String::new());
+        }
+        if self.mode() == 4 {
+            let results = match (total, total > MOST_HITS) {
+                (1, _) => self.say("1 result", "1 resultado"),
+                (_, true) => self.say(
+                    &format!("Best {MOST_HITS} of {total} results"),
+                    &format!("Los mejores {MOST_HITS} de {total} resultados"),
+                ),
+                _ => self.say(&format!("{total} results"), &format!("{total} resultados")),
+            };
+            return Some(match self.lost.get() {
+                0 => results,
+                lost => format!("{results}. {}", self.say(&format!("Also {lost} deleted"), &format!("También {lost} en Borrados"))),
+            });
+        }
         Some(match (self.mode(), total > count && total > MOST) {
             (1, true) => self.say(&format!("Latest {count} of {total}"), &format!("Los últimos {count} de {total}")),
             (1, false) if count == 1 => self.say("1 deleted item", "1 elemento borrado"),
