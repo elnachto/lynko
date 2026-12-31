@@ -13,7 +13,7 @@ use crate::settings::{self, Settings};
 use crate::system::{self, Drive, Picture};
 use crate::theme::{self, Themes, Tone};
 use crate::work::{self, Change, Job, Outcome};
-use crate::{AppEntry, AppWindow, DriveInfo, Fact, Item, Line, Look, Nav, Place, Say, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
+use crate::{AppEntry, AppWindow, DriveInfo, Fact, Item, Line, Look, Nav, Place, Say, ShellEntry, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
 use slint::platform::{Key as Pressed, WindowEvent};
 use slint::{Color, ComponentHandle, Image, Model, ModelNotify, ModelRc, ModelTracker, VecModel};
 use std::cell::{Cell, RefCell};
@@ -160,6 +160,11 @@ struct Explorer {
     open_with_turn: Cell<u64>,
     open_with_ids: RefCell<(String, Vec<String>)>,
     zip_cancel: RefCell<Option<Arc<AtomicBool>>>,
+    shell_session: RefCell<Option<system::ShellMenuSession>>,
+    shell_turn: Cell<u64>,
+    shell_sub_cache: RefCell<HashMap<u32, Vec<ShellEntry>>>,
+    vscode_exe: RefCell<Option<String>>,
+    vscode_icon: RefCell<Option<Image>>,
     permit: RefCell<views::Permit>,
     starting: RefCell<Option<Engine>>,
     savings: RefCell<views::Savings>,
@@ -758,6 +763,24 @@ impl Explorer {
                 "Más opciones de Windows no se abre con permisos de administrador",
             ));
         }
+        if let Some(session) = self.shell_session.borrow_mut().take() {
+            session.show_native();
+            return;
+        }
+        let Some((paths, folder)) = self.menu_targets() else { return };
+        let (sx, sy) = self.screen_point(x, y);
+        let extended = system::shift_held();
+        system::show_shell_menu(&paths, &folder, sx, sy, extended, |outcome| {
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| explorer.shell_menu_done(outcome));
+            });
+        });
+    }
+
+    fn menu_targets(&self) -> Option<(Vec<String>, String)> {
+        if self.mode() == 1 {
+            return None;
+        }
         let paths: Vec<String> = self
             .items
             .marked_entries()
@@ -768,7 +791,7 @@ impl Explorer {
         let location = self.location();
         let folder = if paths.is_empty() {
             if virtual_place(&location) {
-                return;
+                return None;
             }
             location
         } else if !virtual_place(&location) {
@@ -779,13 +802,138 @@ impl Explorer {
                 .and_then(|path| folder::outer(path))
                 .unwrap_or_default()
         };
+        Some((paths, folder))
+    }
+
+    fn prepare_shell_menu(&self, x: f32, y: f32) {
+        if let Some(old) = self.shell_session.borrow_mut().take() {
+            old.close();
+        }
+        let turn = self.shell_turn.get().wrapping_add(1);
+        self.shell_turn.set(turn);
+        self.shell_sub_cache.borrow_mut().clear();
+        let Some(window) = self.window.upgrade() else { return };
+        window.set_shell_items(model(Vec::new()));
+        window.set_shell_sub_items(model(Vec::new()));
+        let Some((paths, folder)) = self.menu_targets() else {
+            window.set_show_vscode(false);
+            return;
+        };
+        window.set_show_vscode(false);
+        if system::is_elevated() {
+            window.set_show_vscode(self.vscode_exe.borrow().is_some());
+            return;
+        }
         let (sx, sy) = self.screen_point(x, y);
         let extended = system::shift_held();
-        system::show_shell_menu(&paths, &folder, sx, sy, extended, |outcome| {
+        let session = system::ShellMenuSession::start(&paths, &folder, sx, sy, extended, move |event| {
             let _ = slint::invoke_from_event_loop(move || {
-                current(|explorer| explorer.shell_menu_done(outcome));
+                current(|explorer| explorer.shell_event(turn, event));
             });
         });
+        if session.is_none() {
+            window.set_show_vscode(self.vscode_exe.borrow().is_some());
+        }
+        *self.shell_session.borrow_mut() = session;
+    }
+
+    fn shell_entries(items: Vec<system::ShellItem>) -> Vec<ShellEntry> {
+        items
+            .into_iter()
+            .map(|item| {
+                let (has_icon, icon) = match item.icon {
+                    Some(picture) => (true, to_image(picture)),
+                    None => (false, Image::default()),
+                };
+                ShellEntry {
+                    id: item.id as i32,
+                    index: item.index as i32,
+                    text: item.text.into(),
+                    icon,
+                    has_icon,
+                    enabled: item.enabled,
+                    submenu: item.submenu,
+                    separator: item.separator,
+                }
+            })
+            .collect()
+    }
+
+    fn shell_event(&self, turn: u64, event: system::ShellMenuEvent) {
+        match event {
+            system::ShellMenuEvent::Done(outcome) => self.shell_menu_done(outcome),
+            system::ShellMenuEvent::Items { items, has_vscode } => {
+                if turn != self.shell_turn.get() {
+                    return;
+                }
+                let Some(window) = self.window.upgrade() else { return };
+                if window.get_menu() != 3 {
+                    return;
+                }
+                window.set_show_vscode(!has_vscode && self.vscode_exe.borrow().is_some());
+                window.set_shell_items(model(Self::shell_entries(items)));
+            }
+            system::ShellMenuEvent::Submenu { index, items } => {
+                if turn != self.shell_turn.get() {
+                    return;
+                }
+                let entries = Self::shell_entries(items);
+                self.shell_sub_cache.borrow_mut().insert(index, entries.clone());
+                let Some(window) = self.window.upgrade() else { return };
+                if window.get_menu() == 3 {
+                    window.set_shell_sub_items(model(entries));
+                }
+            }
+        }
+    }
+
+    fn expand_shell(&self, index: u32) {
+        let Some(window) = self.window.upgrade() else { return };
+        if let Some(cached) = self.shell_sub_cache.borrow().get(&index).cloned() {
+            window.set_shell_sub_items(model(cached));
+            return;
+        }
+        window.set_shell_sub_items(model(Vec::new()));
+        if let Some(session) = self.shell_session.borrow().as_ref() {
+            session.expand(index);
+        }
+    }
+
+    fn invoke_shell(&self, id: u32) {
+        if let Some(session) = self.shell_session.borrow_mut().take() {
+            session.invoke(id);
+        }
+    }
+
+    fn menu_closed(&self) {
+        self.shell_turn.set(self.shell_turn.get().wrapping_add(1));
+        self.shell_sub_cache.borrow_mut().clear();
+        if let Some(session) = self.shell_session.borrow_mut().take() {
+            session.close();
+        }
+    }
+
+    fn open_vscode(&self) {
+        let Some(exe) = self.vscode_exe.borrow().clone() else { return };
+        let Some((paths, folder)) = self.menu_targets() else { return };
+        let targets = if paths.is_empty() { vec![folder] } else { paths };
+        self.refresh_on_focus.set(true);
+        system::open_with_vscode(&exe, &targets);
+    }
+
+    fn vscode_ready(&self, exe: Option<String>, icon: Option<Picture>) {
+        *self.vscode_exe.borrow_mut() = exe;
+        let image = icon.map(to_image);
+        *self.vscode_icon.borrow_mut() = image.clone();
+        if let Some(window) = self.window.upgrade() {
+            match image {
+                Some(img) => {
+                    window.set_vscode_icon(img);
+                    window.set_has_vscode_icon(true);
+                }
+                None => window.set_has_vscode_icon(false),
+            }
+        }
     }
 
     fn shell_menu_done(&self, outcome: system::MenuOutcome) {
@@ -2726,6 +2874,11 @@ pub fn run() -> Result<(), slint::PlatformError> {
         open_with_turn: Cell::new(0),
         open_with_ids: RefCell::default(),
         zip_cancel: RefCell::default(),
+        shell_session: RefCell::default(),
+        shell_turn: Cell::new(0),
+        shell_sub_cache: RefCell::default(),
+        vscode_exe: RefCell::default(),
+        vscode_icon: RefCell::default(),
         permit: RefCell::default(),
         starting: RefCell::default(),
         savings: RefCell::default(),
@@ -2749,6 +2902,14 @@ pub fn run() -> Result<(), slint::PlatformError> {
     explorer.show_clipboard();
     explorer.show_look();
     explorer.load(0.0, 0.0, true);
+    std::thread::spawn(|| {
+        system::prepare_thread();
+        let exe = system::vscode_path();
+        let icon = exe.as_deref().and_then(|path| system::picture(path, 32, false));
+        let _ = slint::invoke_from_event_loop(move || {
+            current(|explorer| explorer.vscode_ready(exe, icon));
+        });
+    });
     window.show()?;
     watch(&window);
     let result = slint::run_event_loop();
@@ -2992,6 +3153,11 @@ fn connect(window: &AppWindow) {
     window.on_choose_app(|| with(|e| e.choose_app()));
     window.on_compress(|| with(|e| e.compress()));
     window.on_cancel_zip(|| with(|e| e.cancel_zip()));
+    window.on_prepare_shell_menu(|x, y| with(|e| e.prepare_shell_menu(x, y)));
+    window.on_menu_closed(|| with(|e| e.menu_closed()));
+    window.on_expand_shell(|i| with(|e| if let Ok(index) = u32::try_from(i) { e.expand_shell(index); }));
+    window.on_invoke_shell(|id| with(|e| if let Ok(cmd) = u32::try_from(id) { e.invoke_shell(cmd); }));
+    window.on_open_vscode(|| with(|e| e.open_vscode()));
     window.on_more_options(|x, y| with(|e| e.more_options(x, y)));
     window.on_set_view(|i| {
         with(|e| {

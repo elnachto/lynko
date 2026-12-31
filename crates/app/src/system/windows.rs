@@ -22,7 +22,10 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Diagnostics::Debug::{MiniDumpNormal, MiniDumpWriteDump};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId};
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+};
 use windows::Win32::System::Time::{
     FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
 };
@@ -242,7 +245,7 @@ pub fn picture(path: &str, size: u32, thumbnail: bool) -> Option<Picture> {
     }
 }
 
-unsafe fn pixels(bitmap: HBITMAP) -> Option<Picture> {
+pub(super) unsafe fn pixels(bitmap: HBITMAP) -> Option<Picture> {
     let mut shape: BITMAP = zeroed();
     let read = GetObjectW(
         bitmap.into(),
@@ -458,7 +461,7 @@ unsafe fn icon_pixels(icon: HICON, size: u32) -> Option<Picture> {
     })
 }
 
-unsafe fn handler_icon(path: &str, index: i32, size: u32) -> Option<Picture> {
+pub(super) unsafe fn handler_icon(path: &str, index: i32, size: u32) -> Option<Picture> {
     if path.is_empty() {
         return None;
     }
@@ -599,6 +602,124 @@ pub fn choose_app(path: &str, owner: isize) {
             oaifInFlags: OAIF_EXEC | OAIF_HIDE_REGISTRATION,
         };
         let _ = SHOpenWithDialog(Some(HWND(owner as *mut _)), &info);
+    });
+}
+
+pub(super) fn reg_string(root: HKEY, subkey: &str, value: Option<&str>) -> Option<String> {
+    let subkey = HSTRING::from(subkey);
+    let value_h = value.map(HSTRING::from);
+    let value_ptr = value_h.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
+    let mut buffer = [0u16; 1024];
+    let mut bytes = (buffer.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            &subkey,
+            value_ptr,
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+            None,
+            Some(buffer.as_mut_ptr() as *mut _),
+            Some(&mut bytes),
+        )
+    };
+    if status.is_err() || bytes < 2 {
+        return None;
+    }
+    let found = text(&buffer[..(bytes as usize / 2).min(buffer.len())]);
+    (!found.is_empty()).then_some(found)
+}
+
+fn clean_exe(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let candidate = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next()?
+    } else {
+        trimmed.split(',').next()?
+    }
+    .trim();
+    std::path::Path::new(candidate).is_file().then(|| candidate.to_string())
+}
+
+fn vscode_from_uninstall(root: HKEY, subkey: &str) -> Option<String> {
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(root, &HSTRING::from(subkey), Some(0), KEY_READ, &mut key).is_err() {
+            return None;
+        }
+        let mut found = None;
+        let mut index = 0u32;
+        loop {
+            let mut name_buf = [0u16; 256];
+            let mut name_len = name_buf.len() as u32;
+            let status = RegEnumKeyExW(
+                key,
+                index,
+                Some(PWSTR(name_buf.as_mut_ptr())),
+                &mut name_len,
+                None,
+                None,
+                None,
+                None,
+            );
+            if status.is_err() {
+                break;
+            }
+            index += 1;
+            let child = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            let full = format!("{subkey}\\{child}");
+            let Some(display) = reg_string(root, &full, Some("DisplayName")) else { continue };
+            if !display.to_lowercase().contains("visual studio code") {
+                continue;
+            }
+            if let Some(loc) = reg_string(root, &full, Some("InstallLocation")) {
+                let exe = std::path::Path::new(loc.trim_matches('"')).join("Code.exe");
+                if exe.is_file() {
+                    found = Some(exe.to_string_lossy().into_owned());
+                    break;
+                }
+            }
+            if let Some(icon) = reg_string(root, &full, Some("DisplayIcon")) {
+                if let Some(exe) = clean_exe(&icon) {
+                    if exe.to_lowercase().ends_with("code.exe") {
+                        found = Some(exe);
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = RegCloseKey(key);
+        found
+    }
+}
+
+pub fn vscode_path() -> Option<String> {
+    let app_path = "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Code.exe";
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        if let Some(raw) = reg_string(root, app_path, None) {
+            if let Some(exe) = clean_exe(&raw) {
+                return Some(exe);
+            }
+        }
+    }
+    let uninstall = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+    let wow = "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+    vscode_from_uninstall(HKEY_CURRENT_USER, uninstall)
+        .or_else(|| vscode_from_uninstall(HKEY_LOCAL_MACHINE, uninstall))
+        .or_else(|| vscode_from_uninstall(HKEY_LOCAL_MACHINE, wow))
+}
+
+pub fn open_with_vscode(exe: &str, targets: &[String]) {
+    if exe.is_empty() || targets.is_empty() {
+        return;
+    }
+    let exe = exe.to_string();
+    let targets = targets.to_vec();
+    on_host(move || {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new(exe)
+            .args(&targets)
+            .creation_flags(0x0800_0000)
+            .spawn();
     });
 }
 

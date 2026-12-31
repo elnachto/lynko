@@ -49,6 +49,22 @@ pub enum MenuOutcome {
     Hung,
 }
 
+pub struct ShellItem {
+    pub id: u32,
+    pub index: u32,
+    pub text: String,
+    pub icon: Option<Picture>,
+    pub enabled: bool,
+    pub submenu: bool,
+    pub separator: bool,
+}
+
+pub enum ShellMenuEvent {
+    Items { items: Vec<ShellItem>, has_vscode: bool },
+    Submenu { index: u32, items: Vec<ShellItem> },
+    Done(MenuOutcome),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShortcutTarget {
     pub path: String,

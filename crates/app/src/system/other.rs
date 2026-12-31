@@ -1,4 +1,4 @@
-use super::{Drive, MenuOutcome, OpenWithApp, Picture, ShortcutTarget, Visit};
+use super::{Drive, MenuOutcome, OpenWithApp, Picture, ShellMenuEvent, ShortcutTarget, Visit};
 use crate::engine::{Reader, Writer};
 use crate::work::{free_name, join, name_of, Binned, Change, Job, Outcome};
 use std::fs::Metadata;
@@ -85,12 +85,41 @@ pub fn open_with(_paths: &[String], _extension: &str, _app_id: &str) {}
 
 pub fn choose_app(_path: &str, _owner: isize) {}
 
+pub fn vscode_path() -> Option<String> {
+    None
+}
+
+pub fn open_with_vscode(_exe: &str, _targets: &[String]) {}
+
 pub fn is_elevated() -> bool {
     false
 }
 
 pub fn shift_held() -> bool {
     false
+}
+
+pub struct ShellMenuSession;
+
+impl ShellMenuSession {
+    pub fn start(
+        _paths: &[String],
+        _folder: &str,
+        _x: i32,
+        _y: i32,
+        _extended: bool,
+        _on_event: impl Fn(ShellMenuEvent) + Send + 'static,
+    ) -> Option<Self> {
+        None
+    }
+
+    pub fn expand(&self, _index: u32) {}
+
+    pub fn invoke(self, _command: u32) {}
+
+    pub fn show_native(self) {}
+
+    pub fn close(self) {}
 }
 
 pub fn show_shell_menu(
