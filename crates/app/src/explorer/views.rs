@@ -262,6 +262,7 @@ impl Explorer {
 
     fn engine_lost(&self) {
         *self.permit.borrow_mut() = Permit::Missing;
+        self.space_opened.set(false);
         self.show_permit();
     }
 
@@ -303,6 +304,7 @@ impl Explorer {
             Some(_) => Ask::Large,
             None => Ask::Folder {
                 path: location[SPACE.len() + 1..].to_string(),
+                if_loaded: false,
             },
         };
         if !self.ask(ask, finish) {
@@ -454,6 +456,15 @@ impl Explorer {
         self.lost.set(answer.lost);
         if self.mode() == 3 {
             self.show_blocks(&answer);
+            if allowed && !answer.missing {
+                self.space_opened.set(true);
+            }
+            let mut sizes = self.folder_sizes.borrow_mut();
+            for row in &answer.rows {
+                if row.folder {
+                    sizes.put(&row.path, row.size, 0);
+                }
+            }
         }
         let missing = answer.missing;
         let entries = answer.rows.into_iter().map(|row| entry(row, State::Here)).collect();
@@ -595,7 +606,18 @@ impl Explorer {
         });
         for (ask, name) in [(Ask::Modules, MODULES), (Ask::Large, LARGE)] {
             self.ask(ask, move |answer| {
-                back(move |explorer| explorer.saved(&[(name, answer.total)]));
+                back(move |explorer| {
+                    explorer.space_opened.set(true);
+                    if name == MODULES {
+                        let mut sizes = explorer.folder_sizes.borrow_mut();
+                        for row in &answer.rows {
+                            if row.folder {
+                                sizes.put(&row.path, row.size, 0);
+                            }
+                        }
+                    }
+                    explorer.saved(&[(name, answer.total)]);
+                });
             });
         }
     }

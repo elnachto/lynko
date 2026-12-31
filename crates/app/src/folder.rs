@@ -1,7 +1,7 @@
 use crate::layout::Group;
 use crate::system;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrder};
 use std::time::UNIX_EPOCH;
@@ -294,6 +294,89 @@ pub fn folder_size(path: &str, stop: &AtomicBool) -> Option<u64> {
         }
     }
     (!stop.load(AtomicOrder::Relaxed)).then_some(total)
+}
+
+const MAX_FOLDER_SIZES: usize = 5000;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CachedSize {
+    pub size: u64,
+    pub modified: i64,
+    pub stale: bool,
+}
+
+pub struct FolderSizes {
+    entries: HashMap<String, CachedSize>,
+    order: VecDeque<String>,
+    cap: usize,
+}
+
+impl Default for FolderSizes {
+    fn default() -> Self {
+        Self::with_cap(MAX_FOLDER_SIZES)
+    }
+}
+
+fn cache_key(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() || trimmed.ends_with(':') {
+        path.to_lowercase()
+    } else {
+        trimmed.to_lowercase()
+    }
+}
+
+impl FolderSizes {
+    pub fn with_cap(cap: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    pub fn get(&self, path: &str) -> Option<CachedSize> {
+        self.entries.get(&cache_key(path)).copied()
+    }
+
+    pub fn needs_measure(&self, path: &str, modified: i64) -> bool {
+        match self.get(path) {
+            None => true,
+            Some(cached) => {
+                cached.stale || (cached.modified != 0 && modified != 0 && cached.modified != modified)
+            }
+        }
+    }
+
+    pub fn put(&mut self, path: &str, size: u64, modified: i64) {
+        let key = cache_key(path);
+        let value = CachedSize {
+            size,
+            modified,
+            stale: false,
+        };
+        if self.entries.insert(key.clone(), value).is_none() {
+            self.order.push_back(key);
+        }
+        while self.entries.len() > self.cap {
+            let Some(oldest) = self.order.pop_front() else { break };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    pub fn mark_stale(&mut self, path: &str) {
+        if let Some(entry) = self.entries.get_mut(&cache_key(path)) {
+            entry.stale = true;
+        }
+    }
+
+    pub fn mark_ancestors_stale(&mut self, path: &str) {
+        let mut current = Some(path.to_string());
+        while let Some(folder) = current {
+            self.mark_stale(&folder);
+            current = outer(&folder);
+        }
+    }
 }
 
 pub fn parent(path: &str) -> Option<String> {
@@ -840,5 +923,26 @@ mod tests {
         stop.store(true, AtomicOrder::Relaxed);
         assert_eq!(folder_size(&root.to_string_lossy(), &stop), None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn caches_folder_sizes_with_cap_and_staleness() {
+        let mut cache = FolderSizes::with_cap(2);
+        assert!(cache.needs_measure("C:\\Work\\A", 10));
+        cache.put("C:\\Work\\A", 500, 10);
+        assert_eq!(cache.get("c:\\work\\a\\").map(|entry| entry.size), Some(500));
+        assert!(!cache.needs_measure("C:\\Work\\A", 10));
+        assert!(cache.needs_measure("C:\\Work\\A", 11));
+        cache.mark_ancestors_stale("C:\\Work\\A\\Sub");
+        assert_eq!(cache.get("C:\\Work\\A").map(|entry| entry.size), Some(500));
+        assert!(cache.needs_measure("C:\\Work\\A", 10));
+        cache.put("C:\\Work\\A", 650, 10);
+        assert!(!cache.needs_measure("C:\\Work\\A", 10));
+        cache.put("C:\\Work\\B", 200, 20);
+        cache.put("C:\\Work\\C", 300, 30);
+        assert_eq!(cache.get("C:\\Work\\A"), None);
+        assert_eq!(cache.get("C:\\Work\\B").map(|entry| entry.size), Some(200));
+        assert_eq!(cache.get("C:\\Work\\C").map(|entry| entry.size), Some(300));
+        assert_eq!(FolderSizes::default().cap, 5000);
     }
 }

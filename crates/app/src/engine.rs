@@ -17,7 +17,11 @@ const INSTALLERS: [&str; 6] = ["exe", "msi", "msix", "appx", "iso", "msixbundle"
 pub enum Ask {
     Pulse,
     Deleted { text: String, limit: usize },
-    Folder { path: String },
+    Folder {
+        path: String,
+        #[serde(default)]
+        if_loaded: bool,
+    },
     Large,
     Modules,
     Search { text: String, limit: usize },
@@ -166,10 +170,14 @@ fn serve(reader: impl BufRead, mut writer: impl Write, origins: &[String], optio
 }
 
 fn reply(drives: &[Drive], ask: Ask) -> Answer {
-    let catalogs: Vec<_> = std::thread::scope(|scope| {
-        let threads: Vec<_> = drives.iter().map(|drive| scope.spawn(|| drive.acquire())).collect();
-        threads.into_iter().filter_map(|thread| thread.join().ok()?.ok()).collect()
-    });
+    let catalogs: Vec<_> = if matches!(ask, Ask::Folder { if_loaded: true, .. }) {
+        drives.iter().filter_map(|drive| drive.opened()).collect()
+    } else {
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = drives.iter().map(|drive| scope.spawn(|| drive.acquire())).collect();
+            threads.into_iter().filter_map(|thread| thread.join().ok()?.ok()).collect()
+        })
+    };
     let opened: Vec<_> = catalogs.iter().filter_map(|catalog| catalog.read().ok()).collect();
     let indexes: Vec<&Index> = opened.iter().map(|catalog| &catalog.index).collect();
     let histories: Vec<&History> = opened.iter().map(|catalog| &catalog.history).collect();
@@ -179,7 +187,7 @@ fn reply(drives: &[Drive], ask: Ask) -> Answer {
             ..deleted(&histories, "", 1)
         },
         Ask::Deleted { text, limit } => deleted(&histories, &text, limit),
-        Ask::Folder { path } => measured(&indexes, &path),
+        Ask::Folder { path, .. } => measured(&indexes, &path),
         Ask::Large => large(&indexes),
         Ask::Modules => modules(&indexes),
         Ask::Search { text, limit } => search(&indexes, &histories, &text, limit),

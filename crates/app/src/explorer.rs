@@ -119,6 +119,8 @@ struct Explorer {
     names: RefCell<Names>,
     links: RefCell<HashMap<(String, i64), Option<system::ShortcutTarget>>>,
     waiting_links: RefCell<HashSet<(String, i64)>>,
+    folder_sizes: RefCell<folder::FolderSizes>,
+    space_opened: Cell<bool>,
     size_stop: RefCell<Arc<AtomicBool>>,
     measuring: Cell<bool>,
     working: Cell<usize>,
@@ -770,10 +772,27 @@ impl Explorer {
             self.look_after(&self.location());
         }
         let moved = self.shown.replace(self.location()) != self.location();
-        let same = !moved && found.as_ref().is_ok_and(|found| *found == *self.items.entries.borrow());
+        let mut entries = match &found {
+            Ok(found) => found.clone(),
+            Err(_) => Vec::new(),
+        };
+        if self.mode() == 0 && self.settings.borrow().folder_sizes {
+            let cache = self.folder_sizes.borrow();
+            for entry in &mut entries {
+                if entry.folder {
+                    if let Some(cached) = cache.get(&entry.path) {
+                        entry.size = cached.size;
+                    }
+                }
+            }
+        }
+        let same = !moved && found.is_ok() && entries == *self.items.entries.borrow();
         if !fresh && same && self.wanted.borrow().is_empty() && self.name_next.borrow().is_none() {
             if let Some(notice) = self.notice.borrow_mut().take() {
                 self.tell(notice);
+            }
+            if self.mode() == 0 && !virtual_place(&self.location()) && self.settings.borrow().folder_sizes {
+                self.measure_folders();
             }
             return;
         }
@@ -788,7 +807,7 @@ impl Explorer {
             }
             _ => error.to_string(),
         });
-        *self.items.entries.borrow_mut() = found.unwrap_or_default();
+        *self.items.entries.borrow_mut() = entries;
         self.arrange(true);
         if let Some(error) = error {
             window.set_message(error.into());
@@ -828,61 +847,80 @@ impl Explorer {
             return;
         }
         let show_hidden = self.settings.borrow().hidden_files;
-        let folders: Vec<String> = self
-            .items
-            .entries
-            .borrow()
-            .iter()
-            .filter(|entry| entry.folder && entry.size == 0 && (show_hidden || !entry.hidden))
-            .map(|entry| entry.path.clone())
-            .collect();
+        let folders: Vec<(String, i64)> = {
+            let cache = self.folder_sizes.borrow();
+            self.items
+                .entries
+                .borrow()
+                .iter()
+                .filter(|entry| {
+                    entry.folder
+                        && (show_hidden || !entry.hidden)
+                        && cache.needs_measure(&entry.path, entry.modified)
+                })
+                .map(|entry| (entry.path.clone(), entry.modified))
+                .collect()
+        };
         if folders.is_empty() {
             return;
         }
         let turn = self.turn.get();
         let stop = self.size_stop.borrow().clone();
-        let stop_reply = stop.clone();
-        let fallback = folders.clone();
-        let asked = self.ask(Ask::Folder { path: location }, move |answer| {
-            let _ = slint::invoke_from_event_loop(move || {
-                current(|explorer| {
-                    if turn != explorer.turn.get()
-                        || stop_reply.load(Ordering::Relaxed)
-                        || !explorer.settings.borrow().folder_sizes
-                    {
-                        return;
-                    }
-                    if answer.missing {
-                        explorer.walk_folder_sizes(turn, stop_reply, fallback);
-                        return;
-                    }
-                    let sizes: Vec<(String, u64)> = answer
-                        .rows
-                        .into_iter()
-                        .filter(|row| row.folder && row.size > 0)
-                        .map(|row| (row.path, row.size))
-                        .collect();
-                    explorer.apply_folder_sizes(turn, sizes);
-                });
-            });
-        });
-        if !asked {
-            self.walk_folder_sizes(turn, stop, folders);
+        if self.space_opened.get() {
+            let stop_reply = stop.clone();
+            let fallback = folders.clone();
+            let asked = self.ask(
+                Ask::Folder {
+                    path: location,
+                    if_loaded: true,
+                },
+                move |answer| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        current(|explorer| {
+                            if answer.missing {
+                                if turn == explorer.turn.get()
+                                    && !stop_reply.load(Ordering::Relaxed)
+                                    && explorer.settings.borrow().folder_sizes
+                                {
+                                    explorer.walk_folder_sizes(turn, stop_reply, fallback);
+                                }
+                                return;
+                            }
+                            let dates: HashMap<String, i64> = fallback
+                                .into_iter()
+                                .map(|(path, modified)| (path.to_lowercase(), modified))
+                                .collect();
+                            let sizes: Vec<(String, u64, i64)> = answer
+                                .rows
+                                .into_iter()
+                                .filter(|row| row.folder)
+                                .map(|row| {
+                                    let modified = dates.get(&row.path.to_lowercase()).copied().unwrap_or(0);
+                                    (row.path, row.size, modified)
+                                })
+                                .collect();
+                            explorer.apply_folder_sizes(turn, sizes);
+                        });
+                    });
+                },
+            );
+            if asked {
+                return;
+            }
         }
+        self.walk_folder_sizes(turn, stop, folders);
     }
 
-    fn walk_folder_sizes(&self, turn: u64, stop: Arc<AtomicBool>, folders: Vec<String>) {
+    fn walk_folder_sizes(&self, turn: u64, stop: Arc<AtomicBool>, folders: Vec<(String, i64)>) {
         std::thread::spawn(move || {
             let mut batch = Vec::new();
             let mut last = Instant::now();
-            for path in folders {
+            for (path, modified) in folders {
                 if stop.load(Ordering::Relaxed) {
-                    return;
+                    break;
                 }
                 if let Some(size) = folder::folder_size(&path, &stop) {
-                    if size > 0 {
-                        batch.push((path, size));
-                    }
+                    batch.push((path, size, modified));
                 }
                 if !batch.is_empty() && last.elapsed() >= Duration::from_millis(80) {
                     let ready = std::mem::take(&mut batch);
@@ -892,7 +930,7 @@ impl Explorer {
                     last = Instant::now();
                 }
             }
-            if !batch.is_empty() && !stop.load(Ordering::Relaxed) {
+            if !batch.is_empty() {
                 let _ = slint::invoke_from_event_loop(move || {
                     current(|explorer| explorer.apply_folder_sizes(turn, batch));
                 });
@@ -900,13 +938,22 @@ impl Explorer {
         });
     }
 
-    fn apply_folder_sizes(&self, turn: u64, sizes: Vec<(String, u64)>) {
-        if turn != self.turn.get() || self.mode() != 0 || !self.settings.borrow().folder_sizes || sizes.is_empty() {
+    fn apply_folder_sizes(&self, turn: u64, sizes: Vec<(String, u64, i64)>) {
+        if sizes.is_empty() {
+            return;
+        }
+        {
+            let mut cache = self.folder_sizes.borrow_mut();
+            for (path, size, modified) in &sizes {
+                cache.put(path, *size, *modified);
+            }
+        }
+        if turn != self.turn.get() || self.mode() != 0 || !self.settings.borrow().folder_sizes {
             return;
         }
         let lookup: HashMap<String, u64> = sizes
             .into_iter()
-            .map(|(path, size)| (path.to_lowercase(), size))
+            .map(|(path, size, _)| (path.to_lowercase(), size))
             .collect();
         let mut changed = HashSet::new();
         {
@@ -977,6 +1024,30 @@ impl Explorer {
                 }
             }
         } else if self.mode() == 0 {
+            let mut filled = false;
+            {
+                let cache = self.folder_sizes.borrow();
+                for entry in self.items.entries.borrow_mut().iter_mut() {
+                    if entry.folder {
+                        if let Some(cached) = cache.get(&entry.path) {
+                            if entry.size != cached.size {
+                                entry.size = cached.size;
+                                filled = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if filled {
+                if self.sorting().0 == 3 && self.naming.borrow().is_none() {
+                    self.arrange(false);
+                } else {
+                    for row in 0..self.items.order.borrow().len() {
+                        self.items.notify.row_changed(row);
+                    }
+                    self.show_facts();
+                }
+            }
             self.measure_folders();
         }
     }
@@ -1789,6 +1860,17 @@ impl Explorer {
         }
         self.show_undo();
         self.follow(&job, &changes);
+        {
+            let mut cache = self.folder_sizes.borrow_mut();
+            for change in &changes {
+                if !change.from.is_empty() {
+                    cache.mark_ancestors_stale(&change.from);
+                }
+                if !change.to.is_empty() {
+                    cache.mark_ancestors_stale(&change.to);
+                }
+            }
+        }
         let listed = self.mode() != 0;
         let here = self.location();
         *self.wanted.borrow_mut() = changes
@@ -2132,9 +2214,11 @@ impl Explorer {
 
     fn catch_up(&self) {
         self.stale.set(false);
-        if virtual_place(&self.location()) {
+        let location = self.location();
+        if virtual_place(&location) {
             return;
         }
+        self.folder_sizes.borrow_mut().mark_ancestors_stale(&location);
         if self.naming.borrow().is_some() {
             return self.folder_changed();
         }
@@ -2177,6 +2261,15 @@ impl Explorer {
     }
 
     fn refresh(&self) {
+        if self.mode() == 0 && !virtual_place(&self.location()) {
+            let mut cache = self.folder_sizes.borrow_mut();
+            cache.mark_ancestors_stale(&self.location());
+            for entry in self.items.entries.borrow().iter() {
+                if entry.folder {
+                    cache.mark_stale(&entry.path);
+                }
+            }
+        }
         self.read_drives();
         self.load(0.0, 0.0, false);
     }
@@ -2285,6 +2378,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
         })),
         links: RefCell::default(),
         waiting_links: RefCell::default(),
+        folder_sizes: RefCell::default(),
+        space_opened: Cell::new(false),
         size_stop: RefCell::new(Arc::new(AtomicBool::new(false))),
         measuring: Cell::new(false),
         working: Cell::new(0),

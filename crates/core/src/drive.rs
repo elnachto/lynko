@@ -65,6 +65,11 @@ impl Drive {
         self.wake(&mut inner)
     }
 
+    pub fn opened(&self) -> Option<Arc<RwLock<Catalog>>> {
+        let inner = self.inner.lock().ok()?;
+        inner.opened.as_ref().map(|opened| Arc::clone(&opened.catalog))
+    }
+
     pub fn go_idle(&self, after: Duration) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
