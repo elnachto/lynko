@@ -33,6 +33,10 @@ pub fn hidden(_data: &Metadata) -> bool {
     false
 }
 
+pub fn system_file(_data: &Metadata) -> bool {
+    false
+}
+
 pub fn online_only(_data: &Metadata) -> bool {
     false
 }

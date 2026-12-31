@@ -13,6 +13,9 @@ pub struct Settings {
     pub sort: i32,
     pub descending: bool,
     pub details: bool,
+    pub folder_sizes: bool,
+    pub hidden_files: bool,
+    pub file_extensions: bool,
     pub folder_colors: BTreeMap<String, String>,
     pub pinned: Vec<String>,
 }
@@ -28,6 +31,9 @@ impl Default for Settings {
             sort: 0,
             descending: false,
             details: true,
+            folder_sizes: false,
+            hidden_files: false,
+            file_extensions: true,
             folder_colors: BTreeMap::new(),
             pinned: Vec::new(),
         }
@@ -57,5 +63,22 @@ impl Settings {
         if std::fs::write(&fresh, text).is_ok() {
             let _ = std::fs::rename(fresh, folder.join("settings.json"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_option_defaults_match_explorer() {
+        let defaults = Settings::default();
+        assert!(!defaults.folder_sizes);
+        assert!(!defaults.hidden_files);
+        assert!(defaults.file_extensions);
+        let parsed: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!parsed.folder_sizes);
+        assert!(!parsed.hidden_files);
+        assert!(parsed.file_extensions);
     }
 }

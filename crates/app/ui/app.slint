@@ -9,7 +9,7 @@ import "fonts/Figtree-700.ttf";
 export { Look, Nav, Say }
 
 export struct Place { name: string, icon: image, section: int, starts: bool, pinned: bool }
-export struct Item { name: string, icon: image, modified: string, kind: string, size: string, marked: bool, faded: bool, gone: bool, shortcut: bool }
+export struct Item { name: string, icon: image, modified: string, kind: string, size: string, marked: bool, faded: bool, gone: bool, hidden: bool, shortcut: bool }
 export struct DriveInfo { name: string, icon: image, format: string, free: string, used: float, system: bool }
 export { Block }
 export struct Saving { name: string, icon: image, size: string, empties: bool, active: bool }
@@ -59,6 +59,9 @@ export component AppWindow inherits Window {
     in property <bool> can-up;
     in-out property <int> selected: -1;
     in property <int> view: 4;
+    in property <bool> folder-sizes;
+    in property <bool> hidden-files;
+    in property <bool> file-extensions: true;
     in property <int> sort;
     in property <bool> descending;
     in property <bool> details: true;
@@ -150,6 +153,9 @@ export component AppWindow inherits Window {
     callback choose(int);
     callback filtered(string);
     callback set-view(int);
+    callback set-folder-sizes(bool);
+    callback set-hidden-files(bool);
+    callback set-file-extensions(bool);
     callback set-sort(int);
     callback set-descending(bool);
     callback toggle-details;
@@ -1053,11 +1059,11 @@ export component AppWindow inherits Window {
                                     accessible-action-default => { root.open(i); }
                                     Image { x: 12px; width: 22px; height: 22px; source: root.renaming == i && root.rename-live ? root.rename-icon : item.icon; opacity: item.faded || item.gone ? 0.45 : 1; }
                                     if item.shortcut: ShortcutBadge { x: 11px; y: (parent.height + 22px) / 2 - self.height + 1px; icon-side: 22px; }
-                                    Text { x: 44px; width: parent.width - content.tail - 50px; text: item.name; color: item.gone ? Look.muted : Look.ink; font-size: Look.body; font-weight: 500; overflow: elide; visible: root.renaming != i; }
+                                    Text { x: 44px; width: parent.width - content.tail - 50px; text: item.name; color: item.gone || item.hidden ? Look.muted : Look.ink; font-size: Look.body; font-weight: 500; overflow: elide; visible: root.renaming != i; }
                                     if root.renaming == i && line.count > 0: NameBox { x: 38px; width: min(420px, parent.width - content.tail - 46px); height: parent.height - 4px; start: root.rename-start; end: root.rename-end; wrong: root.rename-wrong; typed(text) => { root.typing-name(text); } done(text) => { root.renamed(text); } cancel => { root.renamed(""); } }
-                                    if content.dates: Text { x: parent.width - content.tail + 22px * Look.scale; text: item.modified; color: Look.muted; }
-                                    if content.kinds: Text { x: parent.width - 96px * Look.scale - content.kind-part; width: content.kind-part - 16px * Look.scale; text: item.kind; color: Look.muted; overflow: elide; }
-                                    Text { x: parent.width - 96px * Look.scale; text: item.size; color: Look.muted; }
+                                    if content.dates: Text { x: parent.width - content.tail + 22px * Look.scale; text: item.modified; color: item.hidden ? Look.muted.mix(Look.pane, 0.35) : Look.muted; }
+                                    if content.kinds: Text { x: parent.width - 96px * Look.scale - content.kind-part; width: content.kind-part - 16px * Look.scale; text: item.kind; color: item.hidden ? Look.muted.mix(Look.pane, 0.35) : Look.muted; overflow: elide; }
+                                    Text { x: parent.width - 96px * Look.scale; text: item.size; color: item.hidden ? Look.muted.mix(Look.pane, 0.35) : Look.muted; }
                                 }
                             }
                         }
@@ -1118,7 +1124,7 @@ export component AppWindow inherits Window {
                                         height: root.view == 3 ? parent.height : 34px * Look.scale;
                                         visible: root.renaming != i;
                                         text: item.name;
-                                        color: Look.ink;
+                                        color: item.hidden ? Look.muted : Look.ink;
                                         font-weight: 500;
                                         wrap: root.view == 3 ? no-wrap : word-wrap;
                                         overflow: elide;
@@ -1308,7 +1314,7 @@ export component AppWindow inherits Window {
             Rectangle {
                 x: root.menu == 1 ? sort-tool.absolute-position.x : root.menu == 2 ? view-tool.absolute-position.x : root.menu-x;
                 y: (root.menu >= 3 ? root.menu-y : sort-tool.absolute-position.y + Look.tool + 4px) - (1 - root.menu-shown) * 10px;
-                width: (root.menu >= 3 ? 280px : 226px) * Look.scale;
+                width: (root.menu >= 3 ? 280px : root.menu == 2 ? 256px : 226px) * Look.scale;
                 height: menu-rows.preferred-height * (0.55 + 0.45 * root.menu-shown);
                 opacity: min(1, root.menu-shown * 1.6);
                 border-radius: 12px;
@@ -1334,6 +1340,10 @@ export component AppWindow inherits Window {
                     }
                     if root.menu == 2: VerticalLayout {
                         for text[i] in [Say.t("Extra large icons", "Iconos muy grandes"), Say.t("Large icons", "Iconos grandes"), Say.t("Medium icons", "Iconos medianos"), Say.t("Small icons", "Iconos pequeños"), Say.t("Details", "Detalles")]: Choice { text: text; shape: i == 0 ? Shape.square : i == 1 ? Shape.grid : i == 2 ? Shape.tiles : i == 3 ? Shape.compact : Shape.details; checkable: true; first: i == 0; by-key: root.menu-by-key; checked: root.view == i; clicked => { root.close-menu(); root.set-view(i); } }
+                        Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
+                        Choice { text: Say.t("Folder sizes", "Tamaño de carpetas"); shape: Shape.folder-size; checkable: true; checked: root.folder-sizes; clicked => { root.close-menu(); root.set-folder-sizes(!root.folder-sizes); } }
+                        Choice { text: Say.t("Hidden files", "Archivos ocultos"); shape: Shape.hidden; checkable: true; checked: root.hidden-files; clicked => { root.close-menu(); root.set-hidden-files(!root.hidden-files); } }
+                        Choice { text: Say.t("File extensions", "Extensiones de archivo"); shape: Shape.extension; checkable: true; checked: root.file-extensions; clicked => { root.close-menu(); root.set-file-extensions(!root.file-extensions); } }
                     }
                     if root.menu == 3 && root.selected >= 0: VerticalLayout {
                         HorizontalLayout {

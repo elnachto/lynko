@@ -126,6 +126,7 @@ export component Choice inherits Rectangle {
     background: (touch.has-hover && root.enabled) || reach.has-focus ? Look.hover : transparent;
     accessible-role: button;
     accessible-label: text;
+    accessible-checked: root.checkable && root.checked;
     accessible-action-default => { root.clicked(); }
     if checkable && checked: Glyph { x: 11px; side: 17px; commands: "M4.5 10.5l3.5 3.5 7.5-8"; }
     if shape != "": Glyph { x: root.checkable ? 40px : 12px; side: 18px; stroke: root.shade; commands: root.shape; }

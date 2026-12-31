@@ -37,6 +37,7 @@ fn entry(row: Row, state: State) -> Entry {
         name: folder::last_name(&row.path),
         path: row.path,
         folder: row.folder,
+        hidden: false,
         online: false,
         size: row.size,
         modified: row.date,
@@ -264,7 +265,7 @@ impl Explorer {
         self.show_permit();
     }
 
-    fn ask(&self, ask: Ask, done: impl FnOnce(Answer) + Send + 'static) -> bool {
+    pub(super) fn ask(&self, ask: Ask, done: impl FnOnce(Answer) + Send + 'static) -> bool {
         match &*self.permit.borrow() {
             Permit::Given(engine) => {
                 engine.ask(ask, done);

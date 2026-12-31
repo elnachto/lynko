@@ -190,6 +190,17 @@ pub fn stem_length(name: &str, folder: bool) -> usize {
     name.rfind('.').filter(|dot| *dot > 0).unwrap_or(name.len())
 }
 
+pub fn renamed_name(original: &str, typed: &str, folder: bool, extensions: bool) -> String {
+    let typed = typed.trim();
+    if typed.is_empty() || extensions || folder {
+        return typed.to_string();
+    }
+    match original.rfind('.').filter(|dot| *dot > 0) {
+        Some(dot) => format!("{typed}{}", &original[dot..]),
+        None => typed.to_string(),
+    }
+}
+
 pub fn inside_itself(paths: &[String], to: &str) -> bool {
     let target = key(to);
     paths.iter().any(|path| {
@@ -288,6 +299,11 @@ mod tests {
         assert_eq!(stem_length("foto.final.jpg", false), 10);
         assert_eq!(stem_length(".gitignore", false), 10);
         assert_eq!(stem_length("v1.2", true), 4);
+        assert_eq!(renamed_name("report.pdf", "summary", false, false), "summary.pdf");
+        assert_eq!(renamed_name("report.pdf", "summary.txt", false, true), "summary.txt");
+        assert_eq!(renamed_name("archive.tar.gz", "pack.tar", false, false), "pack.tar.gz");
+        assert_eq!(renamed_name(".gitignore", ".env", false, false), ".env");
+        assert_eq!(renamed_name("v1.2", "v2.0", true, false), "v2.0");
     }
 
     #[test]

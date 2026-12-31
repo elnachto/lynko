@@ -3,6 +3,7 @@ use crate::system;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrder};
 use std::time::UNIX_EPOCH;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -19,6 +20,7 @@ pub struct Entry {
     pub name: String,
     pub path: String,
     pub folder: bool,
+    pub hidden: bool,
     pub online: bool,
     pub size: u64,
     pub modified: i64,
@@ -36,7 +38,7 @@ pub fn list(folder: &str) -> std::io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for item in std::fs::read_dir(folder)?.flatten() {
         let Ok(data) = item.metadata() else { continue };
-        if system::hidden(&data) {
+        if system::system_file(&data) {
             continue;
         }
         let is_folder = if data.is_symlink() {
@@ -54,6 +56,7 @@ pub fn list(folder: &str) -> std::io::Result<Vec<Entry>> {
             name: item.file_name().to_string_lossy().into_owned(),
             path: item.path().to_string_lossy().into_owned(),
             folder: is_folder,
+            hidden: system::hidden(&data),
             online: system::online_only(&data),
             size: if is_folder { 0 } else { data.len() },
             modified,
@@ -75,6 +78,7 @@ pub fn arrange(
     sort: Sort,
     descending: bool,
     grouped: bool,
+    show_hidden: bool,
     spanish: bool,
     now: i64,
     mut kind: impl FnMut(&Entry) -> String,
@@ -85,6 +89,7 @@ pub fn arrange(
     let mut rows: Vec<Row> = entries
         .iter()
         .enumerate()
+        .filter(|(_, entry)| show_hidden || !entry.hidden)
         .map(|(index, entry)| (index, entry.name.to_lowercase(), entry))
         .filter(|(_, name, _)| words.iter().all(|word| name.contains(word.as_str())))
         .map(|(index, name, entry)| {
@@ -256,6 +261,39 @@ pub fn extension(name: &str) -> String {
 
 pub fn is_shortcut(name: &str) -> bool {
     extension(name) == "lnk"
+}
+
+pub fn shown_name(name: &str, folder: bool, extensions: bool) -> &str {
+    if extensions || folder {
+        return name;
+    }
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => &name[..dot],
+        _ => name,
+    }
+}
+
+pub fn folder_size(path: &str, stop: &AtomicBool) -> Option<u64> {
+    let mut stack = vec![std::path::PathBuf::from(path)];
+    let mut total = 0u64;
+    while let Some(dir) = stack.pop() {
+        if stop.load(AtomicOrder::Relaxed) {
+            return None;
+        }
+        let Ok(items) = std::fs::read_dir(dir) else { continue };
+        for item in items.flatten() {
+            let Ok(kind) = item.file_type() else { continue };
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                stack.push(item.path());
+            } else if let Ok(data) = item.metadata() {
+                total = total.saturating_add(data.len());
+            }
+        }
+    }
+    (!stop.load(AtomicOrder::Relaxed)).then_some(total)
 }
 
 pub fn parent(path: &str) -> Option<String> {
@@ -479,6 +517,7 @@ mod tests {
             name: name.to_string(),
             path: name.to_string(),
             folder,
+            hidden: false,
             online: false,
             size,
             modified: size as i64,
@@ -514,16 +553,16 @@ mod tests {
             entry("zoo", true, 0),
             entry("File1.txt", false, 2),
         ];
-        let (order, _) = arrange(&entries, "", Sort::Name, false, true, false, 0, |_| String::new(), say(false));
+        let (order, _) = arrange(&entries, "", Sort::Name, false, true, false, false, 0, |_| String::new(), say(false));
         assert_eq!(names(&entries, order), ["zoo", "File1.txt", "file2.txt", "file10.txt"]);
-        let (order, _) = arrange(&entries, "", Sort::Size, true, true, false, 0, |_| String::new(), say(false));
+        let (order, _) = arrange(&entries, "", Sort::Size, true, true, false, false, 0, |_| String::new(), say(false));
         assert_eq!(names(&entries, order), ["file2.txt", "File1.txt", "file10.txt", "zoo"]);
     }
 
     #[test]
     fn filters_by_every_word() {
         let entries = [entry("Thesis final.docx", false, 1), entry("Thesis draft.docx", false, 1)];
-        let (order, _) = arrange(&entries, "FINAL thes", Sort::Name, false, true, false, 0, |_| String::new(), say(false));
+        let (order, _) = arrange(&entries, "FINAL thes", Sort::Name, false, true, false, false, 0, |_| String::new(), say(false));
         assert_eq!(names(&entries, order), ["Thesis final.docx"]);
     }
 
@@ -539,7 +578,7 @@ mod tests {
             entry("~temp.txt", false, 1),
             entry("Work", true, 0),
         ];
-        let (order, groups) = arrange(&entries, "", Sort::Name, false, true, false, 0, |_| String::new(), say(false));
+        let (order, groups) = arrange(&entries, "", Sort::Name, false, true, false, false, 0, |_| String::new(), say(false));
         assert_eq!(
             grouped_names(&entries, &order, &groups),
             vec![
@@ -551,7 +590,7 @@ mod tests {
                 ("U".into(), vec!["Übung.txt"]),
             ]
         );
-        let (order, groups) = arrange(&entries, "", Sort::Name, true, true, true, 0, |_| String::new(), say(true));
+        let (order, groups) = arrange(&entries, "", Sort::Name, true, true, false, true, 0, |_| String::new(), say(true));
         assert_eq!(
             grouped_names(&entries, &order, &groups),
             vec![
@@ -574,7 +613,7 @@ mod tests {
             entry("ñame.txt", false, 1),
             entry("N\u{303}u.txt", false, 1),
         ];
-        let (order, groups) = arrange(&entries, "", Sort::Name, false, true, true, 0, |_| String::new(), say(true));
+        let (order, groups) = arrange(&entries, "", Sort::Name, false, true, false, true, 0, |_| String::new(), say(true));
         assert_eq!(
             grouped_names(&entries, &order, &groups),
             vec![
@@ -583,7 +622,7 @@ mod tests {
                 ("O".into(), vec!["oso.txt"]),
             ]
         );
-        let (order, groups) = arrange(&entries, "", Sort::Name, true, true, true, 0, |_| String::new(), say(true));
+        let (order, groups) = arrange(&entries, "", Sort::Name, true, true, false, true, 0, |_| String::new(), say(true));
         assert_eq!(
             grouped_names(&entries, &order, &groups),
             vec![
@@ -592,7 +631,7 @@ mod tests {
                 ("N".into(), vec!["nube.txt"]),
             ]
         );
-        let (order, groups) = arrange(&entries, "", Sort::Name, false, true, false, 0, |_| String::new(), say(false));
+        let (order, groups) = arrange(&entries, "", Sort::Name, false, true, false, false, 0, |_| String::new(), say(false));
         assert_eq!(
             grouped_names(&entries, &order, &groups),
             vec![
@@ -618,7 +657,7 @@ mod tests {
             entry("folder_a", true, 0),
             gone,
         ];
-        let (order, groups) = arrange(&entries, "", Sort::Size, false, true, false, 0, |_| String::new(), say(false));
+        let (order, groups) = arrange(&entries, "", Sort::Size, false, true, false, false, 0, |_| String::new(), say(false));
         assert_eq!(
             grouped_names(&entries, &order, &groups),
             vec![
@@ -633,7 +672,7 @@ mod tests {
                 ("No size".into(), vec!["missing.bin"]),
             ]
         );
-        let (order, groups) = arrange(&entries, "", Sort::Size, true, true, true, 0, |_| String::new(), say(true));
+        let (order, groups) = arrange(&entries, "", Sort::Size, true, true, false, true, 0, |_| String::new(), say(true));
         assert_eq!(
             grouped_names(&entries, &order, &groups),
             vec![
@@ -668,7 +707,7 @@ mod tests {
             entry("h.e", false, 1),
         ];
         let kind = |entry: &Entry| extension(&entry.name).to_uppercase();
-        let (order, groups) = arrange(&entries, "", Sort::Kind, false, true, false, 0, kind, say(false));
+        let (order, groups) = arrange(&entries, "", Sort::Kind, false, true, false, false, 0, kind, say(false));
         assert_eq!(
             grouped_names(&entries, &order, &groups),
             vec![
@@ -682,7 +721,7 @@ mod tests {
                 ("Others".into(), vec!["g.d", "h.e"]),
             ]
         );
-        let (order, groups) = arrange(&entries, "", Sort::Kind, true, true, true, 0, kind, say(true));
+        let (order, groups) = arrange(&entries, "", Sort::Kind, true, true, false, true, 0, kind, say(true));
         assert_eq!(
             grouped_names(&entries, &order, &groups),
             vec![
@@ -707,25 +746,25 @@ mod tests {
         let mut timeless = entry("old.txt", false, 1);
         timeless.modified = 0;
         let dated = [timeless, today];
-        let (order, groups) = arrange(&dated, "", Sort::Modified, true, true, false, now, |_| String::new(), say(false));
+        let (order, groups) = arrange(&dated, "", Sort::Modified, true, true, false, false, now, |_| String::new(), say(false));
         assert_eq!(
             grouped_names(&dated, &order, &groups),
             vec![("Today".into(), vec!["new.txt"]), ("No date".into(), vec!["old.txt"])]
         );
-        let (order, groups) = arrange(&dated, "", Sort::Modified, false, true, true, now, |_| String::new(), say(true));
+        let (order, groups) = arrange(&dated, "", Sort::Modified, false, true, false, true, now, |_| String::new(), say(true));
         assert_eq!(
             grouped_names(&dated, &order, &groups),
             vec![("Sin fecha".into(), vec!["old.txt"]), ("Hoy".into(), vec!["new.txt"])]
         );
         let same_letter = [entry("alpha.txt", false, 10), entry("Ángel.txt", false, 20)];
-        let (_, groups) = arrange(&same_letter, "", Sort::Name, false, true, false, now, |_| String::new(), say(false));
+        let (_, groups) = arrange(&same_letter, "", Sort::Name, false, true, false, false, now, |_| String::new(), say(false));
         assert_eq!(groups, vec![Group { title: String::new(), start: 0, count: 2 }]);
-        let (_, groups) = arrange(&same_letter, "", Sort::Size, false, true, false, now, |_| String::new(), say(false));
+        let (_, groups) = arrange(&same_letter, "", Sort::Size, false, true, false, false, now, |_| String::new(), say(false));
         assert_eq!(groups, vec![Group { title: String::new(), start: 0, count: 2 }]);
-        let (_, groups) = arrange(&[], "", Sort::Name, false, true, false, now, |_| String::new(), say(false));
+        let (_, groups) = arrange(&[], "", Sort::Name, false, true, false, false, now, |_| String::new(), say(false));
         assert_eq!(groups, vec![Group { title: String::new(), start: 0, count: 0 }]);
         let ungrouped = [entry("a.txt", false, 1), entry("b.png", false, 1)];
-        let (_, groups) = arrange(&ungrouped, "", Sort::Kind, false, false, false, now, |entry| extension(&entry.name), say(false));
+        let (_, groups) = arrange(&ungrouped, "", Sort::Kind, false, false, false, false, now, |entry| extension(&entry.name), say(false));
         assert_eq!(groups, vec![Group { title: String::new(), start: 0, count: 2 }]);
     }
 
@@ -768,5 +807,38 @@ mod tests {
         assert!(is_shortcut("Folder.LNK"));
         assert!(!is_shortcut("notes.txt"));
         assert!(!is_shortcut("lnk"));
+    }
+
+    #[test]
+    fn hides_extensions_without_touching_folders_or_dotfiles() {
+        assert_eq!(shown_name("report.pdf", false, true), "report.pdf");
+        assert_eq!(shown_name("report.pdf", false, false), "report");
+        assert_eq!(shown_name("archive.tar.gz", false, false), "archive.tar");
+        assert_eq!(shown_name(".gitignore", false, false), ".gitignore");
+        assert_eq!(shown_name("README", false, false), "README");
+        assert_eq!(shown_name("v1.2", true, false), "v1.2");
+    }
+
+    #[test]
+    fn filters_hidden_entries_by_switch_and_measures_folder_size() {
+        let mut secret = entry(".secret", false, 1);
+        secret.hidden = true;
+        let entries = [entry("notes.txt", false, 1), secret];
+        let (hidden_off, _) = arrange(&entries, "", Sort::Name, false, true, false, false, 0, |_| String::new(), say(false));
+        assert_eq!(names(&entries, hidden_off), ["notes.txt"]);
+        let (hidden_on, _) = arrange(&entries, "", Sort::Name, false, true, true, false, 0, |_| String::new(), say(false));
+        assert_eq!(names(&entries, hidden_on), [".secret", "notes.txt"]);
+
+        let root = std::env::temp_dir().join("lynko folder size test");
+        let inner = root.join("sub");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(root.join("a.bin"), [0u8; 10]).unwrap();
+        std::fs::write(inner.join("b.bin"), [0u8; 25]).unwrap();
+        let stop = AtomicBool::new(false);
+        assert_eq!(folder_size(&root.to_string_lossy(), &stop), Some(35));
+        stop.store(true, AtomicOrder::Relaxed);
+        assert_eq!(folder_size(&root.to_string_lossy(), &stop), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -340,7 +340,7 @@ pub fn installers(downloads: &str) -> Answer {
     let found = crate::folder::list(downloads).unwrap_or_default();
     let mut rows: Vec<Row> = found
         .into_iter()
-        .filter(|entry| !entry.folder && INSTALLERS.contains(&extension(&entry.name).as_str()))
+        .filter(|entry| !entry.folder && !entry.hidden && INSTALLERS.contains(&extension(&entry.name).as_str()))
         .map(|entry| Row {
             path: entry.path,
             folder: false,

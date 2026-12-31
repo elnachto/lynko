@@ -2,7 +2,7 @@ mod drags;
 mod views;
 
 use crate::address;
-use crate::engine::Engine;
+use crate::engine::{Ask, Engine};
 use crate::folder::{self, Entry, Sort, State};
 use crate::guard;
 use crate::layout::{self, Group};
@@ -18,6 +18,8 @@ use slint::{Color, ComponentHandle, Image, Model, ModelNotify, ModelRc, ModelTra
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const HOME: &str = "";
@@ -117,6 +119,7 @@ struct Explorer {
     names: RefCell<Names>,
     links: RefCell<HashMap<(String, i64), Option<system::ShortcutTarget>>>,
     waiting_links: RefCell<HashSet<(String, i64)>>,
+    size_stop: RefCell<Arc<AtomicBool>>,
     measuring: Cell<bool>,
     working: Cell<usize>,
     known: Vec<Known>,
@@ -284,6 +287,18 @@ impl Explorer {
 
     fn file_icon(&self, entry: &Entry, pixels: u32) -> Image {
         if entry.folder {
+            if entry.hidden {
+                let tone = self.tone();
+                let light = if self.dark.get() { 0.44 } else { 0.80 };
+                return self.icon_in(
+                    "folder",
+                    Tone {
+                        light,
+                        chroma: tone.chroma * 0.35,
+                        hue: tone.hue,
+                    },
+                );
+            }
             return self.folder_icon(&entry.path);
         }
         let extension = folder::extension(&entry.name);
@@ -328,7 +343,13 @@ impl Explorer {
         if self.naming.borrow().as_ref() != Some(&entry.path) {
             return entry;
         }
-        let name = self.typed_name.borrow().clone();
+        let extensions = self.settings.borrow().file_extensions;
+        let name = self
+            .typed_name
+            .borrow()
+            .as_deref()
+            .map(|typed| work::renamed_name(&entry.name, typed, entry.folder, extensions))
+            .filter(|name| !name.is_empty());
         Entry {
             name: name.unwrap_or(entry.name),
             ..entry
@@ -414,10 +435,11 @@ impl Explorer {
     }
 
     fn item(&self, entry: &Entry, marked: bool) -> Item {
+        let extensions = self.settings.borrow().file_extensions;
         Item {
             marked,
             faded: self.cut.borrow().contains(&entry.path),
-            name: entry.name.as_str().into(),
+            name: folder::shown_name(&entry.name, entry.folder, extensions).into(),
             icon: self.file_icon(entry, self.icon_pixels()),
             modified: folder::date(entry.modified, self.spanish).into(),
             kind: match self.mode() {
@@ -426,6 +448,7 @@ impl Explorer {
             }
             .into(),
             gone: entry.state == State::Gone,
+            hidden: entry.hidden,
             shortcut: !entry.folder && folder::is_shortcut(&entry.name),
             size: if entry.size == 0 && (entry.folder || entry.state != State::Here) {
                 Default::default()
@@ -657,6 +680,7 @@ impl Explorer {
 
     fn load(&self, x: f32, y: f32, fresh: bool) {
         let Some(window) = self.window.upgrade() else { return };
+        self.stop_folder_sizes();
         if self.naming.borrow_mut().take().is_some() {
             self.stop_naming();
         }
@@ -784,6 +808,211 @@ impl Explorer {
         if next.is_some_and(|path| self.selected().is_some_and(|entry| entry.path == path)) {
             self.rename();
         }
+        if self.mode() == 0 && !virtual_place(&self.location()) && self.settings.borrow().folder_sizes {
+            self.measure_folders();
+        }
+    }
+
+    fn stop_folder_sizes(&self) {
+        self.size_stop.borrow().store(true, Ordering::Relaxed);
+        *self.size_stop.borrow_mut() = Arc::new(AtomicBool::new(false));
+    }
+
+    fn measure_folders(&self) {
+        self.stop_folder_sizes();
+        if self.mode() != 0 || !self.settings.borrow().folder_sizes {
+            return;
+        }
+        let location = self.location();
+        if virtual_place(&location) {
+            return;
+        }
+        let show_hidden = self.settings.borrow().hidden_files;
+        let folders: Vec<String> = self
+            .items
+            .entries
+            .borrow()
+            .iter()
+            .filter(|entry| entry.folder && entry.size == 0 && (show_hidden || !entry.hidden))
+            .map(|entry| entry.path.clone())
+            .collect();
+        if folders.is_empty() {
+            return;
+        }
+        let turn = self.turn.get();
+        let stop = self.size_stop.borrow().clone();
+        let stop_reply = stop.clone();
+        let fallback = folders.clone();
+        let asked = self.ask(Ask::Folder { path: location }, move |answer| {
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| {
+                    if turn != explorer.turn.get()
+                        || stop_reply.load(Ordering::Relaxed)
+                        || !explorer.settings.borrow().folder_sizes
+                    {
+                        return;
+                    }
+                    if answer.missing {
+                        explorer.walk_folder_sizes(turn, stop_reply, fallback);
+                        return;
+                    }
+                    let sizes: Vec<(String, u64)> = answer
+                        .rows
+                        .into_iter()
+                        .filter(|row| row.folder && row.size > 0)
+                        .map(|row| (row.path, row.size))
+                        .collect();
+                    explorer.apply_folder_sizes(turn, sizes);
+                });
+            });
+        });
+        if !asked {
+            self.walk_folder_sizes(turn, stop, folders);
+        }
+    }
+
+    fn walk_folder_sizes(&self, turn: u64, stop: Arc<AtomicBool>, folders: Vec<String>) {
+        std::thread::spawn(move || {
+            let mut batch = Vec::new();
+            let mut last = Instant::now();
+            for path in folders {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(size) = folder::folder_size(&path, &stop) {
+                    if size > 0 {
+                        batch.push((path, size));
+                    }
+                }
+                if !batch.is_empty() && last.elapsed() >= Duration::from_millis(80) {
+                    let ready = std::mem::take(&mut batch);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        current(|explorer| explorer.apply_folder_sizes(turn, ready));
+                    });
+                    last = Instant::now();
+                }
+            }
+            if !batch.is_empty() && !stop.load(Ordering::Relaxed) {
+                let _ = slint::invoke_from_event_loop(move || {
+                    current(|explorer| explorer.apply_folder_sizes(turn, batch));
+                });
+            }
+        });
+    }
+
+    fn apply_folder_sizes(&self, turn: u64, sizes: Vec<(String, u64)>) {
+        if turn != self.turn.get() || self.mode() != 0 || !self.settings.borrow().folder_sizes || sizes.is_empty() {
+            return;
+        }
+        let lookup: HashMap<String, u64> = sizes
+            .into_iter()
+            .map(|(path, size)| (path.to_lowercase(), size))
+            .collect();
+        let mut changed = HashSet::new();
+        {
+            let mut entries = self.items.entries.borrow_mut();
+            for (index, entry) in entries.iter_mut().enumerate() {
+                if entry.folder {
+                    if let Some(&size) = lookup.get(&entry.path.to_lowercase()) {
+                        if entry.size != size {
+                            entry.size = size;
+                            changed.insert(index);
+                        }
+                    }
+                }
+            }
+        }
+        if changed.is_empty() {
+            return;
+        }
+        if self.sorting().0 == 3 && self.naming.borrow().is_none() {
+            self.arrange(false);
+        } else {
+            let rows: Vec<usize> = {
+                let order = self.items.order.borrow();
+                (0..order.len()).filter(|row| changed.contains(&order[*row])).collect()
+            };
+            let selected = self.cursor();
+            let mut refresh_facts = false;
+            for row in rows {
+                self.items.notify.row_changed(row);
+                if selected == Some(row) {
+                    refresh_facts = true;
+                }
+            }
+            if refresh_facts {
+                self.show_facts();
+            }
+        }
+    }
+
+    fn set_folder_sizes(&self, on: bool) {
+        if self.settings.borrow().folder_sizes == on {
+            return;
+        }
+        self.settings.borrow_mut().folder_sizes = on;
+        self.save_soon();
+        if let Some(window) = self.window.upgrade() {
+            window.set_folder_sizes(on);
+        }
+        if !on {
+            self.stop_folder_sizes();
+            if self.mode() == 0 {
+                let mut cleared = false;
+                for entry in self.items.entries.borrow_mut().iter_mut() {
+                    if entry.folder && entry.size > 0 {
+                        entry.size = 0;
+                        cleared = true;
+                    }
+                }
+                if cleared {
+                    if self.sorting().0 == 3 && self.naming.borrow().is_none() {
+                        self.arrange(false);
+                    } else {
+                        for row in 0..self.items.order.borrow().len() {
+                            self.items.notify.row_changed(row);
+                        }
+                        self.show_facts();
+                    }
+                }
+            }
+        } else if self.mode() == 0 {
+            self.measure_folders();
+        }
+    }
+
+    fn set_hidden_files(&self, on: bool) {
+        if self.settings.borrow().hidden_files == on {
+            return;
+        }
+        if self.naming.borrow_mut().take().is_some() {
+            self.stop_naming();
+        }
+        self.settings.borrow_mut().hidden_files = on;
+        self.save_soon();
+        if let Some(window) = self.window.upgrade() {
+            window.set_hidden_files(on);
+        }
+        self.arrange(false);
+        if on && self.mode() == 0 && self.settings.borrow().folder_sizes {
+            self.measure_folders();
+        }
+    }
+
+    fn set_file_extensions(&self, on: bool) {
+        if self.settings.borrow().file_extensions == on {
+            return;
+        }
+        if self.naming.borrow_mut().take().is_some() {
+            self.stop_naming();
+        }
+        self.settings.borrow_mut().file_extensions = on;
+        self.save_soon();
+        if let Some(window) = self.window.upgrade() {
+            window.set_file_extensions(on);
+        }
+        self.items.notify.reset();
+        self.show_facts();
     }
 
     fn arrange(&self, forget: bool) {
@@ -811,12 +1040,14 @@ impl Explorer {
         } else {
             let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |time| time.as_secs() as i64);
             let grouped = mode == 0 || mode == 3 || sort != Sort::Kind;
+            let show_hidden = self.settings.borrow().hidden_files;
             folder::arrange(
                 &entries,
                 words,
                 sort,
                 descending,
                 grouped,
+                show_hidden,
                 self.spanish,
                 now,
                 |entry| match mode {
@@ -1049,7 +1280,9 @@ impl Explorer {
                     }
                 }
                 window.set_fact_icon(self.typed_icon(entry, 256));
-                window.set_fact_name(entry.name.as_str().into());
+                window.set_fact_name(
+                    folder::shown_name(&entry.name, entry.folder, self.settings.borrow().file_extensions).into(),
+                );
             }
             None if marked.len() > 1 => {
                 let bytes = marked.iter().map(|entry| entry.size).sum();
@@ -1185,6 +1418,9 @@ impl Explorer {
         window.set_logo(Image::load_from_svg_data(logo.as_bytes()).unwrap_or_default());
         window.set_program_icons(settings.program_icons);
         window.set_details(settings.details);
+        window.set_folder_sizes(settings.folder_sizes);
+        window.set_hidden_files(settings.hidden_files);
+        window.set_file_extensions(settings.file_extensions);
         drop(themes);
         self.show_mode();
         self.show_frame();
@@ -1813,8 +2049,10 @@ impl Explorer {
         self.typed_name.borrow_mut().take();
         window.set_rename_live(false);
         window.set_rename_wrong(false);
-        window.set_rename_start(entry.name.as_str().into());
-        window.set_rename_end(work::stem_length(&entry.name, entry.folder) as i32);
+        let extensions = self.settings.borrow().file_extensions;
+        let shown = folder::shown_name(&entry.name, entry.folder, extensions);
+        window.set_rename_start(shown.into());
+        window.set_rename_end(work::stem_length(shown, entry.folder || !extensions) as i32);
         window.invoke_reveal(row as i32);
         window.set_renaming(row as i32);
     }
@@ -1822,11 +2060,20 @@ impl Explorer {
     fn renamed(&self, text: &str) {
         let Some(window) = self.window.upgrade() else { return };
         let Some(path) = self.naming.borrow_mut().take() else { return };
-        let name = text.trim();
-        if name.is_empty() || name == work::name_of(&path) {
+        let folder = self
+            .items
+            .entries
+            .borrow()
+            .iter()
+            .find(|entry| entry.path == path)
+            .is_some_and(|entry| entry.folder);
+        let original = work::name_of(&path);
+        let extensions = self.settings.borrow().file_extensions;
+        let name = work::renamed_name(&original, text, folder, extensions);
+        if name.is_empty() || name == original {
             return self.stop_naming();
         }
-        if !work::valid_name(name) {
+        if !work::valid_name(&name) {
             *self.naming.borrow_mut() = Some(path);
             window.set_rename_wrong(true);
             return self.tell(self.say(
@@ -1838,7 +2085,7 @@ impl Explorer {
         self.run(
             Job::Rename {
                 path,
-                name: name.to_string(),
+                name,
             },
             false,
         );
@@ -2038,6 +2285,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         })),
         links: RefCell::default(),
         waiting_links: RefCell::default(),
+        size_stop: RefCell::new(Arc::new(AtomicBool::new(false))),
         measuring: Cell::new(false),
         working: Cell::new(0),
         known: known(spanish),
@@ -2333,6 +2581,9 @@ fn connect(window: &AppWindow) {
             }
         })
     });
+    window.on_set_folder_sizes(|on| with(|e| e.set_folder_sizes(on)));
+    window.on_set_hidden_files(|on| with(|e| e.set_hidden_files(on)));
+    window.on_set_file_extensions(|on| with(|e| e.set_file_extensions(on)));
     window.on_set_sort(|i| {
         with(|e| {
             let newest_first = (i != e.sorting().0).then_some(i == 1 || i == 3);

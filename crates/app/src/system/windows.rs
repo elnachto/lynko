@@ -101,7 +101,11 @@ pub fn drives() -> Vec<Drive> {
 }
 
 pub fn hidden(data: &Metadata) -> bool {
-    data.file_attributes() & (HIDDEN | SYSTEM) != 0
+    data.file_attributes() & HIDDEN != 0
+}
+
+pub fn system_file(data: &Metadata) -> bool {
+    data.file_attributes() & SYSTEM != 0
 }
 
 pub fn online_only(data: &Metadata) -> bool {
