@@ -5,13 +5,14 @@ use crate::address;
 use crate::engine::Engine;
 use crate::folder::{self, Entry, Sort, State};
 use crate::guard;
+use crate::layout::{self, Group};
 use crate::names::{Name, Names};
 use crate::pictures::{self, Key, Pictures};
 use crate::settings::{self, Settings};
 use crate::system::{self, Drive, Picture};
 use crate::theme::{self, Themes, Tone};
 use crate::work::{self, Change, Job, Outcome};
-use crate::{AppWindow, DriveInfo, Fact, Item, Look, Nav, Place, Say, Shortcut, TabInfo, ThemeInfo, ToneInfo};
+use crate::{AppWindow, DriveInfo, Fact, Item, Line, Look, Nav, Place, Say, Shortcut, TabInfo, ThemeInfo, ToneInfo};
 use slint::platform::{Key as Pressed, WindowEvent};
 use slint::{Color, ComponentHandle, Image, Model, ModelNotify, ModelRc, ModelTracker, VecModel};
 use std::cell::{Cell, RefCell};
@@ -138,6 +139,8 @@ struct Explorer {
     focused_at: Cell<Instant>,
     lost: Cell<usize>,
     shown: RefCell<String>,
+    groups: RefCell<Vec<Group>>,
+    plan: Cell<i32>,
     dragging: RefCell<drags::Dragging>,
     accepting: Cell<bool>,
     name_next: RefCell<Option<String>>,
@@ -157,6 +160,22 @@ struct Explorer {
     dark: Cell<bool>,
     unsaved: Cell<bool>,
     spanish: bool,
+}
+
+fn shape(look: &crate::Shaped) -> layout::Shape {
+    layout::Shape {
+        columns: look.columns.max(1) as usize,
+        cell: look.cell.max(1.0),
+        head: look.head,
+    }
+}
+
+fn with_groups<T>(look: &crate::Shaped, empty: T, action: impl FnOnce(&[Group], layout::Shape) -> T) -> T {
+    let explorer = EXPLORER.with(|explorer| explorer.borrow().clone());
+    match explorer {
+        Some(explorer) => action(&explorer.groups.borrow(), shape(look)),
+        None => empty,
+    }
 }
 
 #[track_caller]
@@ -657,17 +676,21 @@ impl Explorer {
         let order = if relevant {
             (0..entries.len()).collect()
         } else {
-            folder::arrange(&entries, words, sort, descending, mode == 0, |entry| match mode {
+            folder::arrange(&entries, words, sort, descending, mode == 0 && sort != Sort::Modified, |entry| match mode {
                 0 | 3 => self.kind(entry),
                 _ => folder::outer(&entry.path).unwrap_or_default().to_lowercase(),
             })
         };
+        let by_age = !relevant && sort == Sort::Modified;
+        *self.groups.borrow_mut() = self.group(&entries, &order, by_age);
         drop(entries);
         let count = order.len();
         *self.items.order.borrow_mut() = order;
         self.items.marked.borrow_mut().clear();
         window.set_count(count as i32);
         self.items.notify.reset();
+        self.plan.set(self.plan.get().wrapping_add(1));
+        window.set_plan(self.plan.get());
         let message = match (count, filter.is_empty()) {
             (0, true) if mode == 1 => self.say("Nothing deleted yet", "Todavía no hay nada borrado"),
             (0, true) if mode == 2 => self.say("Nothing to review here", "No hay nada que revisar aquí"),
@@ -677,6 +700,32 @@ impl Explorer {
         };
         window.set_message(message.into());
         self.mark_paths(&kept);
+    }
+
+    fn group(&self, entries: &[Entry], order: &[usize], by_age: bool) -> Vec<Group> {
+        if !by_age || order.is_empty() {
+            return vec![Group {
+                title: String::new(),
+                start: 0,
+                count: order.len(),
+            }];
+        }
+        let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |time| time.as_secs() as i64);
+        let calendar = folder::Calendar::new(now, self.spanish);
+        let mut groups = Vec::new();
+        let mut start = 0;
+        while start < order.len() {
+            let age = calendar.age(entries[order[start]].modified);
+            let count = order[start..].partition_point(|i| calendar.age(entries[*i].modified) == age).max(1);
+            let (english, spanish) = folder::age_name(age);
+            groups.push(Group {
+                title: self.say(english, spanish),
+                start,
+                count,
+            });
+            start += count;
+        }
+        groups
     }
 
     fn cursor(&self) -> Option<usize> {
@@ -743,10 +792,9 @@ impl Explorer {
 
     fn lasso(&self, x1: f32, y1: f32, x2: f32, y2: f32) {
         let Some(window) = self.window.upgrade() else { return };
-        let columns = window.get_columns().max(1) as usize;
-        let count = self.items.order.borrow().len();
+        let shape = shape(&window.get_shape());
         let mut rows = self.base.borrow().clone();
-        rows.extend(folder::inside(x1, y1, x2, y2, columns, count));
+        rows.extend(layout::inside(&self.groups.borrow(), shape, (x1, y1), (x2, y2)));
         if *self.items.marked.borrow() == rows {
             return;
         }
@@ -1841,6 +1889,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
         focused_at: Cell::new(Instant::now()),
         lost: Cell::new(0),
         shown: RefCell::default(),
+        groups: RefCell::default(),
+        plan: Cell::new(0),
         dragging: RefCell::default(),
         accepting: Cell::new(false),
         name_next: RefCell::default(),
@@ -2035,6 +2085,30 @@ fn connect(window: &AppWindow) {
             e.filtered();
         })
     });
+    window.on_tall_of(|look| with_groups(&look, 0.0, |groups, shape| layout::tall(groups, shape)));
+    window.on_line_at(|look, y| with_groups(&look, 0, |groups, shape| layout::line_at(groups, shape, y) as i32));
+    window.on_line(|look, at| {
+        with_groups(&look, Line::default(), |groups, shape| {
+            let line = layout::line(groups, shape, at.max(0) as usize);
+            Line {
+                top: line.top,
+                height: line.height,
+                title: line.title.into(),
+                start: line.start as i32,
+                count: line.count as i32,
+            }
+        })
+    });
+    window.on_find(|look, column, y| {
+        with_groups(&look, -1, |groups, shape| {
+            layout::hit(groups, shape, column.max(0) as usize, y).map_or(-1, |row| row as i32)
+        })
+    });
+    window.on_top_of(|look, i| with_groups(&look, 0.0, |groups, shape| layout::top_of(groups, shape, i.max(0) as usize)));
+    window.on_lead(|look, i| with_groups(&look, 0.0, |groups, shape| layout::lead(groups, shape, i.max(0) as usize)));
+    window.on_beside(|look, i, by| {
+        with_groups(&look, 0, |groups, shape| layout::beside(groups, shape, i.max(0) as usize, by) as i32)
+    });
     window.on_start_drag(|| with(|e| e.start_drag()));
     window.on_drag_inside(|x, y, control, shift| {
         with(|e| {
@@ -2072,7 +2146,10 @@ fn connect(window: &AppWindow) {
         })
     });
     window.on_set_sort(|i| {
-        with(|e| e.sort_by(Some(i), None))
+        with(|e| {
+            let newest_first = (i != e.sorting().0).then_some(i == 1 || i == 3);
+            e.sort_by(Some(i), newest_first);
+        })
     });
     window.on_set_descending(|on| {
         with(|e| e.sort_by(None, Some(on)))

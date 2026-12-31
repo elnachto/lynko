@@ -1,6 +1,6 @@
-import { ListView, ScrollView, Slider, Palette } from "std-widgets.slint";
+import { ScrollView, Slider, Palette } from "std-widgets.slint";
 import { Look, Nav, Say, Shape } from "look.slint";
-import { Caption, Keys, NameBox, Reach, TabInfo, TabView, Glyph, Tool, Plain, Block, Blocks, Choice, Swatch, Segment, Heading } from "parts.slint";
+import { Caption, Keys, NameBox, Reach, TabInfo, TabView, Glyph, Tool, Plain, Block, Blocks, Choice, Swatch, Segment, Heading, GroupTitle } from "parts.slint";
 import "fonts/Figtree-400.ttf";
 import "fonts/Figtree-500.ttf";
 import "fonts/Figtree-600.ttf";
@@ -13,6 +13,8 @@ export struct Item { name: string, icon: image, modified: string, kind: string, 
 export struct DriveInfo { name: string, icon: image, format: string, free: string, used: float, system: bool }
 export { Block }
 export struct Saving { name: string, icon: image, size: string, empties: bool, active: bool }
+export struct Shaped { plan: int, columns: int, cell: float, head: float }
+export struct Line { top: float, height: float, title: string, start: int, count: int }
 export struct Fact { name: string, value: string }
 export struct Shortcut { name: string, keys: [string] }
 export struct ToneInfo { name: string, tone: color }
@@ -98,6 +100,19 @@ export component AppWindow inherits Window {
     in-out property <int> menu;
     in-out property <bool> help;
     in-out property <length> offset;
+    in property <int> plan;
+    out property <Shaped> shape: { plan: plan, columns: columns, cell: cell-height / 1px, head: 38 * Look.scale };
+    property <length> tall: root.tall-of(shape) * 1px;
+    pure callback tall-of(Shaped) -> float;
+    pure callback line-at(Shaped, float) -> int;
+    pure callback line(Shaped, int) -> Line;
+    pure callback find(Shaped, int, float) -> int;
+    pure callback top-of(Shaped, int) -> float;
+    pure callback lead(Shaped, int) -> float;
+    pure callback beside(Shaped, int, int) -> int;
+    property <int> first-line: root.line-at(shape, -offset / 1px);
+    property <int> line-count: count == 0 ? 0 : root.line-at(shape, (content.space - offset) / 1px) - first-line + 1;
+    changed tall => { root.offset = min(0px, max(root.offset, content.space - root.tall)); }
     out property <int> columns: view == 4 ? 1 : max(1, floor((content.width - 26px - content.gutter) / cell-width));
 
     callback pick-tab(int);
@@ -253,18 +268,24 @@ export component AppWindow inherits Window {
         }
     }
 
+    function step-line(by: int, extending: bool) {
+        if (root.count > 0) {
+            root.move-to(root.selected < 0 ? 0 : root.beside(root.shape, root.selected, by), extending);
+        }
+    }
+
     function move-to(index: int, extending: bool) {
         if (extending) { root.extend(index); } else { root.choose(index); }
         root.reveal(index);
     }
 
     public function reveal(index: int) {
-        root.reveal-at(floor(index / root.columns) * root.cell-height);
+        root.reveal-at(root.top-of(root.shape, index) * 1px, root.lead(root.shape, index) * 1px);
     }
 
-    function reveal-at(top: length) {
-        if (top + root.offset < 0px) {
-            root.offset = -top;
+    function reveal-at(top: length, lead: length) {
+        if (top - lead + root.offset < 0px) {
+            root.offset = lead - top;
         } else if (top + root.cell-height + root.offset > content.space) {
             root.offset = content.space - top - root.cell-height;
         }
@@ -279,7 +300,7 @@ export component AppWindow inherits Window {
     function context-by-key() {
         if (root.at-home) { return; }
         root.menu-x = content.absolute-position.x + 60px;
-        root.menu-y = min(root.height - 330px * Look.scale, content.absolute-position.y + content.top + max(0px, floor(max(0, root.selected) / root.columns) * root.cell-height + root.offset) + 30px);
+        root.menu-y = min(root.height - 330px * Look.scale, content.absolute-position.y + content.top + max(0px, root.top-of(root.shape, max(0, root.selected)) * 1px + root.offset) + 30px);
         root.open-menu(root.mode == 1 && root.selected >= 0 ? 5 : 3);
         root.menu-by-key = true;
     }
@@ -310,7 +331,7 @@ export component AppWindow inherits Window {
         if (!root.at-home && y * 1px - content.absolute-position.y < content.top + 28px) {
             root.offset = min(0px, root.offset + 14px);
         } else if (!root.at-home && y * 1px - content.absolute-position.y > content.height - 28px) {
-            root.offset = max(min(0px, content.space - root.cell-height * ceil(root.count / root.columns)), root.offset - 14px);
+            root.offset = max(min(0px, content.space - root.tall), root.offset - 14px);
         }
     }
 
@@ -348,7 +369,7 @@ export component AppWindow inherits Window {
     }
 
     function apply-lasso() {
-        root.lasso(root.lasso-x / content.part, root.lasso-y / root.cell-height, content.lasso-to-x / content.part, content.lasso-to-y / root.cell-height);
+        root.lasso(root.lasso-x / content.part, root.lasso-y / 1px, content.lasso-to-x / content.part, content.lasso-to-y / 1px);
     }
 
     function end-lasso() {
@@ -374,7 +395,7 @@ export component AppWindow inherits Window {
             if (field.mouse-y < content.top) {
                 root.offset = min(0px, root.offset + min(30px, (content.top - field.mouse-y) / 3));
             } else {
-                root.offset = max(min(0px, content.space - root.cell-height * ceil(root.count / root.columns)), root.offset - min(30px, (field.mouse-y - content.height) / 3));
+                root.offset = max(min(0px, content.space - root.tall), root.offset - min(30px, (field.mouse-y - content.height) / 3));
             }
             root.apply-lasso();
         }
@@ -461,12 +482,12 @@ export component AppWindow inherits Window {
             if (event.text == Key.F4) { root.edit-address(); return accept; }
             if (event.text == Key.F5) { root.refresh(); return accept; }
             if (event.text == Key.Backspace) { root.back(); return accept; }
-            if (event.text == Key.DownArrow) { root.step(root.columns, event.modifiers.shift); return accept; }
-            if (event.text == Key.UpArrow) { root.step(-root.columns, event.modifiers.shift); return accept; }
+            if (event.text == Key.DownArrow) { root.step-line(1, event.modifiers.shift); return accept; }
+            if (event.text == Key.UpArrow) { root.step-line(-1, event.modifiers.shift); return accept; }
             if (event.text == Key.RightArrow && root.columns > 1) { root.step(1, event.modifiers.shift); return accept; }
             if (event.text == Key.LeftArrow && root.columns > 1) { root.step(-1, event.modifiers.shift); return accept; }
-            if (event.text == Key.PageDown) { root.step(root.columns * floor(content.space / root.cell-height), event.modifiers.shift); return accept; }
-            if (event.text == Key.PageUp) { root.step(-root.columns * floor(content.space / root.cell-height), event.modifiers.shift); return accept; }
+            if (event.text == Key.PageDown) { root.step-line(floor(content.space / root.cell-height), event.modifiers.shift); return accept; }
+            if (event.text == Key.PageUp) { root.step-line(-floor(content.space / root.cell-height), event.modifiers.shift); return accept; }
             if (event.text == Key.Home && root.count > 0) { root.move-to(0, event.modifiers.shift); return accept; }
             if (event.text == Key.End && root.count > 0) { root.move-to(root.count - 1, event.modifiers.shift); return accept; }
             if (event.text == Key.Return && root.selected >= 0) { root.open(root.selected); return accept; }
@@ -717,13 +738,12 @@ export component AppWindow inherits Window {
                     pure public function hit(x: length, y: length) -> int {
                         if (root.at-home || x < 8px || x >= 8px + self.wide || y < self.top) { return -1; }
                         if (mod(x - 8px, self.part) > self.part - 4px && root.view != 4) { return -1; }
-                        if (floor((y - self.top - root.offset) / root.cell-height) * root.columns + floor((x - 8px) / self.part) >= root.count) { return -1; }
-                        return floor((y - self.top - root.offset) / root.cell-height) * root.columns + floor((x - 8px) / self.part);
+                        return root.find(root.shape, floor((x - 8px) / self.part), (y - self.top - root.offset) / 1px);
                     }
                     pure public function on-name(x: length, y: length) -> bool {
                         if (root.view == 4) { return x > 46px && x < self.wide - self.tail; }
                         if (root.view == 3) { return mod(x - 8px, self.part) > 34px; }
-                        return mod(y - self.top - root.offset, root.cell-height) > root.icon-side + 10px;
+                        return y - self.top - root.offset - root.top-of(root.shape, max(0, self.hit(x, y))) * 1px > root.icon-side + 10px;
                     }
                     pure public function on-item(x: length, y: length, index: int) -> bool {
                         if (index < 0) { return false; }
@@ -978,10 +998,18 @@ export component AppWindow inherits Window {
                                 title-touch := TouchArea { clicked => { if (root.sort == i) { root.set-descending(!root.descending); } else { root.set-sort(i); } } }
                             }
                         }
-                        ListView {
+                        ScrollView {
                             content-y <=> root.offset;
-                            for item[i] in root.items: Rectangle {
-                                height: Look.row;
+                            content-width: self.width;
+                            content-height: root.tall;
+                            for slot in root.line-count: Rectangle {
+                                property <Line> line: root.line(root.shape, root.first-line + slot);
+                                property <int> i: line.start;
+                                property <Item> item: root.items[i];
+                                x: 0px;
+                                y: line.top * 1px;
+                                height: line.height * 1px;
+                                if line.title != "": GroupTitle { x: 0px; width: content.wide; height: parent.height; text: line.title; }
                                 property <float> rest: (1 - root.arrival(i)) * (1 - root.arrival(i)) * (1 - root.arrival(i));
                                 Rectangle {
                                     x: root.from-x * rest;
@@ -991,6 +1019,7 @@ export component AppWindow inherits Window {
                                     border-radius: 8px;
                                     border-width: root.drop-kind == 2 && root.drop-index == i ? 2px : 0px;
                                     border-color: Look.accent;
+                                    visible: line.count > 0;
                                     opacity: 1 - rest;
                                     background: item.marked ? Look.selected : content.hovered == i ? Look.hover : transparent;
                                     accessible-role: list-item;
@@ -999,7 +1028,7 @@ export component AppWindow inherits Window {
                                     accessible-action-default => { root.open(i); }
                                     Image { x: 12px; width: 22px; height: 22px; source: root.renaming == i && root.rename-live ? root.rename-icon : item.icon; opacity: item.faded || item.gone ? 0.45 : 1; }
                                     Text { x: 44px; width: parent.width - content.tail - 50px; text: item.name; color: item.gone ? Look.muted : Look.ink; font-size: Look.body; font-weight: 500; overflow: elide; visible: root.renaming != i; }
-                                    if root.renaming == i: NameBox { x: 38px; width: min(420px, parent.width - content.tail - 46px); height: parent.height - 4px; start: root.rename-start; end: root.rename-end; wrong: root.rename-wrong; typed(text) => { root.typing-name(text); } done(text) => { root.renamed(text); } cancel => { root.renamed(""); } }
+                                    if root.renaming == i && line.count > 0: NameBox { x: 38px; width: min(420px, parent.width - content.tail - 46px); height: parent.height - 4px; start: root.rename-start; end: root.rename-end; wrong: root.rename-wrong; typed(text) => { root.typing-name(text); } done(text) => { root.renamed(text); } cancel => { root.renamed(""); } }
                                     if content.dates: Text { x: parent.width - content.tail + 22px * Look.scale; text: item.modified; color: Look.muted; }
                                     if content.kinds: Text { x: parent.width - 96px * Look.scale - content.kind-part; width: content.kind-part - 16px * Look.scale; text: item.kind; color: Look.muted; overflow: elide; }
                                     Text { x: parent.width - 96px * Look.scale; text: item.size; color: Look.muted; }
@@ -1011,13 +1040,19 @@ export component AppWindow inherits Window {
                     if !root.at-home && root.view != 4: VerticalLayout {
                         padding: 8px;
                         padding-top: 8px + content.crown;
-                        ListView {
+                        ScrollView {
                             content-y <=> root.offset;
-                            for line in ceil(root.count / root.columns): Rectangle {
-                                height: root.cell-height;
+                            content-width: self.width;
+                            content-height: root.tall;
+                            for slot in root.line-count: Rectangle {
+                                property <Line> line: root.line(root.shape, root.first-line + slot);
+                                x: 0px;
+                                y: line.top * 1px;
+                                height: line.height * 1px;
+                                if line.title != "": GroupTitle { x: 0px; width: content.wide; height: parent.height; text: line.title; }
                                 property <length> part: content.part;
-                                for column in root.columns: Rectangle {
-                                    property <int> i: line * root.columns + column;
+                                for column in line.count: Rectangle {
+                                    property <int> i: line.start + column;
                                     property <bool> real: i < root.count;
                                     property <Item> item: root.items[i];
                                     property <float> rest: (1 - root.arrival(i)) * (1 - root.arrival(i)) * (1 - root.arrival(i));

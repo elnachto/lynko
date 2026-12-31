@@ -6,6 +6,7 @@ mod engine;
 mod explorer;
 mod folder;
 mod guard;
+mod layout;
 mod names;
 mod pictures;
 mod settings;

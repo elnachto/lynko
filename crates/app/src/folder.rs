@@ -96,21 +96,6 @@ pub fn arrange(
     order.into_iter().map(|(i, _, _)| i).collect()
 }
 
-pub fn inside(x1: f32, y1: f32, x2: f32, y2: f32, columns: usize, count: usize) -> Vec<usize> {
-    let span = |a: f32, b: f32, limit: usize| {
-        let (low, high) = (a.min(b), a.max(b));
-        if high < 0.0 || low >= limit as f32 {
-            return 0..0;
-        }
-        low.max(0.0) as usize..(high as usize + 1).min(limit)
-    };
-    let across = span(x1, x2, columns);
-    span(y1, y2, count.div_ceil(columns))
-        .flat_map(|line| across.clone().map(move |column| line * columns + column))
-        .filter(|row| *row < count)
-        .collect()
-}
-
 fn natural(a: &str, b: &str) -> Ordering {
     let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
     loop {
@@ -189,12 +174,7 @@ pub fn size(bytes: u64, spanish: bool) -> String {
     format!("{text} {}", units[unit])
 }
 
-pub fn date(seconds: i64, spanish: bool) -> String {
-    if seconds == 0 {
-        return String::new();
-    }
-    let seconds = system::local_time(seconds);
-    let (days, rest) = (seconds.div_euclid(86400), seconds.rem_euclid(86400));
+fn civil(days: i64) -> (i64, i64, i64) {
     let shifted = days + 719468;
     let era = shifted.div_euclid(146097);
     let of_era = shifted.rem_euclid(146097);
@@ -203,7 +183,61 @@ pub fn date(seconds: i64, spanish: bool) -> String {
     let part = (5 * of_year + 2) / 153;
     let day = of_year - (153 * part + 2) / 5 + 1;
     let month = if part < 10 { part + 3 } else { part - 9 };
-    let year = year + era * 400 + i64::from(month <= 2);
+    (year + era * 400 + i64::from(month <= 2), month, day)
+}
+
+pub struct Calendar {
+    limits: [i64; 8],
+}
+
+impl Calendar {
+    pub fn new(now: i64, from_monday: bool) -> Self {
+        let today = system::local_time(now).div_euclid(86400);
+        let (_, month, day) = civil(today);
+        let weekday = (today + if from_monday { 3 } else { 4 }).rem_euclid(7);
+        let this_month = today - day + 1;
+        let last_month = this_month - civil(this_month - 1).2;
+        let mut this_year = this_month;
+        for _ in 1..month {
+            this_year -= civil(this_year - 1).2;
+        }
+        let week = today - weekday;
+        Self {
+            limits: [today + 1, today, today - 1, week, week - 7, this_month, last_month, this_year],
+        }
+    }
+
+    pub fn age(&self, seconds: i64) -> usize {
+        if seconds == 0 {
+            return 9;
+        }
+        let day = system::local_time(seconds).div_euclid(86400);
+        self.limits.iter().position(|limit| day >= *limit).unwrap_or(8)
+    }
+}
+
+pub fn age_name(age: usize) -> (&'static str, &'static str) {
+    [
+        ("Later", "Más adelante"),
+        ("Today", "Hoy"),
+        ("Yesterday", "Ayer"),
+        ("Earlier this week", "Al principio de esta semana"),
+        ("Last week", "La semana pasada"),
+        ("Earlier this month", "Al principio de este mes"),
+        ("Last month", "El mes pasado"),
+        ("Earlier this year", "Al principio de este año"),
+        ("A long time ago", "Hace mucho tiempo"),
+        ("No date", "Sin fecha"),
+    ][age.min(9)]
+}
+
+pub fn date(seconds: i64, spanish: bool) -> String {
+    if seconds == 0 {
+        return String::new();
+    }
+    let seconds = system::local_time(seconds);
+    let (days, rest) = (seconds.div_euclid(86400), seconds.rem_euclid(86400));
+    let (year, month, day) = civil(days);
     let (hour, minute) = (rest / 3600, rest % 3600 / 60);
     if spanish {
         format!("{day:02}/{month:02}/{year} {hour:02}:{minute:02}")
@@ -247,14 +281,6 @@ mod tests {
     }
 
     #[test]
-    fn finds_what_the_rectangle_touches() {
-        assert_eq!(inside(1.2, 0.5, 0.4, 2.2, 1, 9), [0, 1, 2]);
-        assert_eq!(inside(1.5, 3.0, 1.1, 0.0, 1, 9), Vec::<usize>::new());
-        assert_eq!(inside(0.5, 0.5, 1.5, 1.5, 3, 5), [0, 1, 3, 4]);
-        assert_eq!(inside(2.5, 1.5, 9.0, 9.0, 3, 5), Vec::<usize>::new());
-    }
-
-    #[test]
     fn filters_by_every_word() {
         let entries = [entry("Thesis final.docx", false, 1), entry("Thesis draft.docx", false, 1)];
         let order = arrange(&entries, "FINAL thes", Sort::Name, false, true, |_| String::new());
@@ -268,6 +294,21 @@ mod tests {
         assert_eq!(outer("C:\\"), None);
         assert_eq!(last_name("C:\\Users\\me.txt"), "me.txt");
         assert_eq!(last_name("C:\\"), "C:");
+    }
+
+    #[test]
+    fn names_how_old_things_are() {
+        let day = |days: i64| 1_798_675_200 + 43_200 + days * 86400;
+        assert!(date(day(0), false).starts_with("2026-12-31"));
+        let calendar = Calendar::new(day(0), true);
+        let ages: Vec<_> = [1, 0, -1, -2, -3, -4, -10, -11, -30, -31, -60, -61, -364, -365]
+            .map(|days| calendar.age(day(days)))
+            .to_vec();
+        assert_eq!(ages, [0, 1, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8]);
+        assert_eq!(calendar.age(0), 9);
+        assert_eq!(Calendar::new(day(0), false).age(day(-4)), 3);
+        let january = Calendar::new(day(1), true);
+        assert_eq!([0, -1, -4, -5, -12].map(|days| january.age(day(days))), [2, 3, 4, 4, 6]);
     }
 
     #[test]
