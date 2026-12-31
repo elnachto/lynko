@@ -50,6 +50,15 @@ pub enum MenuOutcome {
     Hung,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskbarState {
+    None,
+    Indeterminate,
+    Normal,
+    Paused,
+    Error,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MenuLocation {
     pub parent: String,

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -148,10 +148,111 @@ const STORED_EXTENSIONS: [&str; 43] = [
     "cab", "apk", "jar", "whl", "epub", "docx", "xlsx", "pptx", "odt",
 ];
 
+pub struct JobControl {
+    cancelled: Arc<AtomicBool>,
+    paused: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl JobControl {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            paused: Mutex::new(false),
+            changed: Condvar::new(),
+        })
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.paused.lock() {
+            *guard = false;
+        }
+        self.changed.notify_all();
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        if self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut guard) = self.paused.lock() {
+            *guard = paused;
+        }
+        self.changed.notify_all();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+
+    pub fn wait_if_paused(&self) -> bool {
+        if self.cancelled.load(Ordering::Acquire) {
+            return true;
+        }
+        if let Ok(mut guard) = self.paused.lock() {
+            while *guard && !self.cancelled.load(Ordering::Acquire) {
+                guard = match self.changed.wait(guard) {
+                    Ok(next) => next,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+        }
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+struct CountingFile {
+    inner: File,
+    written: Arc<AtomicU64>,
+    pos: u64,
+}
+
+impl CountingFile {
+    fn new(inner: File, written: Arc<AtomicU64>) -> Self {
+        Self {
+            inner,
+            written,
+            pos: 0,
+        }
+    }
+
+    fn set_len(&self, size: u64) -> io::Result<()> {
+        self.inner.set_len(size)
+    }
+}
+
+impl Write for CountingFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.pos = self.pos.saturating_add(n as u64);
+        self.written.fetch_max(self.pos, Ordering::Relaxed);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl Seek for CountingFile {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let next = self.inner.seek(pos)?;
+        self.pos = next;
+        Ok(next)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ZipProgress {
     pub done: u64,
     pub total: u64,
+    pub written: u64,
+    pub items_done: usize,
+    pub items_total: usize,
     pub current: String,
     pub calculating: bool,
 }
@@ -160,6 +261,9 @@ pub struct ZipProgress {
 pub struct ZipOutcome {
     pub path: Option<String>,
     pub skipped: Vec<String>,
+    pub source_bytes: u64,
+    pub output_bytes: u64,
+    pub items_done: usize,
     pub cancelled: bool,
     pub error: Option<String>,
 }
@@ -207,15 +311,18 @@ impl Budget {
         }
     }
 
-    fn acquire(&self, bytes: usize, cancel: &AtomicBool) -> bool {
+    fn acquire(&self, bytes: usize, control: &JobControl) -> bool {
+        if control.wait_if_paused() {
+            return false;
+        }
         let Ok(mut guard) = self.state.lock() else { return false };
-        while !cancel.load(Ordering::Relaxed) && !guard.1 && guard.0 > 0 && guard.0 + bytes > self.limit {
+        while !control.is_cancelled() && !guard.1 && guard.0 > 0 && guard.0 + bytes > self.limit {
             match self.changed.wait_timeout(guard, Duration::from_millis(50)) {
                 Ok((next, _)) => guard = next,
                 Err(_) => return false,
             }
         }
-        if cancel.load(Ordering::Relaxed) || guard.1 {
+        if control.is_cancelled() || guard.1 {
             return false;
         }
         guard.0 += bytes;
@@ -342,13 +449,13 @@ fn unique_top_name(used: &mut HashSet<String>, base: &str, folder: bool) -> Stri
     base.to_string()
 }
 
-fn collect_plan(paths: &[String], cancel: &AtomicBool) -> (Vec<PlanItem>, Vec<String>, u64) {
+fn collect_plan(paths: &[String], control: &JobControl) -> (Vec<PlanItem>, Vec<String>, u64) {
     let mut plan = Vec::new();
     let mut skipped = Vec::new();
     let mut total = 0u64;
     let mut top_names = HashSet::new();
     for raw in paths {
-        if cancel.load(Ordering::Relaxed) {
+        if control.wait_if_paused() {
             break;
         }
         let disk = PathBuf::from(raw);
@@ -359,7 +466,7 @@ fn collect_plan(paths: &[String], cancel: &AtomicBool) -> (Vec<PlanItem>, Vec<St
         let is_dir = meta.is_dir();
         let top = unique_top_name(&mut top_names, &name_of(raw), is_dir);
         if is_dir {
-            walk_folder(&disk, &top, &mut plan, &mut skipped, &mut total, cancel);
+            walk_folder(&disk, &top, &mut plan, &mut skipped, &mut total, control);
         } else if meta.is_file() {
             let size = meta.len();
             total = total.saturating_add(size);
@@ -382,11 +489,11 @@ fn walk_folder(
     plan: &mut Vec<PlanItem>,
     skipped: &mut Vec<String>,
     total: &mut u64,
-    cancel: &AtomicBool,
+    control: &JobControl,
 ) {
     let mut stack = vec![(root.to_path_buf(), prefix.to_string())];
     while let Some((dir, rel)) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) {
+        if control.wait_if_paused() {
             return;
         }
         let Ok(meta) = std::fs::symlink_metadata(&dir) else {
@@ -410,7 +517,7 @@ fn walk_folder(
         children.sort_by_key(|child| child.file_name());
         let mut subdirs = Vec::new();
         for child in children {
-            if cancel.load(Ordering::Relaxed) {
+            if control.wait_if_paused() {
                 return;
             }
             let child_name = child.file_name().to_string_lossy().into_owned();
@@ -447,7 +554,7 @@ fn walk_folder(
 fn prepare_small(
     item: &PlanItem,
     level: CompressLevel,
-    cancel: &AtomicBool,
+    control: &JobControl,
     done: &AtomicU64,
 ) -> io::Result<Option<PreparedFile>> {
     let deflate_level = level.deflate_level();
@@ -458,7 +565,7 @@ fn prepare_small(
         let mut encoder = DeflateEncoder::new(Vec::with_capacity(item.size as usize), Compression::new(deflate_level));
         let mut probe = [0u8; 65536];
         loop {
-            if cancel.load(Ordering::Relaxed) {
+            if control.wait_if_paused() {
                 return Ok(None);
             }
             let read = file.read(&mut probe)?;
@@ -489,7 +596,7 @@ fn prepare_small(
     let mut sample = vec![0u8; (item.size as usize).min(SAMPLE_SIZE)];
     let mut filled = 0;
     while filled < sample.len() {
-        if cancel.load(Ordering::Relaxed) {
+        if control.wait_if_paused() {
             return Ok(None);
         }
         let read = file.read(&mut sample[filled..])?;
@@ -538,7 +645,7 @@ fn prepare_small(
         encoder.write_all(&sample)?;
         encoder.write_all(&probe[..first_extra])?;
         loop {
-            if cancel.load(Ordering::Relaxed) {
+            if control.wait_if_paused() {
                 return Ok(None);
             }
             let read = file.read(&mut probe)?;
@@ -562,7 +669,7 @@ fn prepare_small(
         data.extend_from_slice(&sample);
         data.extend_from_slice(&probe[..first_extra]);
         loop {
-            if cancel.load(Ordering::Relaxed) {
+            if control.wait_if_paused() {
                 return Ok(None);
             }
             let read = file.read(&mut probe)?;
@@ -584,13 +691,13 @@ fn prepare_small(
 }
 
 struct ZipWriter {
-    out: BufWriter<File>,
+    out: BufWriter<CountingFile>,
     pos: u64,
     entries: Vec<CentralEntry>,
 }
 
 impl ZipWriter {
-    fn new(file: File) -> Self {
+    fn new(file: CountingFile) -> Self {
         Self {
             out: BufWriter::with_capacity(256 * 1024, file),
             pos: 0,
@@ -697,7 +804,7 @@ impl ZipWriter {
         &mut self,
         item: &PlanItem,
         level: CompressLevel,
-        cancel: &AtomicBool,
+        control: &JobControl,
         done: &AtomicU64,
         tick: &mut impl FnMut(&str),
     ) -> io::Result<Option<bool>> {
@@ -718,7 +825,7 @@ impl ZipWriter {
             sample.resize((item.size as usize).min(SAMPLE_SIZE), 0);
             let mut filled = 0;
             while filled < sample.len() {
-                if cancel.load(Ordering::Relaxed) {
+                if control.wait_if_paused() {
                     return Ok(Some(false));
                 }
                 match file.read(&mut sample[filled..]) {
@@ -754,7 +861,7 @@ impl ZipWriter {
                 self.write_bytes(&sample)?;
             }
             loop {
-                if cancel.load(Ordering::Relaxed) {
+                if control.wait_if_paused() {
                     return Ok(Some(false));
                 }
                 match file.read(&mut chunk) {
@@ -781,7 +888,7 @@ impl ZipWriter {
                 encoder.write_all(&sample)?;
             }
             loop {
-                if cancel.load(Ordering::Relaxed) {
+                if control.wait_if_paused() {
                     return Ok(Some(false));
                 }
                 match file.read(&mut chunk) {
@@ -969,17 +1076,20 @@ pub fn compress_with(
     stem: &str,
     format: ArchiveFormat,
     level: CompressLevel,
-    cancel: Arc<AtomicBool>,
+    control: Arc<JobControl>,
     progress: impl Fn(ZipProgress) + Send + Sync,
 ) -> ZipOutcome {
     progress(ZipProgress {
         done: 0,
         total: 0,
+        written: 0,
+        items_done: 0,
+        items_total: 0,
         current: String::new(),
         calculating: true,
     });
-    let (plan, mut skipped, total) = collect_plan(paths, &cancel);
-    if cancel.load(Ordering::Relaxed) {
+    let (plan, mut skipped, total) = collect_plan(paths, &control);
+    if control.is_cancelled() {
         return ZipOutcome {
             cancelled: true,
             ..Default::default()
@@ -1002,7 +1112,11 @@ pub fn compress_with(
             };
         }
     };
+    let items_total = plan.iter().filter(|item| !item.folder).count();
     let done = Arc::new(AtomicU64::new(0));
+    let written = Arc::new(AtomicU64::new(0));
+    let items_done = Arc::new(AtomicUsize::new(0));
+    let counting = CountingFile::new(file, Arc::clone(&written));
     let last_report = Mutex::new(Instant::now() - Duration::from_secs(1));
     let report = |name: &str, force: bool| {
         if let Ok(mut last) = last_report.lock() {
@@ -1011,6 +1125,9 @@ pub fn compress_with(
                 progress(ZipProgress {
                     done: done.load(Ordering::Relaxed).min(total),
                     total,
+                    written: written.load(Ordering::Relaxed),
+                    items_done: items_done.load(Ordering::Relaxed).min(items_total),
+                    items_total,
                     current: name.to_string(),
                     calculating: false,
                 });
@@ -1020,13 +1137,15 @@ pub fn compress_with(
     report("", true);
 
     let write_result = match format {
-        ArchiveFormat::Zip => write_zip(&plan, file, level, &cancel, &done, &mut skipped, &report),
-        ArchiveFormat::SevenZ => write_7z(&plan, file, level, &cancel, &done, &mut skipped, &report),
-        ArchiveFormat::Tar => write_tar(&plan, file, None, &cancel, &done, &mut skipped, &report),
-        ArchiveFormat::TarGz => write_tar(&plan, file, Some(level.gzip_level()), &cancel, &done, &mut skipped, &report),
+        ArchiveFormat::Zip => write_zip(&plan, counting, level, &control, &done, &items_done, &mut skipped, &report),
+        ArchiveFormat::SevenZ => write_7z(&plan, counting, level, &control, &done, &items_done, &mut skipped, &report),
+        ArchiveFormat::Tar => write_tar(&plan, counting, None, &control, &done, &items_done, &mut skipped, &report),
+        ArchiveFormat::TarGz => {
+            write_tar(&plan, counting, Some(level.gzip_level()), &control, &done, &items_done, &mut skipped, &report)
+        }
     };
 
-    if cancel.load(Ordering::Relaxed) {
+    if control.is_cancelled() {
         let _ = std::fs::remove_file(&temp_path);
         return ZipOutcome {
             cancelled: true,
@@ -1041,6 +1160,7 @@ pub fn compress_with(
             ..Default::default()
         };
     }
+    let output_bytes = std::fs::metadata(&temp_path).map_or_else(|_| written.load(Ordering::Relaxed), |m| m.len());
     system::set_hidden(&temp_path, false);
     for _ in 0..16 {
         let final_name = free_archive_name(folder, stem, format.extension());
@@ -1054,6 +1174,9 @@ pub fn compress_with(
                 return ZipOutcome {
                     path: Some(final_path),
                     skipped,
+                    source_bytes: total,
+                    output_bytes,
+                    items_done: items_done.load(Ordering::Relaxed),
                     cancelled: false,
                     error: None,
                 };
@@ -1079,10 +1202,11 @@ pub fn compress_with(
 
 fn write_zip(
     plan: &[PlanItem],
-    file: File,
+    file: CountingFile,
     level: CompressLevel,
-    cancel: &AtomicBool,
+    control: &JobControl,
     done: &AtomicU64,
+    items_done: &AtomicUsize,
     skipped: &mut Vec<String>,
     report: &(impl Fn(&str, bool) + Sync),
 ) -> io::Result<()> {
@@ -1098,14 +1222,14 @@ fn write_zip(
             let budget_disp = Arc::clone(&budget);
             scope.spawn(move || {
                 for (index, item) in plan.iter().enumerate() {
-                    if cancel.load(Ordering::Relaxed) {
+                    if control.wait_if_paused() {
                         break;
                     }
                     if !is_parallel_candidate(item, level) {
                         continue;
                     }
                     let cost = (item.size as usize).max(32 * 1024).saturating_mul(2);
-                    if !budget_disp.acquire(cost, cancel) {
+                    if !budget_disp.acquire(cost, control) {
                         break;
                     }
                     queue_disp.push((index, cost));
@@ -1117,13 +1241,13 @@ fn write_zip(
                 let tx_w: Sender<_> = tx.clone();
                 scope.spawn(move || {
                     while let Some((index, cost)) = queue_w.pop() {
-                        if cancel.load(Ordering::Relaxed) {
+                        if control.wait_if_paused() {
                             let _ = tx_w.send((index, cost, Ok(None)));
                             continue;
                         }
                         let item = &plan[index];
                         report(&item.entry, false);
-                        let prepared = prepare_small(item, level, cancel, done);
+                        let prepared = prepare_small(item, level, control, done);
                         let _ = tx_w.send((index, cost, prepared));
                     }
                 });
@@ -1132,7 +1256,7 @@ fn write_zip(
         drop(tx);
         let mut ready: BTreeMap<usize, (usize, io::Result<Option<PreparedFile>>)> = BTreeMap::new();
         for (index, item) in plan.iter().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
+            if control.wait_if_paused() {
                 budget.abort();
                 break;
             }
@@ -1145,7 +1269,7 @@ fn write_zip(
                     if let Some(found) = ready.remove(&index) {
                         break found;
                     }
-                    if cancel.load(Ordering::Relaxed) {
+                    if control.wait_if_paused() {
                         budget.abort();
                         return Ok(());
                     }
@@ -1165,6 +1289,8 @@ fn write_zip(
                         let written = writer.write_prepared(item, prepared);
                         budget.release(cost);
                         written?;
+                        items_done.fetch_add(1, Ordering::Relaxed);
+                        report(&item.entry, false);
                     }
                     Ok(None) => {
                         budget.release(cost);
@@ -1178,8 +1304,11 @@ fn write_zip(
                 }
             } else {
                 let mut tick = |name: &str| report(name, false);
-                match writer.stream_file(item, level, cancel, done, &mut tick) {
-                    Ok(Some(true)) => {}
+                match writer.stream_file(item, level, control, done, &mut tick) {
+                    Ok(Some(true)) => {
+                        items_done.fetch_add(1, Ordering::Relaxed);
+                        report(&item.entry, false);
+                    }
                     Ok(Some(false)) => {
                         budget.abort();
                         return Ok(());
@@ -1198,7 +1327,7 @@ fn write_zip(
         Ok(())
     });
     write_outcome?;
-    if cancel.load(Ordering::Relaxed) {
+    if control.is_cancelled() {
         return Ok(());
     }
     writer.finish()
@@ -1281,7 +1410,8 @@ struct LazyProgressReader<'a> {
     file: Option<File>,
     finished: bool,
     done: &'a AtomicU64,
-    cancel: &'a AtomicBool,
+    items_done: &'a AtomicUsize,
+    control: &'a JobControl,
     report: &'a (dyn Fn(&str, bool) + Sync),
 }
 
@@ -1289,7 +1419,8 @@ impl<'a> LazyProgressReader<'a> {
     fn new(
         item: &PlanItem,
         done: &'a AtomicU64,
-        cancel: &'a AtomicBool,
+        items_done: &'a AtomicUsize,
+        control: &'a JobControl,
         report: &'a (dyn Fn(&str, bool) + Sync),
     ) -> Self {
         Self {
@@ -1298,7 +1429,8 @@ impl<'a> LazyProgressReader<'a> {
             file: None,
             finished: false,
             done,
-            cancel,
+            items_done,
+            control,
             report,
         }
     }
@@ -1306,7 +1438,7 @@ impl<'a> LazyProgressReader<'a> {
 
 impl Read for LazyProgressReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.cancel.load(Ordering::Relaxed) {
+        if self.control.wait_if_paused() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
         if self.finished {
@@ -1321,6 +1453,8 @@ impl Read for LazyProgressReader<'_> {
         if read == 0 {
             self.file = None;
             self.finished = true;
+            self.items_done.fetch_add(1, Ordering::Relaxed);
+            (self.report)(&self.entry, false);
         } else {
             self.done.fetch_add(read as u64, Ordering::Relaxed);
             (self.report)(&self.entry, false);
@@ -1331,20 +1465,22 @@ impl Read for LazyProgressReader<'_> {
 
 fn write_7z(
     plan: &[PlanItem],
-    file: File,
+    file: CountingFile,
     level: CompressLevel,
-    cancel: &Arc<AtomicBool>,
+    control: &JobControl,
     done: &AtomicU64,
+    items_done: &AtomicUsize,
     skipped: &mut Vec<String>,
     report: &(impl Fn(&str, bool) + Sync),
 ) -> io::Result<()> {
+    let cancel_flag = control.cancel_flag();
     let mut writer = ArchiveWriter::new(BufWriter::with_capacity(STREAM_CHUNK, file))
         .map_err(|err| io::Error::other(err.to_string()))?;
     if level == CompressLevel::Maximum {
         let mut solid_items: Vec<&PlanItem> = Vec::new();
         let mut solid_total: u64 = 0;
         for item in plan {
-            if cancel.load(Ordering::Relaxed) {
+            if control.wait_if_paused() {
                 return Ok(());
             }
             if item.folder {
@@ -1367,12 +1503,13 @@ fn write_7z(
                 writer
                     .push_archive_entry(empty, None::<io::Empty>)
                     .map_err(|err| io::Error::other(err.to_string()))?;
+                items_done.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             solid_total = solid_total.saturating_add(item.size);
             solid_items.push(item);
         }
-        if !solid_items.is_empty() && !cancel.load(Ordering::Relaxed) {
+        if !solid_items.is_empty() && !control.is_cancelled() {
             solid_items.sort_by(|a, b| {
                 extension(&a.entry)
                     .cmp(&extension(&b.entry))
@@ -1381,17 +1518,17 @@ fn write_7z(
             let solid_entries: Vec<ArchiveEntry> = solid_items.iter().map(|item| sevenz_entry(item)).collect();
             let solid_readers: Vec<SourceReader<LazyProgressReader<'_>>> = solid_items
                 .iter()
-                .map(|item| SourceReader::new(LazyProgressReader::new(item, done, cancel, report)))
+                .map(|item| SourceReader::new(LazyProgressReader::new(item, done, items_done, control, report)))
                 .collect();
-            writer.set_content_methods(lzma2_methods(level, solid_total, cancel));
+            writer.set_content_methods(lzma2_methods(level, solid_total, &cancel_flag));
             if let Err(err) = writer.push_archive_entries(solid_entries, solid_readers) {
-                if cancel.load(Ordering::Relaxed) {
+                if control.is_cancelled() {
                     return Ok(());
                 }
                 return Err(io::Error::other(err.to_string()));
             }
         }
-        if cancel.load(Ordering::Relaxed) {
+        if control.is_cancelled() {
             return Ok(());
         }
         let mut out = writer.finish()?;
@@ -1403,7 +1540,7 @@ fn write_7z(
     let mut solid_readers: Vec<SourceReader<LazyProgressReader<'_>>> = Vec::new();
     let mut solid_bytes: u64 = 0;
 
-    let flush_solid = |writer: &mut ArchiveWriter<BufWriter<File>>,
+    let flush_solid = |writer: &mut ArchiveWriter<BufWriter<CountingFile>>,
                        entries: &mut Vec<ArchiveEntry>,
                        readers: &mut Vec<SourceReader<LazyProgressReader<'_>>>,
                        bytes: &mut u64|
@@ -1411,7 +1548,7 @@ fn write_7z(
         if entries.is_empty() {
             return Ok(());
         }
-        writer.set_content_methods(lzma2_methods(level, *bytes, cancel));
+        writer.set_content_methods(lzma2_methods(level, *bytes, &cancel_flag));
         let batch_entries = std::mem::take(entries);
         let batch_readers = std::mem::take(readers);
         *bytes = 0;
@@ -1422,7 +1559,7 @@ fn write_7z(
     };
 
     for item in plan {
-        if cancel.load(Ordering::Relaxed) {
+        if control.wait_if_paused() {
             return Ok(());
         }
         if item.folder {
@@ -1447,6 +1584,7 @@ fn write_7z(
             writer
                 .push_archive_entry(empty, None::<io::Empty>)
                 .map_err(|err| io::Error::other(err.to_string()))?;
+            items_done.fetch_add(1, Ordering::Relaxed);
             continue;
         }
         let store_uncompressed = match level {
@@ -1465,9 +1603,9 @@ fn write_7z(
         if store_uncompressed {
             flush_solid(&mut writer, &mut solid_entries, &mut solid_readers, &mut solid_bytes)?;
             writer.set_content_methods(copy_cfg.clone());
-            let reader = LazyProgressReader::new(item, done, cancel, report);
+            let reader = LazyProgressReader::new(item, done, items_done, control, report);
             if let Err(err) = writer.push_archive_entry(sevenz_entry(item), Some(reader)) {
-                if cancel.load(Ordering::Relaxed) {
+                if control.is_cancelled() {
                     return Ok(());
                 }
                 return Err(io::Error::other(err.to_string()));
@@ -1476,10 +1614,10 @@ fn write_7z(
         }
         if item.size > SOLID_BLOCK_BYTES {
             flush_solid(&mut writer, &mut solid_entries, &mut solid_readers, &mut solid_bytes)?;
-            writer.set_content_methods(lzma2_methods(level, item.size, cancel));
-            let reader = LazyProgressReader::new(item, done, cancel, report);
+            writer.set_content_methods(lzma2_methods(level, item.size, &cancel_flag));
+            let reader = LazyProgressReader::new(item, done, items_done, control, report);
             if let Err(err) = writer.push_archive_entry(sevenz_entry(item), Some(reader)) {
-                if cancel.load(Ordering::Relaxed) {
+                if control.is_cancelled() {
                     return Ok(());
                 }
                 return Err(io::Error::other(err.to_string()));
@@ -1487,22 +1625,22 @@ fn write_7z(
             continue;
         }
         solid_entries.push(sevenz_entry(item));
-        solid_readers.push(SourceReader::new(LazyProgressReader::new(item, done, cancel, report)));
+        solid_readers.push(SourceReader::new(LazyProgressReader::new(item, done, items_done, control, report)));
         solid_bytes = solid_bytes.saturating_add(item.size);
         if solid_bytes >= SOLID_BLOCK_BYTES || solid_entries.len() >= SOLID_BLOCK_FILES {
             if let Err(err) = flush_solid(&mut writer, &mut solid_entries, &mut solid_readers, &mut solid_bytes) {
-                if cancel.load(Ordering::Relaxed) {
+                if control.is_cancelled() {
                     return Ok(());
                 }
                 return Err(err);
             }
         }
     }
-    if cancel.load(Ordering::Relaxed) {
+    if control.is_cancelled() {
         return Ok(());
     }
     if let Err(err) = flush_solid(&mut writer, &mut solid_entries, &mut solid_readers, &mut solid_bytes) {
-        if cancel.load(Ordering::Relaxed) {
+        if control.is_cancelled() {
             return Ok(());
         }
         return Err(err);
@@ -1576,14 +1714,15 @@ fn write_tar_pad(out: &mut impl Write, written: u64) -> io::Result<()> {
 fn write_tar_entries(
     out: &mut impl Write,
     plan: &[PlanItem],
-    cancel: &AtomicBool,
+    control: &JobControl,
     done: &AtomicU64,
+    items_done: &AtomicUsize,
     skipped: &mut Vec<String>,
     report: &(impl Fn(&str, bool) + Sync),
 ) -> io::Result<()> {
     let mut chunk = vec![0u8; STREAM_CHUNK];
     for item in plan {
-        if cancel.load(Ordering::Relaxed) {
+        if control.wait_if_paused() {
             return Ok(());
         }
         if item.folder {
@@ -1639,7 +1778,7 @@ fn write_tar_entries(
         report(&item.entry, false);
         let mut remaining = size;
         while remaining > 0 {
-            if cancel.load(Ordering::Relaxed) {
+            if control.wait_if_paused() {
                 return Ok(());
             }
             let want = (remaining as usize).min(chunk.len());
@@ -1669,32 +1808,35 @@ fn write_tar_entries(
             }
         }
         write_tar_pad(out, size)?;
+        items_done.fetch_add(1, Ordering::Relaxed);
+        report(&item.entry, false);
     }
     out.write_all(&[0u8; 1024])
 }
 
 fn write_tar(
     plan: &[PlanItem],
-    file: File,
+    file: CountingFile,
     gzip_level: Option<u32>,
-    cancel: &AtomicBool,
+    control: &JobControl,
     done: &AtomicU64,
+    items_done: &AtomicUsize,
     skipped: &mut Vec<String>,
     report: &(impl Fn(&str, bool) + Sync),
 ) -> io::Result<()> {
     let buffered = BufWriter::with_capacity(STREAM_CHUNK, file);
     if let Some(level) = gzip_level {
         let mut gz = GzEncoder::new(buffered, Compression::new(level));
-        write_tar_entries(&mut gz, plan, cancel, done, skipped, report)?;
-        if cancel.load(Ordering::Relaxed) {
+        write_tar_entries(&mut gz, plan, control, done, items_done, skipped, report)?;
+        if control.is_cancelled() {
             return Ok(());
         }
         let mut out = gz.finish()?;
         out.flush()
     } else {
         let mut out = buffered;
-        write_tar_entries(&mut out, plan, cancel, done, skipped, report)?;
-        if cancel.load(Ordering::Relaxed) {
+        write_tar_entries(&mut out, plan, control, done, items_done, skipped, report)?;
+        if control.is_cancelled() {
             return Ok(());
         }
         out.flush()
@@ -1752,11 +1894,13 @@ mod tests {
             empty.to_string_lossy().into_owned(),
             nested.to_string_lossy().into_owned(),
         ];
-        let cancel = Arc::new(AtomicBool::new(false));
-        let out = compress_with(&sources, &dir.to_string_lossy(), "pack", ArchiveFormat::Zip, CompressLevel::Fast, cancel, |_| {});
+        let control = JobControl::new();
+        let out = compress_with(&sources, &dir.to_string_lossy(), "pack", ArchiveFormat::Zip, CompressLevel::Fast, control, |_| {});
         assert!(!out.cancelled);
         assert!(out.error.is_none(), "{:?}", out.error);
         assert!(out.skipped.is_empty());
+        assert!(out.output_bytes > 0);
+        assert_eq!(out.items_done, 2);
         let zip_path = out.path.as_deref().unwrap_or("");
         assert!(zip_path.ends_with("pack.zip"));
         let bytes = std::fs::read(zip_path).unwrap_or_default();
@@ -1767,7 +1911,7 @@ mod tests {
         assert!(text.contains("Proyecto/vacía/"));
         assert!(text.contains("Proyecto/notas_año.txt"));
         assert!(text.contains("Proyecto/foto.jpg"));
-        let second = compress_with(&sources, &dir.to_string_lossy(), "pack", ArchiveFormat::Zip, CompressLevel::Fast, Arc::new(AtomicBool::new(false)), |_| {});
+        let second = compress_with(&sources, &dir.to_string_lossy(), "pack", ArchiveFormat::Zip, CompressLevel::Fast, JobControl::new(), |_| {});
         assert!(second.path.as_deref().unwrap_or("").ends_with("pack (2).zip"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1779,17 +1923,17 @@ mod tests {
         let src = dir.join("big.txt");
         let _ = std::fs::write(&keep, b"original");
         let _ = std::fs::write(&src, "abc ".repeat(5000));
-        let cancel = Arc::new(AtomicBool::new(false));
-        let stop = Arc::clone(&cancel);
+        let control = JobControl::new();
+        let stop = Arc::clone(&control);
         let out = compress_with(
             &[src.to_string_lossy().into_owned()],
             &dir.to_string_lossy(),
             "keep",
             ArchiveFormat::Zip,
             CompressLevel::Fast,
-            cancel,
+            control,
             move |_| {
-                stop.store(true, Ordering::Relaxed);
+                stop.cancel();
             },
         );
         assert!(out.cancelled);
@@ -1802,6 +1946,38 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().starts_with(".lynko-arch-"))
             .collect();
         assert!(temps.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pause_resume_and_cancel_while_paused_work_cleanly() {
+        let dir = temp_dir("pause");
+        let src = dir.join("payload.txt");
+        let _ = std::fs::write(&src, "lynko pause test line\n".repeat(40000));
+        let sources = vec![src.to_string_lossy().into_owned()];
+
+        let control = JobControl::new();
+        control.set_paused(true);
+        let resume = Arc::clone(&control);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            resume.set_paused(false);
+        });
+        let out = compress_with(&sources, &dir.to_string_lossy(), "resumed", ArchiveFormat::Zip, CompressLevel::Fast, control, |_| {});
+        let _ = handle.join();
+        assert!(!out.cancelled && out.error.is_none());
+        assert!(out.path.as_deref().is_some_and(|p| Path::new(p).is_file()));
+
+        let control2 = JobControl::new();
+        control2.set_paused(true);
+        let cancel = Arc::clone(&control2);
+        let handle2 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            cancel.cancel();
+        });
+        let out2 = compress_with(&sources, &dir.to_string_lossy(), "cancelled", ArchiveFormat::Zip, CompressLevel::Fast, control2, |_| {});
+        let _ = handle2.join();
+        assert!(out2.cancelled && out2.path.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1826,7 +2002,7 @@ mod tests {
             "pack",
             ArchiveFormat::SevenZ,
             CompressLevel::Fast,
-            Arc::new(AtomicBool::new(false)),
+            JobControl::new(),
             |_| {},
         );
         assert!(out_7z.error.is_none(), "{:?}", out_7z.error);
@@ -1841,7 +2017,7 @@ mod tests {
             "pack",
             ArchiveFormat::Tar,
             CompressLevel::Normal,
-            Arc::new(AtomicBool::new(false)),
+            JobControl::new(),
             |_| {},
         );
         assert!(out_tar.error.is_none(), "{:?}", out_tar.error);
@@ -1859,7 +2035,7 @@ mod tests {
             "pack",
             ArchiveFormat::TarGz,
             CompressLevel::Normal,
-            Arc::new(AtomicBool::new(false)),
+            JobControl::new(),
             |_| {},
         );
         assert!(out_tgz.error.is_none(), "{:?}", out_tgz.error);
@@ -1912,24 +2088,24 @@ mod tests {
             random_bin.to_string_lossy().into_owned(),
         ];
 
-        let fast = compress_with(&sources, &dir.to_string_lossy(), "fast", ArchiveFormat::Zip, CompressLevel::Fast, Arc::new(AtomicBool::new(false)), |_| {});
+        let fast = compress_with(&sources, &dir.to_string_lossy(), "fast", ArchiveFormat::Zip, CompressLevel::Fast, JobControl::new(), |_| {});
         assert!(fast.error.is_none(), "{:?}", fast.error);
         let fast_methods = zip_methods(&std::fs::read(fast.path.as_deref().unwrap_or("")).unwrap_or_default());
         assert_eq!(fast_methods, vec![("fake_photo.jpg".to_string(), METHOD_STORED), ("noise.bin".to_string(), METHOD_STORED)]);
 
-        let normal = compress_with(&sources, &dir.to_string_lossy(), "normal", ArchiveFormat::Zip, CompressLevel::Normal, Arc::new(AtomicBool::new(false)), |_| {});
+        let normal = compress_with(&sources, &dir.to_string_lossy(), "normal", ArchiveFormat::Zip, CompressLevel::Normal, JobControl::new(), |_| {});
         assert!(normal.error.is_none(), "{:?}", normal.error);
         let normal_methods = zip_methods(&std::fs::read(normal.path.as_deref().unwrap_or("")).unwrap_or_default());
         assert_eq!(normal_methods, vec![("fake_photo.jpg".to_string(), METHOD_DEFLATE), ("noise.bin".to_string(), METHOD_STORED)]);
 
-        let maximum = compress_with(&sources, &dir.to_string_lossy(), "max", ArchiveFormat::Zip, CompressLevel::Maximum, Arc::new(AtomicBool::new(false)), |_| {});
+        let maximum = compress_with(&sources, &dir.to_string_lossy(), "max", ArchiveFormat::Zip, CompressLevel::Maximum, JobControl::new(), |_| {});
         assert!(maximum.error.is_none(), "{:?}", maximum.error);
         let max_methods = zip_methods(&std::fs::read(maximum.path.as_deref().unwrap_or("")).unwrap_or_default());
         assert_eq!(max_methods, vec![("fake_photo.jpg".to_string(), METHOD_DEFLATE), ("noise.bin".to_string(), METHOD_DEFLATE)]);
 
-        let sz_fast = compress_with(&sources, &dir.to_string_lossy(), "sz_fast", ArchiveFormat::SevenZ, CompressLevel::Fast, Arc::new(AtomicBool::new(false)), |_| {});
-        let sz_normal = compress_with(&sources, &dir.to_string_lossy(), "sz_norm", ArchiveFormat::SevenZ, CompressLevel::Normal, Arc::new(AtomicBool::new(false)), |_| {});
-        let sz_max = compress_with(&sources, &dir.to_string_lossy(), "sz_max", ArchiveFormat::SevenZ, CompressLevel::Maximum, Arc::new(AtomicBool::new(false)), |_| {});
+        let sz_fast = compress_with(&sources, &dir.to_string_lossy(), "sz_fast", ArchiveFormat::SevenZ, CompressLevel::Fast, JobControl::new(), |_| {});
+        let sz_normal = compress_with(&sources, &dir.to_string_lossy(), "sz_norm", ArchiveFormat::SevenZ, CompressLevel::Normal, JobControl::new(), |_| {});
+        let sz_max = compress_with(&sources, &dir.to_string_lossy(), "sz_max", ArchiveFormat::SevenZ, CompressLevel::Maximum, JobControl::new(), |_| {});
         assert!(sz_fast.error.is_none() && sz_normal.error.is_none() && sz_max.error.is_none());
         let len_fast = std::fs::metadata(sz_fast.path.as_deref().unwrap_or("")).map_or(0, |m| m.len());
         let len_normal = std::fs::metadata(sz_normal.path.as_deref().unwrap_or("")).map_or(0, |m| m.len());

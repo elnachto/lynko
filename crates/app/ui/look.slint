@@ -11,6 +11,7 @@ export global Look {
     in-out property <color> accent: #0b7552;
     in-out property <color> menu: #ffffff;
     in-out property <color> bar: #1fa774;
+    out property <color> paused: dark ? #e0a83a : #c98612;
     in-out property <bool> motion: true;
     in-out property <float> scale: 1;
     out property <length> small: 12px * scale;
@@ -92,6 +93,7 @@ export global Shape {
     out property <string> shield: "M10 3l6 2.5v4.8c0 3.5-2.5 5.8-6 6.7-3.5-.9-6-3.2-6-6.7V5.5z";
     out property <string> library: "M3.5 5.5h4.5l1.5 1.5h7v9h-13zM6 3.5h9.5v2";
     out property <string> play: "M6.5 4.5l9.5 5.5-9.5 5.5z";
+    out property <string> pause: "M6.5 4.5v11M13.5 4.5v11";
     out property <string> queue: "M3.5 6h9M3.5 10h7M3.5 14h5M13 10.5l4 2.5-4 2.5z";
     out property <string> eject: "M4.5 12L10 5.5 15.5 12zM4.5 15.5h11";
 

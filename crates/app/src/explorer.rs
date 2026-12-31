@@ -2,7 +2,7 @@ mod drags;
 mod views;
 
 use crate::address;
-use crate::archive::{self, ArchiveFormat, CompressLevel, ZipOutcome, ZipProgress};
+use crate::archive::{self, ArchiveFormat, CompressLevel, JobControl, ZipOutcome, ZipProgress};
 use crate::engine::{Ask, Engine};
 use crate::extract::{self, ConflictChoice, ExtractMode, ExtractOutcome, ExtractProgress};
 use crate::folder::{self, Entry, Sort, State};
@@ -10,8 +10,8 @@ use crate::guard;
 use crate::layout::{self, Group};
 use crate::names::{Name, Names};
 use crate::pictures::{self, Key, Pictures};
-use crate::settings::{self, Settings};
-use crate::system::{self, Drive, Picture};
+use crate::settings::{self, Settings, WindowPos};
+use crate::system::{self, Drive, Picture, TaskbarState};
 use crate::theme::{self, Themes, Tone};
 use crate::work::{self, Change, Job, Outcome};
 use crate::{AppEntry, AppWindow, CompressOptionsWindow, CompressProgressWindow, DriveInfo, ExtractConflictWindow, ExtractPasswordWindow, Fact, Item, Line, Look, Nav, Place, Say, ShellEntry, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
@@ -243,15 +243,44 @@ enum PendingShellAction {
 struct CompressOptionsState {
     window: CompressOptionsWindow,
     paths: Vec<String>,
+    placed: bool,
+    user_moved: bool,
 }
 
 struct CompressJobState {
     window: CompressProgressWindow,
-    cancel: Arc<AtomicBool>,
-    started_at: Option<Instant>,
+    kind: &'static str,
+    extracting: bool,
+    dest: String,
+    target_path: Option<String>,
+    base_heading: String,
+    full_heading: String,
+    control: Arc<JobControl>,
+    active_elapsed: Duration,
+    resumed_at: Option<Instant>,
     samples: VecDeque<(Instant, u64)>,
+    speed_history: VecDeque<f64>,
+    avg_speed_ema: Option<f64>,
     eta_ema: Option<f64>,
+    eta_samples: u32,
+    last_done: u64,
+    last_total: u64,
+    last_written: u64,
+    calculating: bool,
+    paused: bool,
+    finished: bool,
     failed: bool,
+    hovered: bool,
+    placed: bool,
+    user_moved: bool,
+    auto_close: slint::Timer,
+    elapsed_timer: slint::Timer,
+}
+
+impl CompressJobState {
+    fn elapsed(&self) -> Duration {
+        self.active_elapsed + self.resumed_at.map_or(Duration::ZERO, |t| t.elapsed())
+    }
 }
 
 enum ExtractDialogState {
@@ -1542,18 +1571,41 @@ impl Explorer {
         self.compress_next_id.set(id);
         let first_name = paths.first().map(|p| work::name_of(p)).unwrap_or_default();
         let heading = extract_heading(0, &first_name, self.spanish);
+        let full_heading = extract_heading_full(0, &first_name, self.spanish);
+        let details_open = self.settings.borrow().progress_details.get("extract").copied().unwrap_or(false);
         progress_win.set_extracting(true);
-        progress_win.set_heading(heading.into());
+        progress_win.set_heading(heading.clone().into());
+        progress_win.set_full_heading(full_heading.clone().into());
         progress_win.set_calculating(true);
+        progress_win.set_paused(false);
+        progress_win.set_finished(false);
         progress_win.set_failed(false);
         progress_win.set_cancelling(false);
+        progress_win.set_details_open(details_open);
         progress_win.set_progress(0.0);
         progress_win.set_percent_text(Default::default());
         progress_win.set_bytes_text(Default::default());
+        progress_win.set_items_text(Default::default());
         progress_win.set_speed_text(Default::default());
         progress_win.set_eta_text(Default::default());
+        progress_win.set_elapsed_text(format_elapsed(Duration::ZERO, self.spanish).into());
+        progress_win.set_ratio_text(Default::default());
         progress_win.set_current_file(Default::default());
+        progress_win.set_full_current_file(Default::default());
+        progress_win.set_summary_text(Default::default());
         progress_win.set_error_text(Default::default());
+        progress_win.set_graph_line_commands(Default::default());
+        progress_win.set_graph_fill_commands(Default::default());
+        progress_win.set_graph_peak_text(Default::default());
+        progress_win.on_toggle_pause(move || {
+            current(|explorer| explorer.toggle_pause_compress(id));
+        });
+        progress_win.on_toggle_details(move |open| {
+            current(|explorer| explorer.toggle_details_compress(id, open));
+        });
+        progress_win.on_open_folder(move || {
+            current(|explorer| explorer.open_progress_folder(id));
+        });
         progress_win.on_cancel(move || {
             current(|explorer| explorer.cancel_compress(id));
         });
@@ -1569,19 +1621,55 @@ impl Explorer {
         }
         let child_hwnd = window_hwnd(progress_win.window());
         system::set_window_owner(child_hwnd, self.owner());
+        let cascade = self.compress_jobs.borrow().len();
+        self.place_child_window(child_hwnd, "extract", cascade);
+        attach_progress_window_events(progress_win.window(), id);
 
-        let cancel = Arc::new(AtomicBool::new(false));
+        let control = JobControl::new();
+        let elapsed_timer = slint::Timer::default();
+        elapsed_timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
+            current(|explorer| explorer.tick_compress_elapsed(id));
+        });
         self.compress_jobs.borrow_mut().insert(
             id,
             CompressJobState {
                 window: progress_win,
-                cancel: Arc::clone(&cancel),
-                started_at: None,
+                kind: "extract",
+                extracting: true,
+                dest: dest.clone(),
+                target_path: None,
+                base_heading: heading,
+                full_heading,
+                control: Arc::clone(&control),
+                active_elapsed: Duration::ZERO,
+                resumed_at: Some(Instant::now()),
                 samples: VecDeque::new(),
+                speed_history: VecDeque::new(),
+                avg_speed_ema: None,
                 eta_ema: None,
+                eta_samples: 0,
+                last_done: 0,
+                last_total: 0,
+                last_written: 0,
+                calculating: true,
+                paused: false,
+                finished: false,
                 failed: false,
+                hovered: false,
+                placed: false,
+                user_moved: false,
+                auto_close: slint::Timer::default(),
+                elapsed_timer,
             },
         );
+        slint::Timer::single_shot(Duration::from_millis(80), move || {
+            current(|explorer| {
+                if let Some(job) = explorer.compress_jobs.borrow_mut().get_mut(&id) {
+                    job.placed = true;
+                }
+            });
+        });
+        self.update_taskbar_progress();
         let spanish = self.spanish;
         let folder = dest.clone();
         std::thread::spawn(move || {
@@ -1589,7 +1677,7 @@ impl Explorer {
                 &paths,
                 &folder,
                 mode,
-                cancel,
+                control,
                 move |progress| {
                     let _ = slint::invoke_from_event_loop(move || {
                         current(|explorer| explorer.extract_progress(id, progress, spanish));
@@ -1628,11 +1716,20 @@ impl Explorer {
 
     fn extract_progress(&self, id: u64, progress: ExtractProgress, spanish: bool) {
         {
-            let jobs = self.compress_jobs.borrow();
-            if let Some(job) = jobs.get(&id) {
-                if !job.failed {
+            let mut jobs = self.compress_jobs.borrow_mut();
+            if let Some(job) = jobs.get_mut(&id) {
+                if !job.failed && !job.finished {
                     let heading = extract_heading(progress.items, &progress.archive_name, spanish);
-                    job.window.set_heading(heading.into());
+                    let full_heading = extract_heading_full(progress.items, &progress.archive_name, spanish);
+                    job.base_heading = heading;
+                    job.full_heading = full_heading.clone();
+                    let shown_heading = if job.paused {
+                        paused_heading(&job.base_heading, spanish)
+                    } else {
+                        job.base_heading.clone()
+                    };
+                    job.window.set_heading(shown_heading.into());
+                    job.window.set_full_heading(full_heading.into());
                 }
             }
         }
@@ -1641,6 +1738,9 @@ impl Explorer {
             ZipProgress {
                 done: progress.done,
                 total: progress.total,
+                written: progress.written,
+                items_done: progress.items_done,
+                items_total: progress.items_total,
                 current: progress.current,
                 calculating: progress.calculating,
             },
@@ -1796,18 +1896,30 @@ impl Explorer {
             return self.tell(self.say("Cancelled", "Cancelado"));
         }
         if let Some(error) = outcome.error {
+            let mut shown_in_window = false;
             if let Some(job) = self.compress_jobs.borrow_mut().get_mut(&id) {
                 job.failed = true;
+                job.paused = false;
+                job.calculating = false;
+                job.elapsed_timer.stop();
+                job.auto_close.stop();
                 job.window.set_calculating(false);
+                job.window.set_paused(false);
                 job.window.set_cancelling(false);
                 job.window.set_failed(true);
                 job.window.set_error_text(error.as_str().into());
+                shown_in_window = true;
+            }
+            self.update_taskbar_progress();
+            if shown_in_window {
                 return;
             }
             let start = self.say("It could not be extracted", "No se pudo extraer");
             return self.tell(format!("{start}. {error}"));
         }
-        self.dismiss_compress(id);
+        let target_path = outcome.touched.first().cloned();
+        let summary = self.finish_progress_window(id, target_path, outcome.written_bytes, 0, outcome.items_done);
+        let _ = summary;
         if !outcome.created.is_empty() {
             let label = self.say("Undo extract", "Deshacer extracción");
             let undo = Job::Delete {
@@ -1943,11 +2055,61 @@ impl Explorer {
         }
         let child_hwnd = window_hwnd(dialog.window());
         system::set_window_owner(child_hwnd, self.owner());
-        *self.compress_options.borrow_mut() = Some(CompressOptionsState { window: dialog, paths });
+        self.place_child_window(child_hwnd, "compress_options", 0);
+        {
+            use slint::winit_030::winit::event::WindowEvent;
+            use slint::winit_030::{EventResult, WinitWindowAccessor};
+            dialog.window().on_winit_window_event(|_, event| {
+                if matches!(event, WindowEvent::Moved(_)) {
+                    let _ = slint::invoke_from_event_loop(|| {
+                        current(|explorer| explorer.options_window_moved());
+                    });
+                }
+                EventResult::Propagate
+            });
+        }
+        *self.compress_options.borrow_mut() = Some(CompressOptionsState {
+            window: dialog,
+            paths,
+            placed: false,
+            user_moved: false,
+        });
+        slint::Timer::single_shot(Duration::from_millis(80), || {
+            current(|explorer| {
+                if let Some(state) = explorer.compress_options.borrow_mut().as_mut() {
+                    state.placed = true;
+                }
+            });
+        });
+    }
+
+    fn options_window_moved(&self) {
+        let pos = {
+            let mut guard = self.compress_options.borrow_mut();
+            let Some(state) = guard.as_mut() else { return };
+            if !state.placed {
+                return;
+            }
+            state.user_moved = true;
+            system::window_rect(window_hwnd(state.window.window())).map(|(x, y, _, _)| WindowPos { x, y })
+        };
+        if let Some(pos) = pos {
+            self.settings.borrow_mut().window_positions.insert("compress_options".to_string(), pos);
+            self.save_soon();
+        }
     }
 
     fn close_compress_options(&self) {
         if let Some(state) = self.compress_options.borrow_mut().take() {
+            if state.user_moved {
+                if let Some((x, y, _, _)) = system::window_rect(window_hwnd(state.window.window())) {
+                    self.settings
+                        .borrow_mut()
+                        .window_positions
+                        .insert("compress_options".to_string(), WindowPos { x, y });
+                    self.save_soon();
+                }
+            }
             let _ = state.window.hide();
         }
     }
@@ -2029,17 +2191,41 @@ impl Explorer {
         self.compress_next_id.set(id);
         let target_name = work::free_archive_name(&dest, &stem, format.extension());
         let heading = compress_heading(paths.len(), &target_name, self.spanish);
-        progress_win.set_heading(heading.into());
+        let full_heading = compress_heading_full(paths.len(), &target_name, self.spanish);
+        let details_open = self.settings.borrow().progress_details.get("compress").copied().unwrap_or(false);
+        progress_win.set_extracting(false);
+        progress_win.set_heading(heading.clone().into());
+        progress_win.set_full_heading(full_heading.clone().into());
         progress_win.set_calculating(true);
+        progress_win.set_paused(false);
+        progress_win.set_finished(false);
         progress_win.set_failed(false);
         progress_win.set_cancelling(false);
+        progress_win.set_details_open(details_open);
         progress_win.set_progress(0.0);
         progress_win.set_percent_text(Default::default());
         progress_win.set_bytes_text(Default::default());
+        progress_win.set_items_text(Default::default());
         progress_win.set_speed_text(Default::default());
         progress_win.set_eta_text(Default::default());
+        progress_win.set_elapsed_text(format_elapsed(Duration::ZERO, self.spanish).into());
+        progress_win.set_ratio_text(Default::default());
         progress_win.set_current_file(Default::default());
+        progress_win.set_full_current_file(Default::default());
+        progress_win.set_summary_text(Default::default());
         progress_win.set_error_text(Default::default());
+        progress_win.set_graph_line_commands(Default::default());
+        progress_win.set_graph_fill_commands(Default::default());
+        progress_win.set_graph_peak_text(Default::default());
+        progress_win.on_toggle_pause(move || {
+            current(|explorer| explorer.toggle_pause_compress(id));
+        });
+        progress_win.on_toggle_details(move |open| {
+            current(|explorer| explorer.toggle_details_compress(id, open));
+        });
+        progress_win.on_open_folder(move || {
+            current(|explorer| explorer.open_progress_folder(id));
+        });
         progress_win.on_cancel(move || {
             current(|explorer| explorer.cancel_compress(id));
         });
@@ -2055,23 +2241,59 @@ impl Explorer {
         }
         let child_hwnd = window_hwnd(progress_win.window());
         system::set_window_owner(child_hwnd, self.owner());
+        let cascade = self.compress_jobs.borrow().len();
+        self.place_child_window(child_hwnd, "compress", cascade);
+        attach_progress_window_events(progress_win.window(), id);
 
-        let cancel = Arc::new(AtomicBool::new(false));
+        let control = JobControl::new();
+        let elapsed_timer = slint::Timer::default();
+        elapsed_timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
+            current(|explorer| explorer.tick_compress_elapsed(id));
+        });
         self.compress_jobs.borrow_mut().insert(
             id,
             CompressJobState {
                 window: progress_win,
-                cancel: Arc::clone(&cancel),
-                started_at: None,
+                kind: "compress",
+                extracting: false,
+                dest: dest.clone(),
+                target_path: None,
+                base_heading: heading,
+                full_heading,
+                control: Arc::clone(&control),
+                active_elapsed: Duration::ZERO,
+                resumed_at: Some(Instant::now()),
                 samples: VecDeque::new(),
+                speed_history: VecDeque::new(),
+                avg_speed_ema: None,
                 eta_ema: None,
+                eta_samples: 0,
+                last_done: 0,
+                last_total: 0,
+                last_written: 0,
+                calculating: true,
+                paused: false,
+                finished: false,
                 failed: false,
+                hovered: false,
+                placed: false,
+                user_moved: false,
+                auto_close: slint::Timer::default(),
+                elapsed_timer,
             },
         );
+        slint::Timer::single_shot(Duration::from_millis(80), move || {
+            current(|explorer| {
+                if let Some(job) = explorer.compress_jobs.borrow_mut().get_mut(&id) {
+                    job.placed = true;
+                }
+            });
+        });
+        self.update_taskbar_progress();
         let spanish = self.spanish;
         let folder = dest.clone();
         std::thread::spawn(move || {
-            let outcome = archive::compress_with(&paths, &folder, &stem, format, level, cancel, move |progress| {
+            let outcome = archive::compress_with(&paths, &folder, &stem, format, level, control, move |progress| {
                 let _ = slint::invoke_from_event_loop(move || {
                     current(|explorer| explorer.compress_progress(id, progress, spanish));
                 });
@@ -2082,110 +2304,443 @@ impl Explorer {
         });
     }
 
-    fn compress_progress(&self, id: u64, progress: ZipProgress, spanish: bool) {
+    fn place_child_window(&self, hwnd: isize, kind: &str, cascade_index: usize) {
+        let Some((cur_x, cur_y, cur_w, cur_h)) = system::window_rect(hwnd) else { return };
+        let areas = system::monitor_work_areas();
+        let saved = self.settings.borrow().window_positions.get(kind).copied();
+        let base = match saved {
+            Some(pos) => (pos.x, pos.y),
+            None => system::window_rect(self.owner())
+                .map(|(mx, my, mw, mh)| (mx + (mw - cur_w) / 2, my + (mh - cur_h) / 2))
+                .unwrap_or((cur_x, cur_y)),
+        };
+        let scale = self.window.upgrade().map_or(1.0, |w| w.window().scale_factor());
+        let step = (28.0 * scale).round() as i32;
+        let (tx, ty) = cascaded_window_position(base, (cur_w, cur_h), cascade_index, step, &areas);
+        system::set_window_position(hwnd, tx, ty);
+    }
+
+    fn progress_window_moved(&self, id: u64) {
+        let update = {
+            let mut jobs = self.compress_jobs.borrow_mut();
+            let Some(job) = jobs.get_mut(&id) else { return };
+            if !job.placed {
+                return;
+            }
+            job.user_moved = true;
+            system::window_rect(window_hwnd(job.window.window()))
+                .map(|(x, y, _, _)| (job.kind, WindowPos { x, y }))
+        };
+        if let Some((kind, pos)) = update {
+            self.settings.borrow_mut().window_positions.insert(kind.to_string(), pos);
+            self.save_soon();
+        }
+    }
+
+    fn progress_hover_changed(&self, id: u64, hovered: bool) {
         let mut jobs = self.compress_jobs.borrow_mut();
         let Some(job) = jobs.get_mut(&id) else { return };
-        if job.failed {
+        job.hovered = hovered;
+        if !hovered {
+            job.window.set_title_hovered(false);
+        }
+        if job.finished && !job.failed {
+            if hovered {
+                job.auto_close.stop();
+            } else {
+                job.auto_close.start(slint::TimerMode::SingleShot, Duration::from_millis(1200), move || {
+                    current(|explorer| explorer.dismiss_compress(id));
+                });
+            }
+        }
+    }
+
+    fn progress_title_hovered(&self, id: u64, hovered: bool) {
+        let jobs = self.compress_jobs.borrow();
+        if let Some(job) = jobs.get(&id) {
+            if job.window.get_title_hovered() != hovered {
+                job.window.set_title_hovered(hovered);
+            }
+        }
+    }
+
+    fn tick_compress_elapsed(&self, id: u64) {
+        let jobs = self.compress_jobs.borrow();
+        let Some(job) = jobs.get(&id) else { return };
+        if job.paused || job.finished || job.failed {
             return;
         }
-        if progress.calculating {
-            job.window.set_calculating(true);
-            job.window.set_progress(0.0);
-            job.window.set_percent_text(Default::default());
-            job.window.set_bytes_text(Default::default());
-            job.window.set_speed_text(Default::default());
+        job.window.set_elapsed_text(format_elapsed(job.elapsed(), self.spanish).into());
+    }
+
+    fn toggle_pause_compress(&self, id: u64) {
+        {
+            let mut jobs = self.compress_jobs.borrow_mut();
+            let Some(job) = jobs.get_mut(&id) else { return };
+            if job.failed || job.finished {
+                return;
+            }
+            if job.paused {
+                job.paused = false;
+                job.resumed_at = Some(Instant::now());
+                job.samples.clear();
+                job.control.set_paused(false);
+                job.window.set_paused(false);
+                job.window.set_heading(job.base_heading.clone().into());
+                job.elapsed_timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
+                    current(|explorer| explorer.tick_compress_elapsed(id));
+                });
+            } else {
+                job.paused = true;
+                if let Some(since) = job.resumed_at.take() {
+                    job.active_elapsed += since.elapsed();
+                }
+                job.elapsed_timer.stop();
+                job.control.set_paused(true);
+                job.window.set_paused(true);
+                job.window.set_heading(paused_heading(&job.base_heading, self.spanish).into());
+                job.window.set_eta_text(self.say("Paused", "En pausa").into());
+                job.window.set_elapsed_text(format_elapsed(job.elapsed(), self.spanish).into());
+            }
+        }
+        self.update_taskbar_progress();
+    }
+
+    fn toggle_details_compress(&self, id: u64, open: bool) {
+        let kind_hwnd = {
+            let jobs = self.compress_jobs.borrow();
+            jobs.get(&id).map(|job| (job.kind, window_hwnd(job.window.window())))
+        };
+        if let Some((kind, hwnd)) = kind_hwnd {
+            self.settings.borrow_mut().progress_details.insert(kind.to_string(), open);
+            self.save_soon();
+            if open {
+                slint::Timer::single_shot(Duration::from_millis(30), move || {
+                    if let Some((x, y, w, h)) = system::window_rect(hwnd) {
+                        let areas = system::monitor_work_areas();
+                        let (cx, cy) = clamp_window_position((x, y), (w, h), &areas);
+                        if cx != x || cy != y {
+                            system::set_window_position(hwnd, cx, cy);
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    fn open_progress_folder(&self, id: u64) {
+        let target = {
+            let jobs = self.compress_jobs.borrow();
+            jobs.get(&id).map(|job| (job.dest.clone(), job.target_path.clone()))
+        };
+        self.dismiss_compress(id);
+        let Some((dest, target_path)) = target else { return };
+        if let Some(path) = target_path {
+            *self.wanted.borrow_mut() = HashSet::from([path]);
+        }
+        if self.mode() == 0 && self.location().eq_ignore_ascii_case(&dest) {
+            self.refresh();
+        } else {
+            self.go(&dest, 0.0, STEP);
+        }
+        system::bring_to_front(self.owner());
+    }
+
+    fn finish_progress_window(
+        &self,
+        id: u64,
+        target_path: Option<String>,
+        written_bytes: u64,
+        source_bytes: u64,
+        items_done: usize,
+    ) -> bool {
+        let shown = {
+            let mut jobs = self.compress_jobs.borrow_mut();
+            let Some(job) = jobs.get_mut(&id) else { return false };
+            if let Some(since) = job.resumed_at.take() {
+                job.active_elapsed += since.elapsed();
+            }
+            job.elapsed_timer.stop();
+            job.calculating = false;
+            job.paused = false;
+            job.finished = true;
+            job.target_path = target_path;
+            let elapsed = job.active_elapsed;
+            let summary = if job.extracting {
+                format_extract_summary(elapsed, written_bytes.max(job.last_written), items_done, self.spanish)
+            } else {
+                format_compress_summary(elapsed, source_bytes.max(job.last_done), written_bytes.max(job.last_written), self.spanish)
+            };
+            job.window.set_calculating(false);
+            job.window.set_paused(false);
+            job.window.set_cancelling(false);
+            job.window.set_finished(true);
+            job.window.set_heading(job.base_heading.clone().into());
+            job.window.set_progress(1.0);
+            job.window.set_percent_text("100%".into());
             job.window.set_eta_text(Default::default());
+            job.window.set_elapsed_text(format_elapsed(elapsed, self.spanish).into());
+            job.window.set_summary_text(summary.into());
             job.window.set_current_file(Default::default());
-            return;
-        }
-        let now = Instant::now();
-        let started = *job.started_at.get_or_insert(now);
-        job.samples.push_back((now, progress.done));
-        while job.samples.len() > 2 {
-            if let Some((oldest_t, _)) = job.samples.front() {
-                if now.duration_since(*oldest_t) > Duration::from_secs(3) {
-                    job.samples.pop_front();
-                    continue;
+            job.window.set_full_current_file(Default::default());
+            if !job.hovered {
+                job.auto_close.start(slint::TimerMode::SingleShot, Duration::from_millis(3500), move || {
+                    current(|explorer| explorer.dismiss_compress(id));
+                });
+            }
+            true
+        };
+        self.update_taskbar_progress();
+        shown
+    }
+
+    fn update_taskbar_progress(&self) {
+        let jobs = self.compress_jobs.borrow();
+        let mut any_error = false;
+        let mut active_count = 0usize;
+        let mut paused_count = 0usize;
+        let mut calc_count = 0usize;
+        let mut total_done = 0u64;
+        let mut total_all = 0u64;
+        for job in jobs.values() {
+            let hwnd = window_hwnd(job.window.window());
+            if job.failed {
+                any_error = true;
+                system::set_taskbar_progress(hwnd, TaskbarState::Error, 100, 100);
+            } else if job.finished {
+                system::set_taskbar_progress(hwnd, TaskbarState::None, 0, 0);
+            } else {
+                active_count += 1;
+                let (done, total) = if job.last_total > 0 {
+                    (job.last_done.min(job.last_total), job.last_total)
+                } else {
+                    (0, 100)
+                };
+                total_done = total_done.saturating_add(done);
+                total_all = total_all.saturating_add(total);
+                if job.paused {
+                    paused_count += 1;
+                    system::set_taskbar_progress(hwnd, TaskbarState::Paused, done.max(1), total.max(1));
+                } else if job.calculating {
+                    calc_count += 1;
+                    system::set_taskbar_progress(hwnd, TaskbarState::Indeterminate, 0, 0);
+                } else {
+                    system::set_taskbar_progress(hwnd, TaskbarState::Normal, done, total.max(1));
                 }
             }
-            break;
         }
-        let speed_bps = job
-            .samples
-            .front()
-            .and_then(|(oldest_t, oldest_bytes)| {
-                let dt = now.duration_since(*oldest_t).as_secs_f64();
-                (dt >= 0.25).then(|| progress.done.saturating_sub(*oldest_bytes) as f64 / dt)
-            })
-            .unwrap_or(0.0);
-        let ratio = if progress.total == 0 {
-            1.0
+        let main_hwnd = self.owner();
+        if any_error {
+            system::set_taskbar_progress(main_hwnd, TaskbarState::Error, 100, 100);
+        } else if active_count == 0 {
+            system::set_taskbar_progress(main_hwnd, TaskbarState::None, 0, 0);
+        } else if paused_count == active_count {
+            system::set_taskbar_progress(main_hwnd, TaskbarState::Paused, total_done.max(1), total_all.max(1));
+        } else if calc_count == active_count {
+            system::set_taskbar_progress(main_hwnd, TaskbarState::Indeterminate, 0, 0);
         } else {
-            (progress.done as f64 / progress.total as f64).clamp(0.0, 1.0) as f32
-        };
-        let pct = (ratio * 100.0).round() as u32;
-        let bytes_text = if progress.total > 0 {
-            let done_s = folder::size(progress.done, spanish);
-            let total_s = folder::size(progress.total, spanish);
-            if spanish {
-                format!("{done_s} de {total_s}")
-            } else {
-                format!("{done_s} of {total_s}")
-            }
-        } else {
-            String::new()
-        };
-        let speed_text = if speed_bps >= 1.0 {
-            format_speed(speed_bps, spanish)
-        } else {
-            String::new()
-        };
-        let eta_text = if started.elapsed() >= Duration::from_secs(2)
-            && speed_bps >= 1.0
-            && progress.total > progress.done
+            system::set_taskbar_progress(main_hwnd, TaskbarState::Normal, total_done, total_all.max(1));
+        }
+    }
+
+    fn compress_progress(&self, id: u64, progress: ZipProgress, spanish: bool) {
         {
-            let raw_eta = (progress.total - progress.done) as f64 / speed_bps;
-            let smooth = match job.eta_ema {
-                Some(prev) => 0.25 * raw_eta + 0.75 * prev,
-                None => raw_eta,
+            let mut jobs = self.compress_jobs.borrow_mut();
+            let Some(job) = jobs.get_mut(&id) else { return };
+            if job.failed || job.finished {
+                return;
+            }
+            if progress.calculating {
+                job.calculating = true;
+                job.window.set_calculating(true);
+                job.window.set_progress(0.0);
+                job.window.set_percent_text(Default::default());
+                job.window.set_bytes_text(Default::default());
+                job.window.set_items_text(Default::default());
+                job.window.set_speed_text(Default::default());
+                if !job.paused {
+                    job.window.set_eta_text(Default::default());
+                }
+                job.window.set_ratio_text(Default::default());
+                job.window.set_current_file(Default::default());
+                job.window.set_full_current_file(Default::default());
+                job.window.set_elapsed_text(format_elapsed(job.elapsed(), spanish).into());
+                drop(jobs);
+                self.update_taskbar_progress();
+                return;
+            }
+            job.calculating = false;
+            job.last_done = progress.done;
+            job.last_total = progress.total;
+            job.last_written = progress.written;
+            let now = Instant::now();
+            let elapsed = job.elapsed();
+            if !job.paused {
+                job.samples.push_back((now, progress.done));
+                while job.samples.len() > 2 {
+                    if let Some((oldest_t, _)) = job.samples.front() {
+                        if now.duration_since(*oldest_t) > Duration::from_millis(2500) {
+                            job.samples.pop_front();
+                            continue;
+                        }
+                    }
+                    break;
+                }
+            }
+            let cur_speed = if job.paused {
+                0.0
+            } else {
+                job.samples
+                    .front()
+                    .and_then(|(oldest_t, oldest_bytes)| {
+                        let dt = now.duration_since(*oldest_t).as_secs_f64();
+                        (dt >= 0.25).then(|| progress.done.saturating_sub(*oldest_bytes) as f64 / dt)
+                    })
+                    .unwrap_or(0.0)
             };
-            job.eta_ema = Some(smooth);
-            format_eta(smooth, spanish)
-        } else {
-            String::new()
-        };
-        job.window.set_calculating(false);
-        job.window.set_progress(ratio);
-        job.window.set_percent_text(format!("{pct}%").into());
-        job.window.set_bytes_text(bytes_text.into());
-        job.window.set_speed_text(speed_text.into());
-        job.window.set_eta_text(eta_text.into());
-        job.window.set_current_file(middle_elide(&progress.current, 50).into());
+            let elapsed_secs = elapsed.as_secs_f64();
+            let raw_avg = if elapsed_secs >= 0.4 {
+                progress.done as f64 / elapsed_secs
+            } else {
+                cur_speed
+            };
+            let avg_speed = if raw_avg >= 1.0 {
+                let s = match job.avg_speed_ema {
+                    Some(prev) => 0.22 * raw_avg + 0.78 * prev,
+                    None => raw_avg,
+                };
+                job.avg_speed_ema = Some(s);
+                s
+            } else {
+                job.avg_speed_ema.unwrap_or(0.0)
+            };
+            if !job.paused && (cur_speed >= 1.0 || avg_speed >= 1.0) {
+                let sample = if cur_speed >= 1.0 { cur_speed } else { avg_speed };
+                job.speed_history.push_back(sample);
+                if job.speed_history.len() > 60 {
+                    job.speed_history.pop_front();
+                }
+                job.eta_samples = job.eta_samples.saturating_add(1);
+            }
+            let ratio = if progress.total == 0 {
+                1.0
+            } else {
+                (progress.done as f64 / progress.total as f64).clamp(0.0, 1.0) as f32
+            };
+            let pct = (ratio * 100.0).round() as u32;
+            let bytes_text = if progress.total > 0 {
+                let done_s = folder::size(progress.done, spanish);
+                let total_s = folder::size(progress.total, spanish);
+                if spanish {
+                    format!("{done_s} de {total_s}")
+                } else {
+                    format!("{done_s} of {total_s}")
+                }
+            } else {
+                String::new()
+            };
+            let items_text = format_items_progress(progress.items_done, progress.items_total, spanish);
+            let speed_text = if job.paused {
+                if avg_speed >= 1.0 {
+                    format_speed_pair(0.0, avg_speed, spanish)
+                } else {
+                    String::new()
+                }
+            } else {
+                format_speed_pair(cur_speed, avg_speed, spanish)
+            };
+            let eta_text = if job.paused {
+                if spanish { "En pausa".to_string() } else { "Paused".to_string() }
+            } else if elapsed_secs >= 2.0
+                && job.eta_samples >= 4
+                && avg_speed >= 1.0
+                && progress.total > progress.done
+            {
+                let blended = if cur_speed >= 1.0 {
+                    0.65 * avg_speed + 0.35 * cur_speed
+                } else {
+                    avg_speed
+                };
+                let raw_eta = (progress.total - progress.done) as f64 / blended.max(1.0);
+                let smooth = match job.eta_ema {
+                    Some(prev) => {
+                        let clamped = raw_eta.clamp(prev * 0.75, prev * 1.25 + 2.0);
+                        0.18 * clamped + 0.82 * prev
+                    }
+                    None => raw_eta,
+                };
+                job.eta_ema = Some(smooth);
+                format_eta(smooth, spanish)
+            } else {
+                String::new()
+            };
+            let ratio_text = if job.extracting {
+                format_extracted_written(progress.written, spanish)
+            } else {
+                format_compression_ratio(progress.done, progress.written, spanish)
+            };
+            let history: Vec<f64> = job.speed_history.iter().copied().collect();
+            let (line_cmd, fill_cmd, peak_bps) = build_speed_graph_paths(&history, 300.0, 72.0);
+            let peak_text = if peak_bps >= 1.0 {
+                format_speed(peak_bps, spanish)
+            } else {
+                String::new()
+            };
+            job.window.set_calculating(false);
+            job.window.set_progress(ratio);
+            job.window.set_percent_text(format!("{pct}%").into());
+            job.window.set_bytes_text(bytes_text.into());
+            job.window.set_items_text(items_text.into());
+            job.window.set_speed_text(speed_text.into());
+            job.window.set_eta_text(eta_text.into());
+            job.window.set_elapsed_text(format_elapsed(elapsed, spanish).into());
+            job.window.set_ratio_text(ratio_text.into());
+            job.window.set_current_file(middle_elide(&progress.current, 54).into());
+            job.window.set_full_current_file(progress.current.into());
+            job.window.set_graph_line_commands(line_cmd.into());
+            job.window.set_graph_fill_commands(fill_cmd.into());
+            job.window.set_graph_peak_text(peak_text.into());
+        }
+        self.update_taskbar_progress();
     }
 
     fn cancel_compress(&self, id: u64) {
         let jobs = self.compress_jobs.borrow();
         let Some(job) = jobs.get(&id) else { return };
-        if job.failed {
+        if job.failed || job.finished {
             return;
         }
-        job.cancel.store(true, Ordering::Relaxed);
+        job.control.cancel();
         job.window.set_cancelling(true);
     }
 
     fn dismiss_compress(&self, id: u64) {
         if let Some(job) = self.compress_jobs.borrow_mut().remove(&id) {
+            job.elapsed_timer.stop();
+            job.auto_close.stop();
+            let hwnd = window_hwnd(job.window.window());
+            if job.user_moved {
+                if let Some((x, y, _, _)) = system::window_rect(hwnd) {
+                    self.settings
+                        .borrow_mut()
+                        .window_positions
+                        .insert(job.kind.to_string(), WindowPos { x, y });
+                    self.save_soon();
+                }
+            }
+            system::set_taskbar_progress(hwnd, TaskbarState::None, 0, 0);
             let _ = job.window.hide();
         }
+        self.update_taskbar_progress();
     }
 
     fn close_compress_requested(&self, id: u64) {
-        let failed = self
+        let done_or_failed = self
             .compress_jobs
             .borrow()
             .get(&id)
-            .is_some_and(|job| job.failed);
-        if failed {
+            .is_some_and(|job| job.failed || job.finished);
+        if done_or_failed {
             self.dismiss_compress(id);
         } else {
             self.cancel_compress(id);
@@ -2195,9 +2750,14 @@ impl Explorer {
     fn close_all_compress_jobs(&self) {
         let jobs: Vec<CompressJobState> = self.compress_jobs.borrow_mut().drain().map(|(_, job)| job).collect();
         for job in jobs {
-            job.cancel.store(true, Ordering::Relaxed);
+            job.elapsed_timer.stop();
+            job.auto_close.stop();
+            job.control.cancel();
+            let hwnd = window_hwnd(job.window.window());
+            system::set_taskbar_progress(hwnd, TaskbarState::None, 0, 0);
             let _ = job.window.hide();
         }
+        system::set_taskbar_progress(self.owner(), TaskbarState::None, 0, 0);
     }
 
     fn screen_point(&self, x: f32, y: f32) -> (i32, i32) {
@@ -3322,19 +3882,38 @@ impl Explorer {
             return self.tell(self.say("Cancelled", "Cancelado"));
         }
         if let Some(error) = outcome.error {
+            let mut shown_in_window = false;
             if let Some(job) = self.compress_jobs.borrow_mut().get_mut(&id) {
                 job.failed = true;
+                job.paused = false;
+                job.calculating = false;
+                job.elapsed_timer.stop();
+                job.auto_close.stop();
                 job.window.set_calculating(false);
+                job.window.set_paused(false);
                 job.window.set_cancelling(false);
                 job.window.set_failed(true);
                 job.window.set_error_text(error.as_str().into());
+                shown_in_window = true;
+            }
+            self.update_taskbar_progress();
+            if shown_in_window {
                 return;
             }
             let start = self.say("It could not be compressed", "No se pudo comprimir");
             return self.tell(format!("{start}. {error}"));
         }
-        self.dismiss_compress(id);
-        let Some(zip_path) = outcome.path else { return };
+        let Some(zip_path) = outcome.path else {
+            self.dismiss_compress(id);
+            return;
+        };
+        let _ = self.finish_progress_window(
+            id,
+            Some(zip_path.clone()),
+            outcome.output_bytes,
+            outcome.source_bytes,
+            outcome.items_done,
+        );
         let label = self.say("Undo compress", "Deshacer compresión");
         let undo = Job::Delete {
             paths: vec![zip_path.clone()],
@@ -5177,25 +5756,359 @@ fn hex([r, g, b]: [u8; 3]) -> String {
 }
 
 fn compress_heading(count: usize, name: &str, spanish: bool) -> String {
-    let shown = middle_elide(name, 30);
+    let shown = middle_elide(name, 26);
+    compress_heading_full(count, &shown, spanish)
+}
+
+fn compress_heading_full(count: usize, name: &str, spanish: bool) -> String {
     match (count, spanish) {
-        (1, true) => format!("Comprimiendo 1 elemento en {shown}"),
-        (1, false) => format!("Compressing 1 item to {shown}"),
-        (_, true) => format!("Comprimiendo {count} elementos en {shown}"),
-        (_, false) => format!("Compressing {count} items to {shown}"),
+        (1, true) => format!("Comprimiendo 1 elemento en {name}"),
+        (1, false) => format!("Compressing 1 item to {name}"),
+        (_, true) => format!("Comprimiendo {count} elementos en {name}"),
+        (_, false) => format!("Compressing {count} items to {name}"),
     }
 }
 
 fn extract_heading(count: usize, name: &str, spanish: bool) -> String {
-    let shown = middle_elide(name, 30);
+    let shown = middle_elide(name, 26);
+    extract_heading_full(count, &shown, spanish)
+}
+
+fn extract_heading_full(count: usize, name: &str, spanish: bool) -> String {
     match (count, spanish) {
-        (0, true) => format!("Extrayendo {shown}"),
-        (0, false) => format!("Extracting {shown}"),
-        (1, true) => format!("Extrayendo 1 elemento de {shown}"),
-        (1, false) => format!("Extracting 1 item from {shown}"),
-        (_, true) => format!("Extrayendo {count} elementos de {shown}"),
-        (_, false) => format!("Extracting {count} items from {shown}"),
+        (0, true) => format!("Extrayendo {name}"),
+        (0, false) => format!("Extracting {name}"),
+        (1, true) => format!("Extrayendo 1 elemento de {name}"),
+        (1, false) => format!("Extracting 1 item from {name}"),
+        (_, true) => format!("Extrayendo {count} elementos de {name}"),
+        (_, false) => format!("Extracting {count} items from {name}"),
     }
+}
+
+fn paused_heading(base: &str, spanish: bool) -> String {
+    if spanish {
+        format!("En pausa - {base}")
+    } else {
+        format!("Paused - {base}")
+    }
+}
+
+fn format_count(n: usize, spanish: bool) -> String {
+    let sep = if spanish { '.' } else { ',' };
+    let digits = n.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(sep);
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_items_progress(done: usize, total: usize, spanish: bool) -> String {
+    if total > 0 {
+        let d = format_count(done.min(total), spanish);
+        let t = format_count(total, spanish);
+        if total == 1 {
+            if spanish {
+                format!("{d} de {t} archivo")
+            } else {
+                format!("{d} of {t} file")
+            }
+        } else if spanish {
+            format!("{d} de {t} archivos")
+        } else {
+            format!("{d} of {t} files")
+        }
+    } else if done > 0 {
+        let d = format_count(done, spanish);
+        if done == 1 {
+            if spanish { format!("{d} archivo") } else { format!("{d} file") }
+        } else if spanish {
+            format!("{d} archivos")
+        } else {
+            format!("{d} files")
+        }
+    } else {
+        String::new()
+    }
+}
+
+fn format_elapsed(duration: Duration, spanish: bool) -> String {
+    let total_secs = duration.as_secs();
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    let clock = if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins}:{secs:02}")
+    };
+    if spanish {
+        format!("Transcurrido {clock}")
+    } else {
+        format!("Elapsed {clock}")
+    }
+}
+
+fn format_duration_short(duration: Duration, spanish: bool) -> String {
+    let secs = duration.as_secs();
+    if secs < 1 {
+        let ms = duration.as_millis();
+        return format!("{ms} ms");
+    }
+    if secs < 60 {
+        return format!("{secs} s");
+    }
+    let mins = secs / 60;
+    let rem_s = secs % 60;
+    if mins < 60 {
+        if rem_s == 0 {
+            return format!("{mins} min");
+        }
+        return format!("{mins} min {rem_s} s");
+    }
+    let hours = mins / 60;
+    let rem_m = mins % 60;
+    if spanish {
+        format!("{hours} h {rem_m} min")
+    } else {
+        format!("{hours} h {rem_m} min")
+    }
+}
+
+fn format_speed_pair(current_bps: f64, avg_bps: f64, spanish: bool) -> String {
+    if current_bps >= 1.0 && avg_bps >= 1.0 {
+        let cur = format_speed(current_bps, spanish);
+        let avg = format_speed(avg_bps, spanish);
+        if spanish {
+            format!("{cur} (prom. {avg})")
+        } else {
+            format!("{cur} (avg {avg})")
+        }
+    } else if avg_bps >= 1.0 {
+        let avg = format_speed(avg_bps, spanish);
+        if spanish {
+            format!("Prom. {avg}")
+        } else {
+            format!("Avg {avg}")
+        }
+    } else if current_bps >= 1.0 {
+        format_speed(current_bps, spanish)
+    } else {
+        String::new()
+    }
+}
+
+fn saved_percent(source: u64, output: u64) -> u32 {
+    if source == 0 || output >= source {
+        0
+    } else {
+        (((source - output) as f64 / source as f64) * 100.0).round().clamp(0.0, 100.0) as u32
+    }
+}
+
+fn format_compression_ratio(source_done: u64, output_written: u64, spanish: bool) -> String {
+    if output_written == 0 {
+        return String::new();
+    }
+    let size_s = folder::size(output_written, spanish);
+    if source_done == 0 {
+        return size_s;
+    }
+    let saved = saved_percent(source_done, output_written);
+    if spanish {
+        format!("{size_s} · Ahorro {saved} %")
+    } else {
+        format!("{size_s} · Saved {saved} %")
+    }
+}
+
+fn format_extracted_written(written: u64, spanish: bool) -> String {
+    if written == 0 {
+        return String::new();
+    }
+    let size_s = folder::size(written, spanish);
+    if spanish {
+        format!("Escrito: {size_s}")
+    } else {
+        format!("Written: {size_s}")
+    }
+}
+
+fn format_compress_summary(elapsed: Duration, source: u64, output: u64, spanish: bool) -> String {
+    let time_s = format_duration_short(elapsed, spanish);
+    let size_s = folder::size(output, spanish);
+    let saved = saved_percent(source, output);
+    if spanish {
+        format!("Listo en {time_s} · {size_s} · Ahorro {saved} %")
+    } else {
+        format!("Done in {time_s} · {size_s} · Saved {saved} %")
+    }
+}
+
+fn format_extract_summary(elapsed: Duration, written: u64, items_done: usize, spanish: bool) -> String {
+    let time_s = format_duration_short(elapsed, spanish);
+    let size_s = folder::size(written, spanish);
+    let items_s = format_items_progress(items_done, 0, spanish);
+    if items_s.is_empty() {
+        if spanish {
+            format!("Listo en {time_s} · {size_s}")
+        } else {
+            format!("Done in {time_s} · {size_s}")
+        }
+    } else if spanish {
+        format!("Listo en {time_s} · {size_s} · {items_s}")
+    } else {
+        format!("Done in {time_s} · {size_s} · {items_s}")
+    }
+}
+
+fn build_speed_graph_paths(samples: &[f64], width: f32, height: f32) -> (String, String, f64) {
+    if samples.len() < 2 {
+        return (String::new(), String::new(), 0.0);
+    }
+    let peak = samples.iter().copied().fold(0.0_f64, f64::max);
+    if peak < 1.0 {
+        return (String::new(), String::new(), 0.0);
+    }
+    let top = peak * 1.15;
+    let denom = (samples.len() - 1) as f32;
+    let mut line = String::with_capacity(samples.len() * 16);
+    let mut fill = String::with_capacity(samples.len() * 16 + 32);
+    for (i, &val) in samples.iter().enumerate() {
+        let x = (i as f32 / denom) * width;
+        let norm = (val / top).clamp(0.0, 1.0) as f32;
+        let y = height - norm * (height - 4.0) - 2.0;
+        if i == 0 {
+            let _ = std::fmt::Write::write_fmt(&mut line, format_args!("M {x:.1} {y:.1}"));
+            let _ = std::fmt::Write::write_fmt(&mut fill, format_args!("M {x:.1} {height:.1} L {x:.1} {y:.1}"));
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut line, format_args!(" L {x:.1} {y:.1}"));
+            let _ = std::fmt::Write::write_fmt(&mut fill, format_args!(" L {x:.1} {y:.1}"));
+        }
+    }
+    let _ = std::fmt::Write::write_fmt(&mut fill, format_args!(" L {width:.1} {height:.1} Z"));
+    (line, fill, peak)
+}
+
+fn clamp_window_position(
+    desired: (i32, i32),
+    size: (i32, i32),
+    work_areas: &[(i32, i32, i32, i32)],
+) -> (i32, i32) {
+    if work_areas.is_empty() {
+        return desired;
+    }
+    let (dx, dy) = desired;
+    let (w, h) = (size.0.max(1), size.1.max(1));
+    let cx = dx + w / 2;
+    let cy = dy + h / 2;
+    let mut best = work_areas[0];
+    let mut best_overlap: i64 = -1;
+    let mut best_dist: i64 = i64::MAX;
+    for &area in work_areas {
+        let (l, t, r, b) = area;
+        let ox = (dx + w).min(r) - dx.max(l);
+        let oy = (dy + h).min(b) - dy.max(t);
+        let overlap = if ox > 0 && oy > 0 { i64::from(ox) * i64::from(oy) } else { 0 };
+        let px = cx.clamp(l, r);
+        let py = cy.clamp(t, b);
+        let dist = i64::from(cx - px).pow(2) + i64::from(cy - py).pow(2);
+        if overlap > best_overlap || (overlap == best_overlap && dist < best_dist) {
+            best_overlap = overlap;
+            best_dist = dist;
+            best = area;
+        }
+    }
+    let (l, t, r, b) = best;
+    let max_x = (r - w).max(l);
+    let max_y = (b - h).max(t);
+    (dx.clamp(l, max_x), dy.clamp(t, max_y))
+}
+
+fn cascaded_window_position(
+    base: (i32, i32),
+    size: (i32, i32),
+    step_index: usize,
+    step_px: i32,
+    work_areas: &[(i32, i32, i32, i32)],
+) -> (i32, i32) {
+    let clamped_base = clamp_window_position(base, size, work_areas);
+    if step_index == 0 || step_px <= 0 {
+        return clamped_base;
+    }
+    let offset = (step_index as i32).saturating_mul(step_px);
+    let candidate = (clamped_base.0.saturating_add(offset), clamped_base.1.saturating_add(offset));
+    if work_areas.is_empty() {
+        return candidate;
+    }
+    let (w, h) = (size.0.max(1), size.1.max(1));
+    let cx = clamped_base.0 + w / 2;
+    let cy = clamped_base.1 + h / 2;
+    let area = work_areas
+        .iter()
+        .copied()
+        .find(|&(l, t, r, b)| cx >= l && cx <= r && cy >= t && cy <= b)
+        .unwrap_or(work_areas[0]);
+    let (l, t, r, b) = area;
+    let span_x = (r - w - l).max(1);
+    let span_y = (b - h - t).max(1);
+    let x = if candidate.0 <= r - w {
+        candidate.0
+    } else {
+        l + (candidate.0 - l).rem_euclid(span_x)
+    };
+    let y = if candidate.1 <= b - h {
+        candidate.1
+    } else {
+        t + (candidate.1 - t).rem_euclid(span_y)
+    };
+    clamp_window_position((x, y), size, work_areas)
+}
+
+fn attach_progress_window_events(window: &slint::Window, id: u64) {
+    use slint::winit_030::winit::event::WindowEvent;
+    use slint::winit_030::{EventResult, WinitWindowAccessor};
+    let title_state = Cell::new(false);
+    window.on_winit_window_event(move |win, event| {
+        match event {
+            WindowEvent::Moved(_) => {
+                let _ = slint::invoke_from_event_loop(move || {
+                    current(|explorer| explorer.progress_window_moved(id));
+                });
+            }
+            WindowEvent::CursorEntered { .. } => {
+                let _ = slint::invoke_from_event_loop(move || {
+                    current(|explorer| explorer.progress_hover_changed(id, true));
+                });
+            }
+            WindowEvent::CursorLeft { .. } => {
+                title_state.set(false);
+                let _ = slint::invoke_from_event_loop(move || {
+                    current(|explorer| explorer.progress_hover_changed(id, false));
+                });
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let scale = f64::from(win.scale_factor());
+                let size = win.size();
+                let in_title = position.y >= 0.0
+                    && position.y <= 36.0 * scale
+                    && position.x >= 14.0 * scale
+                    && position.x <= f64::from(size.width) - 50.0 * scale;
+                if in_title != title_state.get() {
+                    title_state.set(in_title);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        current(|explorer| explorer.progress_title_hovered(id, in_title));
+                    });
+                }
+            }
+            _ => {}
+        }
+        EventResult::Propagate
+    });
 }
 
 fn middle_elide(text: &str, max_chars: usize) -> String {
@@ -6298,6 +7211,65 @@ mod tests {
         assert_eq!(format_eta(3600.0, false), "About 1 hour");
         assert_eq!(format_eta(4500.0, false), "About 1 hour 15 minutes");
         assert!(format_speed(5_000_000.0, false).ends_with("/s"));
+        assert_eq!(format_count(2180, false), "2,180");
+        assert_eq!(format_count(2180, true), "2.180");
+        assert_eq!(format_items_progress(312, 2180, false), "312 of 2,180 files");
+        assert_eq!(format_items_progress(312, 2180, true), "312 de 2.180 archivos");
+        assert_eq!(format_elapsed(Duration::from_secs(75), false), "Elapsed 1:15");
+        assert_eq!(format_elapsed(Duration::from_secs(75), true), "Transcurrido 1:15");
+        assert_eq!(saved_percent(1000, 660), 34);
+        assert!(format_compression_ratio(1000, 660, false).contains("Saved 34 %"));
+        assert!(format_compression_ratio(1000, 660, true).contains("Ahorro 34 %"));
+        assert!(format_extracted_written(2_000_000, false).starts_with("Written:"));
+        assert!(format_extracted_written(2_000_000, true).starts_with("Escrito:"));
+        let long_arch = "very_long_backup_archive_name_for_project_2026.tar.gz";
+        let short_heading = compress_heading(3, long_arch, false);
+        assert!(short_heading.contains('\u{2026}'));
+        assert!(short_heading.ends_with(".tar.gz"));
+        assert_eq!(
+            compress_heading_full(3, long_arch, false),
+            format!("Compressing 3 items to {long_arch}")
+        );
+        assert!(paused_heading(&short_heading, false).starts_with("Paused - "));
+        assert!(paused_heading(&short_heading, true).starts_with("En pausa - "));
+        let (line, fill, peak) = build_speed_graph_paths(&[1_000_000.0, 4_000_000.0, 2_500_000.0], 300.0, 72.0);
+        assert!(line.starts_with("M "));
+        assert!(fill.ends_with(" Z"));
+        assert!((peak - 4_000_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn clamps_and_cascades_progress_window_positions() {
+        let single = vec![(0, 0, 1920, 1040)];
+        assert_eq!(clamp_window_position((200, 150), (488, 276), &single), (200, 150));
+        assert_eq!(clamp_window_position((2500, 300), (488, 276), &single), (1432, 300));
+        assert_eq!(clamp_window_position((-900, -400), (488, 276), &single), (0, 0));
+        assert_eq!(clamp_window_position((500, 900), (488, 276), &single), (500, 764));
+
+        let dual = vec![(0, 0, 1920, 1040), (1920, 0, 3840, 1040)];
+        assert_eq!(clamp_window_position((2100, 200), (488, 276), &dual), (2100, 200));
+        assert_eq!(clamp_window_position((2100, 200), (488, 276), &single), (1432, 200));
+
+        let p0 = cascaded_window_position((200, 150), (488, 276), 0, 28, &single);
+        let p1 = cascaded_window_position((200, 150), (488, 276), 1, 28, &single);
+        let p2 = cascaded_window_position((200, 150), (488, 276), 2, 28, &single);
+        assert_eq!(p0, (200, 150));
+        assert_eq!(p1, (228, 178));
+        assert_eq!(p2, (256, 206));
+        let p_far = cascaded_window_position((1400, 740), (488, 276), 5, 28, &single);
+        assert!(p_far.0 >= 0 && p_far.0 + 488 <= 1920);
+        assert!(p_far.1 >= 0 && p_far.1 + 276 <= 1040);
+
+        #[cfg(windows)]
+        {
+            let real = system::monitor_work_areas();
+            assert!(!real.is_empty());
+            assert!(real.iter().all(|&(l, t, r, b)| r > l && b > t));
+            let clamped = clamp_window_position((99_999, 99_999), (488, 276), &real);
+            assert!(real.iter().any(|&(l, t, r, b)| {
+                clamped.0 >= l && clamped.0 + 488 <= r && clamped.1 >= t && clamped.1 + 276 <= b
+            }));
+        }
     }
 
     #[cfg(windows)]

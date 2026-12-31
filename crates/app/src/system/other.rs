@@ -169,6 +169,20 @@ pub fn pick_folder(_initial: &str, _owner: isize, done: impl FnOnce(Option<Strin
 
 pub fn set_window_owner(_child: isize, _owner: isize) {}
 
+pub fn window_rect(_hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+    None
+}
+
+pub fn set_window_position(_hwnd: isize, _x: i32, _y: i32) {}
+
+pub fn monitor_work_areas() -> Vec<(i32, i32, i32, i32)> {
+    Vec::new()
+}
+
+pub fn bring_to_front(_hwnd: isize) {}
+
+pub fn set_taskbar_progress(_hwnd: isize, _state: super::TaskbarState, _done: u64, _total: u64) {}
+
 pub fn is_elevated() -> bool {
     false
 }

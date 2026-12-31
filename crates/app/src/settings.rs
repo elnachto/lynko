@@ -2,6 +2,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowPos {
+    pub x: i32,
+    pub y: i32,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -21,6 +27,8 @@ pub struct Settings {
     pub menu_pins: BTreeMap<String, bool>,
     pub compress_format: String,
     pub compress_level: String,
+    pub progress_details: BTreeMap<String, bool>,
+    pub window_positions: BTreeMap<String, WindowPos>,
 }
 
 impl Default for Settings {
@@ -42,6 +50,8 @@ impl Default for Settings {
             menu_pins: BTreeMap::new(),
             compress_format: "zip".to_string(),
             compress_level: "normal".to_string(),
+            progress_details: BTreeMap::new(),
+            window_positions: BTreeMap::new(),
         }
     }
 }
@@ -98,10 +108,16 @@ mod tests {
         settings.menu_pins.insert("pkg:example.app_1234567890abc:share".to_string(), false);
         settings.compress_format = "7z".to_string();
         settings.compress_level = "maximum".to_string();
+        settings.progress_details.insert("compress".to_string(), true);
+        settings.progress_details.insert("extract".to_string(), false);
+        settings.window_positions.insert("compress".to_string(), WindowPos { x: 180, y: 240 });
         let raw = serde_json::to_string(&settings).unwrap();
         let loaded: Settings = serde_json::from_str(&raw).unwrap();
         assert_eq!(loaded.menu_pins, settings.menu_pins);
         assert_eq!(loaded.compress_format, "7z");
         assert_eq!(loaded.compress_level, "maximum");
+        assert_eq!(loaded.progress_details.get("compress"), Some(&true));
+        assert_eq!(loaded.progress_details.get("extract"), Some(&false));
+        assert_eq!(loaded.window_positions.get("compress"), Some(&WindowPos { x: 180, y: 240 }));
     }
 }

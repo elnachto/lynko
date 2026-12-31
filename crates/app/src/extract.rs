@@ -1,4 +1,4 @@
-use crate::archive::ArchiveFormat;
+use crate::archive::{ArchiveFormat, JobControl};
 use crate::folder::extension;
 use crate::system;
 use crate::work::{free_name, join, name_of, stem_length};
@@ -51,7 +51,10 @@ pub enum ConflictChoice {
 pub struct ExtractProgress {
     pub done: u64,
     pub total: u64,
+    pub written: u64,
     pub items: usize,
+    pub items_done: usize,
+    pub items_total: usize,
     pub archive_name: String,
     pub current: String,
     pub calculating: bool,
@@ -63,6 +66,8 @@ pub struct ExtractOutcome {
     pub touched: Vec<String>,
     pub skipped: Vec<String>,
     pub renamed: Vec<String>,
+    pub written_bytes: u64,
+    pub items_done: usize,
     pub cancelled: bool,
     pub error: Option<String>,
 }
@@ -394,9 +399,9 @@ fn move_entry_into(
     conflicts: &mut ConflictState<'_>,
     created: &mut Vec<String>,
     touched: &mut Vec<String>,
-    cancel: &AtomicBool,
+    control: &JobControl,
 ) -> io::Result<()> {
-    if cancel.load(Ordering::Relaxed) || conflicts.cancelled {
+    if control.wait_if_paused() || conflicts.cancelled {
         return Ok(());
     }
     let meta = fs::symlink_metadata(src)?;
@@ -431,7 +436,7 @@ fn move_entry_into(
                 let mut children: Vec<_> = fs::read_dir(src)?.flatten().collect();
                 children.sort_by_key(|c| c.file_name());
                 for child in children {
-                    if cancel.load(Ordering::Relaxed) || conflicts.cancelled {
+                    if control.wait_if_paused() || conflicts.cancelled {
                         return Ok(());
                     }
                     let child_name = child.file_name().to_string_lossy().into_owned();
@@ -442,7 +447,7 @@ fn move_entry_into(
                         conflicts,
                         created,
                         touched,
-                        cancel,
+                        control,
                     )?;
                 }
                 let _ = fs::remove_dir(src);
@@ -469,7 +474,7 @@ fn finalize_stage(
     conflicts: &mut ConflictState<'_>,
     created: &mut Vec<String>,
     touched: &mut Vec<String>,
-    cancel: &AtomicBool,
+    control: &JobControl,
     had_skipped: bool,
 ) -> io::Result<()> {
     let mut top: Vec<_> = fs::read_dir(stage_dir)?.flatten().collect();
@@ -502,7 +507,7 @@ fn finalize_stage(
         return Ok(());
     }
     for entry in top {
-        if cancel.load(Ordering::Relaxed) || conflicts.cancelled {
+        if control.wait_if_paused() || conflicts.cancelled {
             break;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -513,7 +518,7 @@ fn finalize_stage(
             conflicts,
             created,
             touched,
-            cancel,
+            control,
         )?;
     }
     let _ = fs::remove_dir_all(stage_dir);
@@ -524,7 +529,7 @@ pub fn extract_archives(
     archives: &[String],
     dest: &str,
     mode: ExtractMode,
-    cancel: Arc<AtomicBool>,
+    control: Arc<JobControl>,
     progress: impl Fn(ExtractProgress) + Send + Sync,
     ask_conflict: impl Fn(&str, bool) -> (ConflictChoice, bool) + Send + Sync,
     ask_password: impl Fn(&str, bool) -> Option<String> + Send + Sync,
@@ -545,7 +550,7 @@ pub fn extract_archives(
         cancelled: false,
     };
     for raw_path in archives {
-        if cancel.load(Ordering::Relaxed) || conflicts.cancelled {
+        if control.wait_if_paused() || conflicts.cancelled {
             outcome.cancelled = true;
             break;
         }
@@ -559,7 +564,10 @@ pub fn extract_archives(
         progress(ExtractProgress {
             done: 0,
             total: 0,
+            written: 0,
             items: 0,
+            items_done: 0,
+            items_total: 0,
             archive_name: archive_name.clone(),
             current: String::new(),
             calculating: true,
@@ -579,7 +587,7 @@ pub fn extract_archives(
                 &archive_name,
                 &stage_dir,
                 dest,
-                &cancel,
+                &control,
                 &progress,
                 &ask_password,
                 &mut skipped,
@@ -590,7 +598,7 @@ pub fn extract_archives(
                 &archive_name,
                 &stage_dir,
                 dest,
-                &cancel,
+                &control,
                 &progress,
                 &mut skipped,
                 &mut renamed,
@@ -601,7 +609,7 @@ pub fn extract_archives(
                 false,
                 &stage_dir,
                 dest,
-                &cancel,
+                &control,
                 &progress,
                 &mut skipped,
                 &mut renamed,
@@ -612,19 +620,21 @@ pub fn extract_archives(
                 true,
                 &stage_dir,
                 dest,
-                &cancel,
+                &control,
                 &progress,
                 &mut skipped,
                 &mut renamed,
             ),
         };
-        if cancel.load(Ordering::Relaxed) {
+        if control.is_cancelled() {
             let _ = fs::remove_dir_all(&stage_dir);
             outcome.cancelled = true;
             return outcome;
         }
         match res {
-            Ok(()) => {
+            Ok((written, files_done)) => {
+                outcome.written_bytes = outcome.written_bytes.saturating_add(written);
+                outcome.items_done = outcome.items_done.saturating_add(files_done);
                 let had_skipped = !skipped.is_empty();
                 outcome.skipped.extend(skipped);
                 outcome.renamed.extend(renamed);
@@ -636,14 +646,14 @@ pub fn extract_archives(
                     &mut conflicts,
                     &mut outcome.created,
                     &mut outcome.touched,
-                    &cancel,
+                    &control,
                     had_skipped,
                 ) {
                     let _ = fs::remove_dir_all(&stage_dir);
                     outcome.error = Some(err.to_string());
                     return outcome;
                 }
-                if conflicts.cancelled || cancel.load(Ordering::Relaxed) {
+                if conflicts.cancelled || control.is_cancelled() {
                     let _ = fs::remove_dir_all(&stage_dir);
                     outcome.cancelled = true;
                     return outcome;
@@ -1004,9 +1014,10 @@ fn extract_zip_entry(
     stage_root: &Path,
     archive_size: u64,
     password: Option<&str>,
-    cancel: &AtomicBool,
+    control: &JobControl,
     done: &AtomicU64,
     written_total: &AtomicU64,
+    on_tick: &(impl Fn(&str) + Sync),
     chunk_buf: &mut [u8],
 ) -> Result<(), ExtractErr> {
     let target = join_safe_path(stage_root, &entry.parts)?;
@@ -1048,9 +1059,11 @@ fn extract_zip_entry(
                 &mut hasher,
                 &mut file_bytes,
                 archive_size,
-                cancel,
+                control,
                 done,
                 written_total,
+                &entry.raw_name,
+                on_tick,
                 chunk_buf,
             )?,
             8 => stream_copy_checked(
@@ -1059,9 +1072,11 @@ fn extract_zip_entry(
                 &mut hasher,
                 &mut file_bytes,
                 archive_size,
-                cancel,
+                control,
                 done,
                 written_total,
+                &entry.raw_name,
+                on_tick,
                 chunk_buf,
             )?,
             other => {
@@ -1079,9 +1094,11 @@ fn extract_zip_entry(
                 &mut hasher,
                 &mut file_bytes,
                 archive_size,
-                cancel,
+                control,
                 done,
                 written_total,
+                &entry.raw_name,
+                on_tick,
                 chunk_buf,
             )?,
             8 => stream_copy_checked(
@@ -1093,9 +1110,11 @@ fn extract_zip_entry(
                 &mut hasher,
                 &mut file_bytes,
                 archive_size,
-                cancel,
+                control,
                 done,
                 written_total,
+                &entry.raw_name,
+                on_tick,
                 chunk_buf,
             )?,
             other => {
@@ -1124,13 +1143,15 @@ fn stream_copy_checked<R: Read>(
     hasher: &mut Hasher,
     file_bytes: &mut u64,
     archive_size: u64,
-    cancel: &AtomicBool,
+    control: &JobControl,
     done: &AtomicU64,
     written_total: &AtomicU64,
+    current_name: &str,
+    on_tick: &(impl Fn(&str) + Sync),
     buf: &mut [u8],
 ) -> Result<(), ExtractErr> {
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        if control.wait_if_paused() {
             return Err(ExtractErr::Cancelled);
         }
         let n = reader.read(buf)?;
@@ -1145,6 +1166,7 @@ fn stream_copy_checked<R: Read>(
         writer.write_all(&buf[..n])?;
         *file_bytes = file_bytes.saturating_add(n as u64);
         done.fetch_add(n as u64, Ordering::Relaxed);
+        on_tick(current_name);
     }
     Ok(())
 }
@@ -1154,12 +1176,12 @@ fn extract_zip(
     archive_name: &str,
     stage_dir: &Path,
     dest: &str,
-    cancel: &Arc<AtomicBool>,
+    control: &Arc<JobControl>,
     progress: &(impl Fn(ExtractProgress) + Sync),
     ask_password: &(impl Fn(&str, bool) -> Option<String> + Sync),
     skipped: &mut Vec<String>,
     renamed: &mut Vec<String>,
-) -> Result<(), ExtractErr> {
+) -> Result<(u64, usize), ExtractErr> {
     let mut file = File::open(path)?;
     let archive_size = file.metadata()?.len();
     let (cd_offset, cd_size, _count) = locate_zip_cd(&mut file, archive_size)?;
@@ -1177,7 +1199,7 @@ fn extract_zip(
     let mut any_encrypted = false;
 
     while pos + 46 <= cd.len() {
-        if cancel.load(Ordering::Relaxed) {
+        if control.wait_if_paused() {
             return Err(ExtractErr::Cancelled);
         }
         if &cd[pos..pos + 4] != b"PK\x01\x02" {
@@ -1279,7 +1301,7 @@ fn extract_zip(
         if let Some(test_entry) = entries.iter().find(|e| e.encrypted) {
             let mut wrong = false;
             loop {
-                if cancel.load(Ordering::Relaxed) {
+                if control.wait_if_paused() {
                     return Err(ExtractErr::Cancelled);
                 }
                 let Some(entered) = ask_password(archive_name, wrong) else {
@@ -1297,7 +1319,7 @@ fn extract_zip(
     let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
     let mut file_indices: Vec<usize> = Vec::new();
     for (idx, entry) in entries.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
+        if control.wait_if_paused() {
             return Err(ExtractErr::Cancelled);
         }
         if entry.is_dir {
@@ -1312,6 +1334,8 @@ fn extract_zip(
     }
 
     let item_count = entries.len();
+    let files_total = file_indices.len();
+    let items_done = AtomicUsize::new(0);
     let done = AtomicU64::new(0);
     let written_total = AtomicU64::new(0);
     let last_report = Mutex::new(Instant::now() - Duration::from_secs(1));
@@ -1319,10 +1343,14 @@ fn extract_zip(
         if let Ok(mut last) = last_report.lock() {
             if force || last.elapsed() >= Duration::from_millis(100) {
                 *last = Instant::now();
+                let written = written_total.load(Ordering::Relaxed);
                 progress(ExtractProgress {
                     done: done.load(Ordering::Relaxed).min(declared_total),
                     total: declared_total,
+                    written,
                     items: item_count,
+                    items_done: items_done.load(Ordering::Relaxed),
+                    items_total: files_total,
                     archive_name: archive_name.to_string(),
                     current: current.to_string(),
                     calculating: false,
@@ -1330,11 +1358,15 @@ fn extract_zip(
             }
         }
     };
+    let on_tick = |current: &str| report(current, false);
     report("", true);
 
     if file_indices.len() <= 1 {
         let mut buf = vec![0u8; STREAM_CHUNK];
         for idx in file_indices {
+            if control.wait_if_paused() {
+                return Err(ExtractErr::Cancelled);
+            }
             let entry = &entries[idx];
             report(&entry.raw_name, false);
             extract_zip_entry(
@@ -1343,11 +1375,14 @@ fn extract_zip(
                 stage_dir,
                 archive_size,
                 password.as_deref(),
-                cancel,
+                control,
                 &done,
                 &written_total,
+                &on_tick,
                 &mut buf,
             )?;
+            items_done.fetch_add(1, Ordering::Relaxed);
+            report(&entry.raw_name, false);
         }
     } else {
         let next = AtomicUsize::new(0);
@@ -1365,7 +1400,9 @@ fn extract_zip(
                 let file_indices_ref = &file_indices;
                 let done_ref = &done;
                 let written_ref = &written_total;
+                let items_done_ref = &items_done;
                 let report_ref = &report;
+                let on_tick_ref = &on_tick;
                 let pw_ref = password.as_deref();
                 scope.spawn(move || {
                     let mut handle = match File::open(path) {
@@ -1382,7 +1419,7 @@ fn extract_zip(
                     };
                     let mut buf = vec![0u8; WORKER_CHUNK];
                     loop {
-                        if cancel.load(Ordering::Relaxed) || failed_ref.load(Ordering::Relaxed) {
+                        if control.wait_if_paused() || failed_ref.load(Ordering::Relaxed) {
                             break;
                         }
                         let pos = next_ref.fetch_add(1, Ordering::Relaxed);
@@ -1395,9 +1432,10 @@ fn extract_zip(
                             stage_dir,
                             archive_size,
                             pw_ref,
-                            cancel,
+                            control,
                             done_ref,
                             written_ref,
+                            on_tick_ref,
                             &mut buf,
                         ) {
                             failed_ref.store(true, Ordering::Relaxed);
@@ -1408,6 +1446,7 @@ fn extract_zip(
                             }
                             break;
                         }
+                        items_done_ref.fetch_add(1, Ordering::Relaxed);
                     }
                 });
             }
@@ -1419,12 +1458,12 @@ fn extract_zip(
         };
     }
 
-    if cancel.load(Ordering::Relaxed) {
+    if control.is_cancelled() {
         return Err(ExtractErr::Cancelled);
     }
     restore_dir_times(&mut dir_times);
     report("", true);
-    Ok(())
+    Ok((written_total.load(Ordering::Relaxed), items_done.load(Ordering::Relaxed)))
 }
 
 fn nt_time_to_unix(ticks: u64) -> i64 {
@@ -1457,11 +1496,11 @@ fn extract_7z(
     archive_name: &str,
     stage_dir: &Path,
     dest: &str,
-    cancel: &Arc<AtomicBool>,
+    control: &Arc<JobControl>,
     progress: &(impl Fn(ExtractProgress) + Sync),
     skipped: &mut Vec<String>,
     renamed: &mut Vec<String>,
-) -> Result<(), ExtractErr> {
+) -> Result<(u64, usize), ExtractErr> {
     let file = File::open(path)?;
     let archive_size = file.metadata()?.len();
     let mut reader = ArchiveReader::new_with_memory_limit(
@@ -1478,7 +1517,11 @@ fn extract_7z(
             "Archive has too many entries (limit {MAX_EXTRACT_ENTRIES})"
         )));
     }
+    let mut files_total = 0usize;
     for entry in &reader.archive().files {
+        if !entry.is_directory() {
+            files_total += 1;
+        }
         declared_total = declared_total.saturating_add(entry.size);
         if let Err(msg) = check_bomb(declared_total, archive_size) {
             return Err(ExtractErr::Message(msg));
@@ -1492,6 +1535,7 @@ fn extract_7z(
 
     let done = AtomicU64::new(0);
     let written_total = AtomicU64::new(0);
+    let items_done = AtomicUsize::new(0);
     let last_report = Mutex::new(Instant::now() - Duration::from_secs(1));
     let report = |current: &str, force: bool| {
         if let Ok(mut last) = last_report.lock() {
@@ -1500,7 +1544,10 @@ fn extract_7z(
                 progress(ExtractProgress {
                     done: done.load(Ordering::Relaxed).min(declared_total),
                     total: declared_total,
+                    written: written_total.load(Ordering::Relaxed),
                     items: item_count,
+                    items_done: items_done.load(Ordering::Relaxed),
+                    items_total: files_total,
                     archive_name: archive_name.to_string(),
                     current: current.to_string(),
                     calculating: false,
@@ -1516,7 +1563,7 @@ fn extract_7z(
     let mut fatal: Option<ExtractErr> = None;
 
     let iter_res = reader.for_each_entries(|entry, stream| {
-        if cancel.load(Ordering::Relaxed) {
+        if control.wait_if_paused() {
             fatal = Some(ExtractErr::Cancelled);
             return Ok(false);
         }
@@ -1593,7 +1640,7 @@ fn extract_7z(
         };
         if entry.has_stream {
             loop {
-                if cancel.load(Ordering::Relaxed) {
+                if control.wait_if_paused() {
                     fatal = Some(ExtractErr::Cancelled);
                     return Ok(false);
                 }
@@ -1619,6 +1666,8 @@ fn extract_7z(
             }
         }
         set_file_mtime(&out_file, mtime);
+        items_done.fetch_add(1, Ordering::Relaxed);
+        report(raw_name, false);
         Ok(true)
     });
 
@@ -1628,12 +1677,12 @@ fn extract_7z(
     if let Err(err) = iter_res {
         return Err(map_7z_error(err));
     }
-    if cancel.load(Ordering::Relaxed) {
+    if control.is_cancelled() {
         return Err(ExtractErr::Cancelled);
     }
     restore_dir_times(&mut dir_times);
     report("", true);
-    Ok(())
+    Ok((written_total.load(Ordering::Relaxed), items_done.load(Ordering::Relaxed)))
 }
 
 fn parse_tar_octal(field: &[u8]) -> Option<u64> {
@@ -1705,9 +1754,9 @@ impl<R: Read> Read for CountingReader<'_, R> {
     }
 }
 
-fn discard_exact(reader: &mut impl Read, mut remaining: u64, buf: &mut [u8], cancel: &AtomicBool) -> Result<(), ExtractErr> {
+fn discard_exact(reader: &mut impl Read, mut remaining: u64, buf: &mut [u8], control: &JobControl) -> Result<(), ExtractErr> {
     while remaining > 0 {
-        if cancel.load(Ordering::Relaxed) {
+        if control.wait_if_paused() {
             return Err(ExtractErr::Cancelled);
         }
         let want = (remaining as usize).min(buf.len());
@@ -1726,11 +1775,11 @@ fn extract_tar(
     gzipped: bool,
     stage_dir: &Path,
     dest: &str,
-    cancel: &Arc<AtomicBool>,
+    control: &Arc<JobControl>,
     progress: &(impl Fn(ExtractProgress) + Sync),
     skipped: &mut Vec<String>,
     renamed: &mut Vec<String>,
-) -> Result<(), ExtractErr> {
+) -> Result<(u64, usize), ExtractErr> {
     let file = File::open(path)?;
     let archive_size = file.metadata()?.len();
     if let Err(msg) = check_disk_space(dest, archive_size) {
@@ -1749,19 +1798,23 @@ fn extract_tar(
 
     let last_report = Mutex::new(Instant::now() - Duration::from_secs(1));
     let mut entry_count = 0usize;
+    let mut files_done = 0usize;
     let mut written_total = 0u64;
     let mut dir_times: Vec<(PathBuf, i64)> = Vec::new();
     let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
     let mut buf = vec![0u8; STREAM_CHUNK];
 
-    let report = |current: &str, items: usize, force: bool| {
+    let report = |current: &str, items: usize, items_done: usize, written: u64, force: bool| {
         if let Ok(mut last) = last_report.lock() {
             if force || last.elapsed() >= Duration::from_millis(100) {
                 *last = Instant::now();
                 progress(ExtractProgress {
                     done: read_bytes.load(Ordering::Relaxed).min(archive_size),
                     total: archive_size,
+                    written,
                     items,
+                    items_done,
+                    items_total: 0,
                     archive_name: archive_name.to_string(),
                     current: current.to_string(),
                     calculating: false,
@@ -1769,7 +1822,7 @@ fn extract_tar(
             }
         }
     };
-    report("", 0, true);
+    report("", 0, 0, 0, true);
 
     let mut pax_global_path: Option<String> = None;
     let mut pax_global_size: Option<u64> = None;
@@ -1779,7 +1832,7 @@ fn extract_tar(
     let mut next_mtime: Option<i64> = None;
 
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        if control.wait_if_paused() {
             return Err(ExtractErr::Cancelled);
         }
         let mut header = [0u8; 512];
@@ -1803,7 +1856,7 @@ fn extract_tar(
             }
             let mut pax = vec![0u8; size as usize];
             reader.read_exact(&mut pax)?;
-            discard_exact(&mut reader, pad, &mut buf, cancel)?;
+            discard_exact(&mut reader, pad, &mut buf, control)?;
             if typeflag == b'x' {
                 parse_pax_records(&pax, &mut next_path, &mut next_size, &mut next_mtime);
             } else {
@@ -1817,12 +1870,12 @@ fn extract_tar(
             }
             let mut raw = vec![0u8; size as usize];
             reader.read_exact(&mut raw)?;
-            discard_exact(&mut reader, pad, &mut buf, cancel)?;
+            discard_exact(&mut reader, pad, &mut buf, control)?;
             next_path = Some(parse_tar_cstr(&raw));
             continue;
         }
         if typeflag == b'K' {
-            discard_exact(&mut reader, size.saturating_add(pad), &mut buf, cancel)?;
+            discard_exact(&mut reader, size.saturating_add(pad), &mut buf, control)?;
             continue;
         }
 
@@ -1843,12 +1896,12 @@ fn extract_tar(
         let is_symlink_or_special = matches!(typeflag, b'1' | b'2' | b'3' | b'4' | b'6');
         if is_symlink_or_special {
             skipped.push(raw_name);
-            discard_exact(&mut reader, size.saturating_add(pad), &mut buf, cancel)?;
+            discard_exact(&mut reader, size.saturating_add(pad), &mut buf, control)?;
             continue;
         }
         let is_dir = typeflag == b'5' || raw_name.ends_with('/');
         if !is_dir && typeflag != 0 && typeflag != b'0' {
-            discard_exact(&mut reader, size.saturating_add(pad), &mut buf, cancel)?;
+            discard_exact(&mut reader, size.saturating_add(pad), &mut buf, control)?;
             continue;
         }
 
@@ -1856,12 +1909,12 @@ fn extract_tar(
             Ok(parsed) => parsed,
             Err(_) => {
                 skipped.push(raw_name);
-                discard_exact(&mut reader, size.saturating_add(pad), &mut buf, cancel)?;
+                discard_exact(&mut reader, size.saturating_add(pad), &mut buf, control)?;
                 continue;
             }
         };
         if parts.is_empty() {
-            discard_exact(&mut reader, size.saturating_add(pad), &mut buf, cancel)?;
+            discard_exact(&mut reader, size.saturating_add(pad), &mut buf, control)?;
             continue;
         }
         if was_renamed {
@@ -1879,13 +1932,13 @@ fn extract_tar(
                 Ok(dir) => dir_times.push((dir, mtime)),
                 Err(_) => skipped.push(raw_name),
             }
-            discard_exact(&mut reader, size.saturating_add(pad), &mut buf, cancel)?;
+            discard_exact(&mut reader, size.saturating_add(pad), &mut buf, control)?;
             continue;
         }
         if parts.len() > 1 {
             if ensure_safe_dir(stage_dir, &parts[..parts.len() - 1], &mut verified_dirs).is_err() {
                 skipped.push(raw_name);
-                discard_exact(&mut reader, size.saturating_add(pad), &mut buf, cancel)?;
+                discard_exact(&mut reader, size.saturating_add(pad), &mut buf, control)?;
                 continue;
             }
         }
@@ -1893,15 +1946,15 @@ fn extract_tar(
             Ok(t) => t,
             Err(_) => {
                 skipped.push(raw_name);
-                discard_exact(&mut reader, size.saturating_add(pad), &mut buf, cancel)?;
+                discard_exact(&mut reader, size.saturating_add(pad), &mut buf, control)?;
                 continue;
             }
         };
-        report(&raw_name, entry_count, false);
+        report(&raw_name, entry_count, files_done, written_total, false);
         let mut out_file = OpenOptions::new().write(true).create(true).truncate(true).open(&target)?;
         let mut remaining = size;
         while remaining > 0 {
-            if cancel.load(Ordering::Relaxed) {
+            if control.wait_if_paused() {
                 return Err(ExtractErr::Cancelled);
             }
             let want = (remaining as usize).min(buf.len());
@@ -1915,18 +1968,20 @@ fn extract_tar(
             }
             out_file.write_all(&buf[..n])?;
             remaining -= n as u64;
-            report(&raw_name, entry_count, false);
+            report(&raw_name, entry_count, files_done, written_total, false);
         }
         set_file_mtime(&out_file, mtime);
-        discard_exact(&mut reader, pad, &mut buf, cancel)?;
+        files_done += 1;
+        report(&raw_name, entry_count, files_done, written_total, false);
+        discard_exact(&mut reader, pad, &mut buf, control)?;
     }
 
-    if cancel.load(Ordering::Relaxed) {
+    if control.is_cancelled() {
         return Err(ExtractErr::Cancelled);
     }
     restore_dir_times(&mut dir_times);
-    report("", entry_count, true);
-    Ok(())
+    report("", entry_count, files_done, written_total, true);
+    Ok((written_total, files_done))
 }
 
 #[cfg(test)]
@@ -2037,7 +2092,7 @@ mod tests {
                 "probe",
                 fmt,
                 CompressLevel::Fast,
-                Arc::new(AtomicBool::new(false)),
+                JobControl::new(),
                 |_| {},
             );
             let archive_path = made.path.unwrap_or_default();
@@ -2090,7 +2145,7 @@ mod tests {
                 "bundle",
                 fmt,
                 CompressLevel::Fast,
-                Arc::new(AtomicBool::new(false)),
+                JobControl::new(),
                 |_| {},
             );
             let archive_path = packed.path.unwrap_or_default();
@@ -2100,12 +2155,14 @@ mod tests {
                 &[archive_path],
                 &out_dir.to_string_lossy(),
                 ExtractMode::Here,
-                Arc::new(AtomicBool::new(false)),
+                JobControl::new(),
                 |_| {},
                 |_, _| (ConflictChoice::KeepBoth, false),
                 |_, _| None,
             );
             assert!(res.error.is_none(), "{:?}: {:?}", fmt, res.error);
+            assert!(res.written_bytes > 0);
+            assert_eq!(res.items_done, 1);
             assert!(out_dir.join("Project").join("empty_sub").is_dir());
             assert_eq!(
                 fs::read_to_string(out_dir.join("Project").join("hello_año.txt")).unwrap_or_default(),
@@ -2127,7 +2184,7 @@ mod tests {
             &[multi_zip.to_string_lossy().into_owned()],
             &here_dir.to_string_lossy(),
             ExtractMode::Here,
-            Arc::new(AtomicBool::new(false)),
+            JobControl::new(),
             |_| {},
             |_, _| (ConflictChoice::Replace, true),
             |_, _| None,
@@ -2160,7 +2217,7 @@ mod tests {
             &[crafted.to_string_lossy().into_owned()],
             &out_dir.to_string_lossy(),
             ExtractMode::Subfolder,
-            Arc::new(AtomicBool::new(false)),
+            JobControl::new(),
             |_| {},
             |_, _| (ConflictChoice::Replace, true),
             |_, _| None,
@@ -2181,7 +2238,7 @@ mod tests {
             &[bomb.to_string_lossy().into_owned()],
             &bomb_out.to_string_lossy(),
             ExtractMode::Subfolder,
-            Arc::new(AtomicBool::new(false)),
+            JobControl::new(),
             |_| {},
             |_, _| (ConflictChoice::Replace, true),
             |_, _| None,
@@ -2201,7 +2258,7 @@ mod tests {
             &[pw_zip.to_string_lossy().into_owned()],
             &pw_out.to_string_lossy(),
             ExtractMode::Subfolder,
-            Arc::new(AtomicBool::new(false)),
+            JobControl::new(),
             |_| {},
             |_, _| (ConflictChoice::Replace, true),
             |_, wrong| {
@@ -2217,6 +2274,75 @@ mod tests {
         );
         assert!(pw_res.error.is_none(), "{:?}", pw_res.error);
         assert_eq!(fs::read_to_string(pw_out.join("secret").join("secret.txt")).unwrap_or_default(), "top secret payload");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pause_resume_and_cancel_while_paused_extract_cleanly() {
+        let dir = temp_dir("pause");
+        let payload = vec![b'x'; 256 * 1024];
+        let mut raw_entries: Vec<(Vec<u8>, &[u8])> = Vec::new();
+        for i in 0..24 {
+            raw_entries.push((format!("f{i:02}.bin").into_bytes(), payload.as_slice()));
+        }
+        let specs: Vec<(&[u8], &[u8], u16, bool, Option<&str>)> = raw_entries
+            .iter()
+            .map(|(n, d)| (n.as_slice(), *d, 1u16 << 11, true, None))
+            .collect();
+        let archive = dir.join("many.zip");
+        let _ = fs::write(&archive, build_raw_zip(&specs));
+
+        let out_resume = dir.join("resume_out");
+        let _ = fs::create_dir_all(&out_resume);
+        let ctrl = JobControl::new();
+        ctrl.set_paused(true);
+        let ctrl_worker = Arc::clone(&ctrl);
+        let arch_str = archive.to_string_lossy().into_owned();
+        let out_str = out_resume.to_string_lossy().into_owned();
+        let handle = std::thread::spawn(move || {
+            extract_archives(
+                &[arch_str],
+                &out_str,
+                ExtractMode::Subfolder,
+                ctrl_worker,
+                |_| {},
+                |_, _| (ConflictChoice::Replace, true),
+                |_, _| None,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(!handle.is_finished());
+        ctrl.set_paused(false);
+        let res = handle.join().unwrap_or_default();
+        assert!(!res.cancelled);
+        assert!(res.error.is_none(), "{:?}", res.error);
+        assert_eq!(res.items_done, 24);
+        assert_eq!(res.written_bytes, 24 * 256 * 1024);
+
+        let out_cancel = dir.join("cancel_out");
+        let _ = fs::create_dir_all(&out_cancel);
+        let ctrl2 = JobControl::new();
+        ctrl2.set_paused(true);
+        let ctrl2_worker = Arc::clone(&ctrl2);
+        let arch_str2 = archive.to_string_lossy().into_owned();
+        let out_str2 = out_cancel.to_string_lossy().into_owned();
+        let handle2 = std::thread::spawn(move || {
+            extract_archives(
+                &[arch_str2],
+                &out_str2,
+                ExtractMode::Subfolder,
+                ctrl2_worker,
+                |_| {},
+                |_, _| (ConflictChoice::Replace, true),
+                |_, _| None,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        ctrl2.cancel();
+        let res2 = handle2.join().unwrap_or_default();
+        assert!(res2.cancelled);
+        assert_eq!(fs::read_dir(&out_cancel).map(|d| d.count()).unwrap_or(1), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

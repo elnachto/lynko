@@ -1,17 +1,17 @@
-use super::{Drive, MenuLocation, OpenWithApp, Picture, ShortcutTarget};
+use super::{Drive, MenuLocation, OpenWithApp, Picture, ShortcutTarget, TaskbarState};
 use std::collections::HashSet;
 use std::fs::Metadata;
 use std::mem::{size_of, zeroed};
 use std::os::windows::fs::MetadataExt;
-use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
+use windows::core::{w, BOOL, Interface, HSTRING, PCWSTR, PWSTR};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, SIZE, SYSTEMTIME, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, SIZE, SYSTEMTIME, WPARAM};
 use windows::Win32::Globalization::{GetUserDefaultUILanguage, MultiByteToWideChar, CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetDIBits, GetDeviceCaps,
-    GetObjectW, ReleaseDC, SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
-    HBITMAP, LOGPIXELSX,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
+    GetDIBits, GetDeviceCaps, GetMonitorInfoW, GetObjectW, ReleaseDC, SelectObject, BITMAP,
+    BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP, HDC, HMONITOR, LOGPIXELSX, MONITORINFO,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetLogicalDrives,
@@ -43,20 +43,23 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetDoubleClickTi
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     AssocQueryStringW, BHID_DataObject, FileOpenDialog, IFileOpenDialog, IShellItem,
-    IShellItemImageFactory, IShellLinkW, SHAssocEnumHandlers, SHCreateItemFromIDList,
-    SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists, SHDefExtractIconW,
-    SHGetFileInfoW, SHLoadIndirectString, SHOpenWithDialog, SHParseDisplayName,
-    SHSimpleIDListFromPath, ShellExecuteW, ShellLink, ASSOCF_NONE, ASSOCSTR,
+    IShellItemImageFactory, IShellLinkW, ITaskbarList3, SHAssocEnumHandlers,
+    SHCreateItemFromIDList, SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists,
+    SHDefExtractIconW, SHGetFileInfoW, SHLoadIndirectString, SHOpenWithDialog, SHParseDisplayName,
+    SHSimpleIDListFromPath, ShellExecuteW, ShellLink, TaskbarList, ASSOCF_NONE, ASSOCSTR,
     ASSOCSTR_FRIENDLYAPPNAME, ASSOC_FILTER_RECOMMENDED, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
     FOS_PICKFOLDERS, OAIF_EXEC, OAIF_HIDE_REGISTRATION, OPENASINFO, SHFILEINFOW, SHGFI_ATTRIBUTES,
     SHGFI_DISPLAYNAME, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES, SIGDN_FILESYSPATH,
-    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SLGP_RAWPATH,
+    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SLGP_RAWPATH, TBPF_ERROR,
+    TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, DispatchMessageW, DrawIconEx, GetIconInfo, GetMessageW, PeekMessageW,
-    PostThreadMessageW, PrivateExtractIconsW, SetWindowLongPtrW, SystemParametersInfoW,
-    TranslateMessage, DI_NORMAL, GWLP_HWNDPARENT, HICON, ICONINFO, MSG, PM_NOREMOVE, PM_REMOVE,
-    SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_NULL,
+    DestroyIcon, DispatchMessageW, DrawIconEx, GetIconInfo, GetMessageW, GetWindowRect,
+    PeekMessageW, PostThreadMessageW, PrivateExtractIconsW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, SystemParametersInfoW, TranslateMessage, DI_NORMAL,
+    GWLP_HWNDPARENT, HICON, ICONINFO, MSG, PM_NOREMOVE, PM_REMOVE, SPI_GETCLIENTAREAANIMATION,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WM_NULL,
 };
 
 const REMOVABLE: u32 = 2;
@@ -1580,4 +1583,103 @@ pub fn menu_location(paths: &[String], folder: &str) -> MenuLocation {
         cloud_attrs,
         sync_root_id,
     }
+}
+
+pub fn window_rect(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+    if hwnd == 0 {
+        return None;
+    }
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut rect) }.ok()?;
+    Some((rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top))
+}
+
+pub fn set_window_position(hwnd: isize, x: i32, y: i32) {
+    if hwnd == 0 {
+        return;
+    }
+    let _ = unsafe {
+        SetWindowPos(
+            HWND(hwnd as *mut _),
+            None,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+}
+
+pub fn monitor_work_areas() -> Vec<(i32, i32, i32, i32)> {
+    unsafe extern "system" fn collect(
+        monitor: HMONITOR,
+        _hdc: HDC,
+        _clip: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let out = &mut *(data.0 as *mut Vec<(i32, i32, i32, i32)>);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let r = info.rcWork;
+            out.push((r.left, r.top, r.right, r.bottom));
+        }
+        BOOL(1)
+    }
+    let mut areas: Vec<(i32, i32, i32, i32)> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM(&mut areas as *mut Vec<(i32, i32, i32, i32)> as isize),
+        );
+    }
+    areas
+}
+
+pub fn bring_to_front(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    let _ = unsafe { SetForegroundWindow(HWND(hwnd as *mut _)) };
+}
+
+thread_local! {
+    static TASKBAR: std::cell::RefCell<Option<ITaskbarList3>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn set_taskbar_progress(hwnd: isize, state: TaskbarState, done: u64, total: u64) {
+    if hwnd == 0 {
+        return;
+    }
+    TASKBAR.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            let created = unsafe {
+                CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok()
+            };
+            if let Some(tb) = created {
+                if unsafe { tb.HrInit() }.is_ok() {
+                    *guard = Some(tb);
+                }
+            }
+        }
+        let Some(tb) = guard.as_ref() else { return };
+        let handle = HWND(hwnd as *mut _);
+        let flags = match state {
+            TaskbarState::None => TBPF_NOPROGRESS,
+            TaskbarState::Indeterminate => TBPF_INDETERMINATE,
+            TaskbarState::Normal => TBPF_NORMAL,
+            TaskbarState::Paused => TBPF_PAUSED,
+            TaskbarState::Error => TBPF_ERROR,
+        };
+        if matches!(state, TaskbarState::Normal | TaskbarState::Paused | TaskbarState::Error) && total > 0 {
+            let _ = unsafe { tb.SetProgressValue(handle, done.min(total), total) };
+        }
+        let _ = unsafe { tb.SetProgressState(handle, flags) };
+    });
 }

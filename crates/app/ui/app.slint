@@ -2227,34 +2227,76 @@ export component CompressOptionsWindow inherits Window {
 
 export component CompressProgressWindow inherits Window {
     in property <string> heading;
+    in property <string> full-heading;
     in property <bool> extracting;
     in property <bool> calculating: true;
+    in property <bool> paused;
+    in property <bool> finished;
     in property <bool> failed;
     in property <bool> cancelling;
+    in-out property <bool> details-open;
+    in-out property <bool> title-hovered;
     in property <float> progress;
     in property <string> percent-text;
     in property <string> bytes-text;
+    in property <string> items-text;
     in property <string> speed-text;
     in property <string> eta-text;
+    in property <string> elapsed-text;
+    in property <string> ratio-text;
     in property <string> current-file;
+    in property <string> full-current-file;
+    in property <string> summary-text;
     in property <string> error-text;
+    in property <string> graph-line-commands;
+    in property <string> graph-fill-commands;
+    in property <string> graph-peak-text;
+    callback toggle-pause;
+    callback toggle-details(bool);
+    callback open-folder;
     callback cancel;
     callback dismiss;
 
     property <int> pulse-step;
+    property <string> tip-pending;
+    property <string> tip-text;
+    property <length> tip-y;
+    property <bool> tip-shown;
+    property <color> tone: root.failed ? #d13b3b : root.paused ? Look.paused : Look.bar;
 
     title: root.heading != "" ? root.heading : root.extracting ? Say.t("Extracting", "Extrayendo") : Say.t("Compressing", "Comprimiendo");
     no-frame: true;
     default-font-family: "Figtree";
     default-font-size: Look.body;
     background: Look.window;
-    width: 448px * Look.scale;
-    height: 222px * Look.scale;
+    width: 488px * Look.scale;
+    height: (root.details-open && !root.failed ? 392px : 276px) * Look.scale;
+
+    changed title-hovered => {
+        if (self.title-hovered && root.full-heading != "") {
+            root.tip-pending = root.full-heading;
+            root.tip-y = 38px;
+            root.tip-shown = false;
+        } else if (root.tip-pending == root.full-heading || root.tip-text == root.full-heading) {
+            root.tip-pending = "";
+            root.tip-text = "";
+            root.tip-shown = false;
+        }
+    }
 
     Timer {
         interval: 100ms;
-        running: root.calculating && !root.failed && Look.motion;
+        running: root.calculating && !root.paused && !root.failed && !root.finished && Look.motion;
         triggered => { root.pulse-step = mod(root.pulse-step + 1, 14); }
+    }
+
+    Timer {
+        interval: 450ms;
+        running: root.tip-pending != "" && !root.tip-shown;
+        triggered => {
+            root.tip-text = root.tip-pending;
+            root.tip-shown = true;
+        }
     }
 
     FocusScope {
@@ -2262,7 +2304,9 @@ export component CompressProgressWindow inherits Window {
         height: 100%;
         key-pressed(event) => {
             if (event.text == Key.Escape) {
-                if (root.failed) { root.dismiss(); } else { root.cancel(); }
+                root.tip-pending = "";
+                root.tip-shown = false;
+                if (root.failed || root.finished) { root.dismiss(); } else { root.cancel(); }
                 return accept;
             }
             return reject;
@@ -2282,16 +2326,15 @@ export component CompressProgressWindow inherits Window {
                             padding-right: 52px;
                             spacing: 8px;
                             alignment: start;
-                            VerticalLayout { alignment: center; Glyph { side: 16px; commands: root.extracting ? Shape.extract : Shape.zip; } }
+                            VerticalLayout { alignment: center; Glyph { side: 16px; stroke: root.paused ? Look.paused : Look.ink; commands: root.paused ? Shape.pause : root.extracting ? Shape.extract : Shape.zip; } }
                             Text {
                                 text: root.heading;
                                 color: Look.ink;
                                 font-weight: 600;
                                 vertical-alignment: center;
                                 horizontal-stretch: 1;
-                                overflow: elide;
                                 accessible-role: AccessibleRole.text;
-                                accessible-label: root.heading;
+                                accessible-label: root.full-heading != "" ? root.full-heading : root.heading;
                             }
                         }
                     }
@@ -2301,8 +2344,8 @@ export component CompressProgressWindow inherits Window {
                         height: 34px;
                         shape: Shape.close;
                         danger: true;
-                        label: root.failed ? Say.t("Close", "Cerrar") : Say.t("Cancel", "Cancelar");
-                        clicked => { if (root.failed) { root.dismiss(); } else { root.cancel(); } }
+                        label: (root.failed || root.finished) ? Say.t("Close", "Cerrar") : Say.t("Cancel", "Cancelar");
+                        clicked => { if (root.failed || root.finished) { root.dismiss(); } else { root.cancel(); } }
                     }
                 }
                 Rectangle {
@@ -2319,19 +2362,23 @@ export component CompressProgressWindow inherits Window {
                             background: Look.pane;
                             VerticalLayout {
                                 padding: 14px;
-                                spacing: 10px;
+                                spacing: 8px;
                                 HorizontalLayout {
                                     height: 20px * Look.scale;
                                     spacing: 10px;
                                     Text {
                                         text: root.failed
                                             ? (root.extracting ? Say.t("Extraction failed", "Error al extraer") : Say.t("Compression failed", "Error al comprimir"))
-                                            : root.cancelling
-                                                ? Say.t("Cancelling...", "Cancelando...")
-                                                : root.calculating
-                                                    ? Say.t("Calculating...", "Calculando...")
-                                                    : root.bytes-text;
-                                        color: root.failed ? #d13b3b : Look.ink;
+                                            : root.finished
+                                                ? (root.extracting ? Say.t("Extraction complete", "Extracción completada") : Say.t("Compression complete", "Compresión completada"))
+                                                : root.cancelling
+                                                    ? Say.t("Cancelling...", "Cancelando...")
+                                                    : root.paused
+                                                        ? (root.bytes-text != "" ? Say.t("Paused", "En pausa") + " · " + root.bytes-text : Say.t("Paused", "En pausa"))
+                                                        : root.calculating
+                                                            ? Say.t("Calculating...", "Calculando...")
+                                                            : root.bytes-text;
+                                        color: root.failed ? #d13b3b : root.paused ? Look.paused : Look.ink;
                                         font-weight: 600;
                                         vertical-alignment: center;
                                         horizontal-stretch: 1;
@@ -2339,9 +2386,9 @@ export component CompressProgressWindow inherits Window {
                                         accessible-role: AccessibleRole.text;
                                         accessible-label: self.text;
                                     }
-                                    if !root.calculating && !root.failed && root.percent-text != "": Text {
+                                    if (!root.calculating || root.finished) && !root.failed && root.percent-text != "": Text {
                                         text: root.percent-text;
-                                        color: Look.ink;
+                                        color: root.paused ? Look.paused : Look.ink;
                                         font-weight: 700;
                                         vertical-alignment: center;
                                         accessible-role: AccessibleRole.text;
@@ -2354,35 +2401,36 @@ export component CompressProgressWindow inherits Window {
                                     background: Look.line;
                                     clip: true;
                                     accessible-role: AccessibleRole.progress-indicator;
-                                    accessible-label: root.calculating ? Say.t("Calculating compression size", "Calculando tamaño de compresión") : root.percent-text;
+                                    accessible-label: root.calculating ? Say.t("Calculating size", "Calculando tamaño") : root.paused ? Say.t("Paused", "En pausa") : root.percent-text;
                                     accessible-value-minimum: 0;
                                     accessible-value-maximum: 100;
-                                    accessible-value: root.calculating ? 0 : round(clamp(root.progress, 0, 1) * 100);
-                                    if root.calculating && !root.failed: Rectangle {
+                                    accessible-value: root.calculating && !root.finished ? 0 : round(clamp(root.progress, 0, 1) * 100);
+                                    if root.calculating && !root.failed && !root.finished: Rectangle {
                                         width: parent.width * 0.32;
                                         x: Look.motion ? (parent.width + self.width) * (root.pulse-step / 13.0) - self.width : (parent.width - self.width) / 2;
                                         border-radius: 4px;
-                                        background: Look.bar;
+                                        background: root.tone;
                                         animate x { duration: Look.motion ? 100ms : 0ms; }
                                     }
-                                    if !root.calculating || root.failed: Rectangle {
+                                    if !root.calculating || root.failed || root.finished: Rectangle {
                                         x: 0px;
                                         width: parent.width * clamp(root.progress, 0, 1);
                                         border-radius: 4px;
-                                        background: root.failed ? #d13b3b : Look.bar;
+                                        background: root.tone;
                                         animate width { duration: Look.quick; }
                                     }
                                 }
                                 HorizontalLayout {
                                     height: 18px * Look.scale;
-                                    spacing: 12px;
+                                    spacing: 10px;
                                     if !root.failed: Text {
-                                        text: root.speed-text;
-                                        color: Look.muted;
+                                        text: root.items-text;
+                                        color: Look.ink;
                                         font-size: Look.small;
                                         vertical-alignment: center;
+                                        overflow: elide;
                                         accessible-role: AccessibleRole.text;
-                                        accessible-label: root.speed-text;
+                                        accessible-label: root.items-text;
                                     }
                                     if !root.failed: Text {
                                         text: root.eta-text;
@@ -2406,36 +2454,211 @@ export component CompressProgressWindow inherits Window {
                                         accessible-label: root.error-text;
                                     }
                                 }
-                                Rectangle {
+                                HorizontalLayout {
                                     height: 18px * Look.scale;
+                                    spacing: 10px;
                                     if !root.failed: Text {
+                                        text: root.speed-text;
+                                        color: Look.muted;
+                                        font-size: Look.small;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                        accessible-role: AccessibleRole.text;
+                                        accessible-label: root.speed-text;
+                                    }
+                                    if !root.failed: Text {
+                                        text: root.elapsed-text;
+                                        color: Look.muted;
+                                        font-size: Look.small;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                        accessible-role: AccessibleRole.text;
+                                        accessible-label: root.elapsed-text;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    height: 18px * Look.scale;
+                                    spacing: 10px;
+                                    if !root.failed: Text {
+                                        text: root.finished ? root.summary-text : root.ratio-text;
+                                        color: root.finished ? Look.ink : Look.muted;
+                                        font-size: Look.small;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                        accessible-role: AccessibleRole.text;
+                                        accessible-label: self.text;
+                                    }
+                                }
+                                current-row := Rectangle {
+                                    height: 18px * Look.scale;
+                                    if !root.failed && !root.finished: Text {
                                         width: parent.width;
                                         text: root.current-file;
                                         color: Look.muted;
                                         font-size: Look.small;
                                         vertical-alignment: center;
-                                        overflow: elide;
                                         accessible-role: AccessibleRole.text;
-                                        accessible-label: root.current-file;
+                                        accessible-label: root.full-current-file != "" ? root.full-current-file : root.current-file;
+                                    }
+                                    if !root.failed && !root.finished && root.full-current-file != "": TouchArea {
+                                        changed has-hover => {
+                                            if (self.has-hover && root.full-current-file != "") {
+                                                root.tip-pending = root.full-current-file;
+                                                root.tip-y = current-row.absolute-position.y - 34px;
+                                                root.tip-shown = false;
+                                            } else if (root.tip-pending == root.full-current-file || root.tip-text == root.full-current-file) {
+                                                root.tip-pending = "";
+                                                root.tip-text = "";
+                                                root.tip-shown = false;
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.details-open && !root.failed: Rectangle {
+                                    height: 108px * Look.scale;
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: Look.line;
+                                    background: Look.window;
+                                    clip: true;
+                                    Rectangle { x: 8px; y: parent.height * 0.33; width: parent.width - 16px; height: 1px; background: Look.line.with-alpha(0.65); }
+                                    Rectangle { x: 8px; y: parent.height * 0.66; width: parent.width - 16px; height: 1px; background: Look.line.with-alpha(0.65); }
+                                    if root.graph-fill-commands != "": Path {
+                                        x: 8px;
+                                        y: 22px * Look.scale;
+                                        width: parent.width - 16px;
+                                        height: parent.height - 30px * Look.scale;
+                                        viewbox-width: 300;
+                                        viewbox-height: 72;
+                                        fill: root.tone.with-alpha(0.18);
+                                        commands: root.graph-fill-commands;
+                                    }
+                                    if root.graph-line-commands != "": Path {
+                                        x: 8px;
+                                        y: 22px * Look.scale;
+                                        width: parent.width - 16px;
+                                        height: parent.height - 30px * Look.scale;
+                                        viewbox-width: 300;
+                                        viewbox-height: 72;
+                                        stroke: root.tone;
+                                        stroke-width: 1.8px;
+                                        commands: root.graph-line-commands;
+                                    }
+                                    HorizontalLayout {
+                                        x: 8px;
+                                        y: 4px;
+                                        width: parent.width - 16px;
+                                        height: 16px * Look.scale;
+                                        Text {
+                                            text: Say.t("Speed", "Velocidad");
+                                            color: Look.muted;
+                                            font-size: 11px * Look.scale;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                        }
+                                        Text {
+                                            text: root.graph-peak-text;
+                                            color: Look.muted;
+                                            font-size: 11px * Look.scale;
+                                            vertical-alignment: center;
+                                            horizontal-alignment: right;
+                                        }
                                     }
                                 }
                                 HorizontalLayout {
-                                    alignment: end;
-                                    if !root.failed: Plain {
+                                    spacing: 8px;
+                                    if !root.failed: Rectangle {
+                                        height: 32px * Look.scale;
+                                        width: det-row.preferred-width;
+                                        border-radius: 8px;
+                                        background: root.details-open ? Look.selected : det-touch.has-hover ? Look.nav : transparent;
+                                        animate background { duration: Look.quick; }
+                                        accessible-role: button;
+                                        accessible-label: root.details-open ? Say.t("Hide speed graph", "Ocultar gráfico de velocidad") : Say.t("Show speed graph", "Mostrar gráfico de velocidad");
+                                        accessible-checked: root.details-open;
+                                        accessible-action-default => { root.details-open = !root.details-open; root.toggle-details(root.details-open); }
+                                        det-row := HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 12px;
+                                            spacing: 6px;
+                                            alignment: center;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Glyph { side: 14px; stroke: Look.ink; commands: root.details-open ? Shape.up : Shape.down; }
+                                            }
+                                            Text {
+                                                text: Say.t("Details", "Detalles");
+                                                color: Look.ink;
+                                                font-size: Look.small;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        det-touch := TouchArea {
+                                            clicked => {
+                                                root.details-open = !root.details-open;
+                                                root.toggle-details(root.details-open);
+                                            }
+                                        }
+                                        Reach { chosen => { root.details-open = !root.details-open; root.toggle-details(root.details-open); } }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    if !root.failed && !root.finished: Plain {
+                                        text: root.paused ? Say.t("Resume", "Reanudar") : Say.t("Pause", "Pausar");
+                                        label: root.paused ? Say.t("Resume operation", "Reanudar operación") : Say.t("Pause operation", "Pausar operación");
+                                        enabled: !root.cancelling;
+                                        clicked => { root.toggle-pause(); }
+                                    }
+                                    if !root.failed && !root.finished: Plain {
                                         text: Say.t("Cancel", "Cancelar");
                                         label: root.extracting ? Say.t("Cancel extraction (Esc)", "Cancelar extracción (Esc)") : Say.t("Cancel compression (Esc)", "Cancelar compresión (Esc)");
                                         enabled: !root.cancelling;
                                         clicked => { root.cancel(); }
                                     }
-                                    if root.failed: Plain {
+                                    if root.finished && !root.failed: Plain {
+                                        text: Say.t("Open folder", "Abrir carpeta");
+                                        label: Say.t("Open destination folder", "Abrir carpeta de destino");
+                                        strong: true;
+                                        clicked => { root.open-folder(); }
+                                    }
+                                    if root.finished || root.failed: Plain {
                                         text: Say.t("Close", "Cerrar");
                                         label: Say.t("Close window (Esc)", "Cerrar ventana (Esc)");
-                                        strong: true;
+                                        strong: root.failed;
                                         clicked => { root.dismiss(); }
                                     }
                                 }
                             }
                         }
+                    }
+                }
+            }
+            if root.tip-shown && root.tip-text != "": Rectangle {
+                width: min(parent.width - 24px, local-tip-box.preferred-width);
+                height: local-tip-box.preferred-height;
+                x: clamp((parent.width - self.width) / 2, 12px, max(12px, parent.width - self.width - 12px));
+                y: clamp(root.tip-y, 8px, max(8px, parent.height - self.height - 8px));
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: Look.line;
+                background: Look.menu;
+                drop-shadow-blur: 14px;
+                drop-shadow-offset-y: 4px;
+                drop-shadow-color: #000000.with-alpha(0.2);
+                local-tip-box := HorizontalLayout {
+                    padding-left: 9px;
+                    padding-right: 9px;
+                    padding-top: 5px;
+                    padding-bottom: 5px;
+                    Text {
+                        max-width: root.width - 44px;
+                        text: root.tip-text;
+                        color: Look.ink;
+                        font-size: Look.small;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
                     }
                 }
             }
