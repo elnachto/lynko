@@ -206,7 +206,7 @@ pub fn clipboard_turn() -> u32 {
     0
 }
 
-pub fn properties(_path: &str, _owner: isize) {}
+pub fn properties(_paths: &[String], _owner: isize) {}
 
 pub struct Watch;
 

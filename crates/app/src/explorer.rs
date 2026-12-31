@@ -155,6 +155,7 @@ struct Explorer {
     notice: RefCell<Option<String>>,
     watch: RefCell<Option<(u64, system::Watch)>>,
     stale: Cell<bool>,
+    refresh_on_focus: Cell<bool>,
     permit: RefCell<views::Permit>,
     starting: RefCell<Option<Engine>>,
     savings: RefCell<views::Savings>,
@@ -2237,7 +2238,11 @@ impl Explorer {
         self.show_system();
         self.show_clipboard();
         self.accept_drags();
-        if self.mode() == 1 || self.location() == SPACE {
+        let refresh = self.refresh_on_focus.replace(false);
+        if refresh && self.mode() == 0 && !virtual_place(&self.location()) {
+            self.folder_sizes.borrow_mut().mark_ancestors_stale(&self.location());
+        }
+        if refresh || self.mode() == 1 || self.location() == SPACE {
             self.load(0.0, 0.0, false);
         }
         self.read_drives();
@@ -2414,6 +2419,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         notice: RefCell::default(),
         watch: RefCell::default(),
         stale: Cell::new(false),
+        refresh_on_focus: Cell::new(false),
         permit: RefCell::default(),
         starting: RefCell::default(),
         savings: RefCell::default(),
@@ -2552,9 +2558,20 @@ fn connect(window: &AppWindow) {
     window.on_unpin(|i| with(|e| e.unpin(i as usize)));
     window.on_properties(|| {
         with(|e| {
-            let path = e.selected().map_or_else(|| e.location(), |entry| entry.path);
-            if !virtual_place(&path) {
-                system::properties(&path, e.owner());
+            let paths: Vec<String> = e
+                .marked_list()
+                .into_iter()
+                .filter(|path| !virtual_place(path))
+                .collect();
+            let paths = if paths.is_empty() {
+                let here = e.location();
+                if virtual_place(&here) { Vec::new() } else { vec![here] }
+            } else {
+                paths
+            };
+            if !paths.is_empty() {
+                e.refresh_on_focus.set(true);
+                system::properties(&paths, e.owner());
             }
         })
     });
@@ -2734,7 +2751,16 @@ fn connect(window: &AppWindow) {
     });
     window.on_terminal(|| {
         with(|e| {
-            let folder = e.selected().filter(|entry| entry.folder).map_or_else(|| e.location(), |entry| entry.path);
+            let folder = e
+                .selected()
+                .map(|entry| {
+                    if entry.folder {
+                        entry.path
+                    } else {
+                        folder::outer(&entry.path).unwrap_or_else(|| e.location())
+                    }
+                })
+                .unwrap_or_else(|| e.location());
             if !virtual_place(&folder) {
                 system::open_terminal(&folder);
             }

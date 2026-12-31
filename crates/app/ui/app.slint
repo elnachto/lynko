@@ -1312,8 +1312,8 @@ export component AppWindow inherits Window {
                 }
             }
             Rectangle {
-                x: root.menu == 1 ? sort-tool.absolute-position.x : root.menu == 2 ? view-tool.absolute-position.x : root.menu-x;
-                y: (root.menu >= 3 ? root.menu-y : sort-tool.absolute-position.y + Look.tool + 4px) - (1 - root.menu-shown) * 10px;
+                x: root.menu == 1 ? sort-tool.absolute-position.x : root.menu == 2 ? view-tool.absolute-position.x : clamp(root.menu-x, 8px, max(8px, root.width - self.width - 8px));
+                y: (root.menu >= 3 ? clamp(root.menu-y, 8px, max(8px, root.height - menu-rows.preferred-height - 8px)) : sort-tool.absolute-position.y + Look.tool + 4px) - (1 - root.menu-shown) * 10px;
                 width: (root.menu >= 3 ? 280px : root.menu == 2 ? 256px : 226px) * Look.scale;
                 height: menu-rows.preferred-height * (0.55 + 0.45 * root.menu-shown);
                 opacity: min(1, root.menu-shown * 1.6);
@@ -1352,7 +1352,7 @@ export component AppWindow inherits Window {
                             padding-right: 4px;
                             Tool { shape: Shape.cut; stops: false; label: Say.t("Cut", "Cortar"); clicked => { root.close-menu(); root.cut(); } }
                             Tool { shape: Shape.copy; stops: false; label: Say.t("Copy", "Copiar"); clicked => { root.close-menu(); root.copy(); } }
-                            Tool { shape: Shape.paste; stops: false; label: Say.t("Paste", "Pegar"); enabled: root.can-paste; clicked => { root.close-menu(); root.paste(); } }
+                            Tool { shape: Shape.paste; stops: false; label: Say.t("Paste", "Pegar"); enabled: root.can-paste && root.plain-folder; clicked => { root.close-menu(); root.paste(); } }
                             Tool { shape: Shape.rename; stops: false; label: Say.t("Rename", "Cambiar nombre"); enabled: root.marked == 1; clicked => { root.close-menu(); root.rename(); } }
                             Tool { shape: Shape.trash; stops: false; label: Say.t("Delete", "Eliminar"); clicked => { root.close-menu(); root.delete(false); } }
                         }
@@ -1387,8 +1387,9 @@ export component AppWindow inherits Window {
                         Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
                         Choice { text: Say.t("Select all", "Seleccionar todo"); shape: Shape.check; key: "Ctrl+A"; clicked => { root.close-menu(); root.mark-all(); } }
                         Choice { text: Say.t("Refresh", "Actualizar"); shape: Shape.reload; key: "F5"; clicked => { root.close-menu(); root.refresh(); } }
-                        Choice { text: Say.t("Open in Terminal", "Abrir en Terminal"); shape: Shape.terminal; clicked => { root.close-menu(); root.terminal(); } }
-                        Choice { text: Say.t("Properties", "Propiedades"); shape: Shape.info; key: "Alt+Enter"; clicked => { root.close-menu(); root.properties(); } }
+                        Choice { text: Say.t("Copy path", "Copiar ruta"); shape: Shape.link; key: Say.t("Ctrl+Shift+C", "Ctrl+Mayús+C"); enabled: root.plain-folder; clicked => { root.close-menu(); root.copy-path(); } }
+                        Choice { text: Say.t("Open in Terminal", "Abrir en Terminal"); shape: Shape.terminal; enabled: root.plain-folder; clicked => { root.close-menu(); root.terminal(); } }
+                        Choice { text: Say.t("Properties", "Propiedades"); shape: Shape.info; key: "Alt+Enter"; enabled: root.plain-folder; clicked => { root.close-menu(); root.properties(); } }
                     }
                     if root.menu == 5: VerticalLayout {
                         Choice { text: Say.t("Restore", "Restaurar"); shape: Shape.undo; enabled: root.can-restore; first: true; by-key: root.menu-by-key; clicked => { root.close-menu(); root.restore(); } }

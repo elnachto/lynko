@@ -11,11 +11,11 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
-    GetDriveTypeW, FILE_ATTRIBUTE_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME,
-    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_SIZE,
+    GetDriveTypeW, FILE_ATTRIBUTE_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
+    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_SIZE,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, IDataObject, CLSCTX_ALL,
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::DataExchange::{
@@ -26,14 +26,15 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, Global
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, BHID_SFUIObject, DragQueryFileW, FOLDERID_RecycleBinFolder, FileOperation,
-    IContextMenu, IEnumShellItems, IFileOperation,
-    IFileOperationProgressSink, IFileOperationProgressSink_Impl, ILGetSize, IShellItem,
-    SHCreateItemFromIDList, SHCreateItemFromParsingName, SHEmptyRecycleBinW, SHGetIDListFromObject, SHQueryRecycleBinW, SHQUERYRBINFO,
-    SHGetKnownFolderItem, KF_FLAG_DEFAULT,
-    SHObjectProperties, CMINVOKECOMMANDINFO, DROPFILES, FILEOPERATION_FLAGS, FOFX_RECYCLEONDELETE,
-    FOFX_SHOWELEVATIONPROMPT, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR, FOF_RENAMEONCOLLISION,
-    FOF_WANTNUKEWARNING, HDROP, SHOP_FILEPATH, SIGDN_FILESYSPATH,
+    BHID_DataObject, BHID_EnumItems, BHID_SFUIObject, DragQueryFileW, FOLDERID_RecycleBinFolder,
+    FileOperation, IContextMenu, IEnumShellItems, IFileOperation, IFileOperationProgressSink,
+    IFileOperationProgressSink_Impl, ILGetSize, IShellItem, SHCreateItemFromIDList,
+    SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists, SHEmptyRecycleBinW,
+    SHGetIDListFromObject, SHGetKnownFolderItem, SHMultiFileProperties, SHObjectProperties,
+    SHParseDisplayName, SHQueryRecycleBinW, CMINVOKECOMMANDINFO, DROPFILES, FILEOPERATION_FLAGS,
+    FOFX_RECYCLEONDELETE, FOFX_SHOWELEVATIONPROMPT, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR,
+    FOF_RENAMEONCOLLISION, FOF_WANTNUKEWARNING, HDROP, KF_FLAG_DEFAULT, SHOP_FILEPATH,
+    SHQUERYRBINFO, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL};
 
@@ -515,15 +516,39 @@ pub fn clipboard_turn() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
-pub fn properties(path: &str, owner: isize) {
-    let path = path.to_string();
+pub fn properties(paths: &[String], owner: isize) {
+    if paths.is_empty() {
+        return;
+    }
+    let paths = paths.to_vec();
     on_host(move || unsafe {
-        let _ = SHObjectProperties(
-            Some(HWND(owner as *mut _)),
-            SHOP_FILEPATH,
-            &HSTRING::from(path),
-            PCWSTR::null(),
-        );
+        if paths.len() == 1 {
+            let _ = SHObjectProperties(
+                Some(HWND(owner as *mut _)),
+                SHOP_FILEPATH,
+                &HSTRING::from(&paths[0]),
+                PCWSTR::null(),
+            );
+            return;
+        }
+        let mut lists: Vec<*mut ITEMIDLIST> = Vec::new();
+        for path in &paths {
+            let mut list = std::ptr::null_mut();
+            if SHParseDisplayName(&HSTRING::from(path), None, &mut list, 0, None).is_ok() {
+                lists.push(list);
+            }
+        }
+        if lists.is_empty() {
+            return;
+        }
+        let borrowed: Vec<*const ITEMIDLIST> = lists.iter().map(|list| list.cast_const()).collect();
+        let items = SHCreateShellItemArrayFromIDLists(&borrowed);
+        for list in lists {
+            CoTaskMemFree(Some(list as *const _));
+        }
+        if let Ok(data) = items.and_then(|items| items.BindToHandler::<_, IDataObject>(None, &BHID_DataObject)) {
+            let _ = SHMultiFileProperties(&data, 0);
+        }
     });
 }
 
@@ -541,7 +566,10 @@ pub fn watch(folder: &str, changed: impl Fn() + Send + 'static) -> Option<Watch>
         return None;
     }
     let stop = unsafe { CreateEventW(None, true, false, None) }.ok()?;
-    let wanted = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE;
+    let wanted = FILE_NOTIFY_CHANGE_FILE_NAME
+        | FILE_NOTIFY_CHANGE_DIR_NAME
+        | FILE_NOTIFY_CHANGE_ATTRIBUTES
+        | FILE_NOTIFY_CHANGE_SIZE;
     let news = unsafe { FindFirstChangeNotificationW(&HSTRING::from(folder), false, wanted) };
     let Ok(news) = news else {
         let _ = unsafe { CloseHandle(stop) };
