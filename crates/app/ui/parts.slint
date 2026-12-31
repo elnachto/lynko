@@ -137,7 +137,7 @@ export component Choice inherits Rectangle {
     in property <string> shape;
     in property <image> icon;
     in property <bool> has-icon;
-    in property <bool> icon-plate;
+    in property <float> icon-extra;
     in property <bool> icon-slot;
     in property <string> key;
     in property <bool> checked;
@@ -168,15 +168,7 @@ export component Choice inherits Rectangle {
     accessible-checked: root.checkable && root.checked;
     accessible-action-default => { root.clicked(); }
     if checkable && checked: Glyph { x: 11px; side: 17px; commands: "M4.5 10.5l3.5 3.5 7.5-8"; }
-    if has-icon && icon-plate: Rectangle {
-        x: (root.checkable ? 40px : 12px) - 3px;
-        y: (parent.height - self.height) / 2;
-        width: root.icon-side + 6px;
-        height: root.icon-side + 6px;
-        border-radius: 5px;
-        background: Look.dark ? Look.ink.mix(Look.menu, 0.72) : Look.ink.mix(Look.menu, 0.65);
-    }
-    if has-icon: Image { x: root.checkable ? 40px : 12px; width: root.icon-side; height: root.icon-side; source: root.icon; image-fit: fill; opacity: root.enabled ? 1 : 0.45; }
+    if has-icon: Image { x: (root.checkable ? 40px : 12px) - root.icon-extra * 0.5px; width: root.icon-side + root.icon-extra * 1px; height: root.icon-side + root.icon-extra * 1px; source: root.icon; image-fit: fill; opacity: root.enabled ? 1 : 0.45; }
     if !has-icon && shape != "": Glyph { x: root.checkable ? 40px : 12px; side: 18px; stroke: root.shade; commands: root.shape; }
     Text { x: root.lead; width: max(0px, parent.width - root.lead - root.right-reserve); text: root.text; color: root.shade; overflow: elide; }
     if root.key != "": Text { x: parent.width - self.width - 12px; text: root.key; color: root.enabled ? Look.muted : root.shade; font-size: Look.small; }
@@ -193,14 +185,14 @@ export component Choice inherits Rectangle {
         height: 24px;
         visible: root.show-pin;
         border-radius: 8px;
-        background: root.pinned ? Look.selected : pin-touch.has-hover ? Look.nav : transparent;
+        background: pin-touch.has-hover ? Look.nav : transparent;
         animate background { duration: Look.quick; }
         accessible-role: button;
         accessible-label: root.pinned ? Say.t("Move to More options (P)", "Mover a Más opciones (P)") : Say.t("Pin to main menu (P)", "Fijar en el menú principal (P)");
         accessible-action-default => { Tip.hide(); root.toggle-pin(); }
         Glyph {
             side: 14px;
-            stroke: Look.ink;
+            stroke: root.pinned ? Look.accent : Look.ink;
             commands: root.pinned ? Shape.unpin : Shape.pin;
         }
         pin-touch := TouchArea {

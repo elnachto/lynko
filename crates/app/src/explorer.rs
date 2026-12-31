@@ -146,6 +146,13 @@ enum ExtractDialogState {
     },
 }
 
+struct CachedMenuIcon {
+    image: Image,
+    outlined: bool,
+}
+
+type ShellIconCacheKey = (u64, u32, u32, [u8; 3], [u8; 3], [u8; 3], bool);
+
 struct PendingMenuOpen {
     turn: u64,
     x: f32,
@@ -210,6 +217,7 @@ struct Explorer {
     shell_turn: Cell<u64>,
     shell_raw_items: RefCell<Vec<system::ShellItem>>,
     shell_sub_cache: RefCell<HashMap<u32, Vec<ShellEntry>>>,
+    shell_icon_cache: RefCell<HashMap<ShellIconCacheKey, CachedMenuIcon>>,
     preload_gen: Cell<u64>,
     preload_timer: slint::Timer,
     preload_expire: slint::Timer,
@@ -310,33 +318,226 @@ fn relative_luminance(r: f32, g: f32, b: f32) -> f32 {
     0.2126 * srgb_to_linear(r) + 0.7152 * srgb_to_linear(g) + 0.0722 * srgb_to_linear(b)
 }
 
-fn needs_icon_plate(picture: &Picture, menu_bg: Color) -> bool {
+const ICON_OPAQUE_ALPHA: u8 = 24;
+const ICON_EDGE_CONTRAST_MIN: f32 = 2.0;
+const ICON_EDGE_COLOR_SAT_MIN: f32 = 0.30;
+const ICON_EDGE_COLOR_CR_MIN: f32 = 1.4;
+const ICON_UNIFORM_SHARE_MIN: f32 = 0.90;
+const ICON_MAX_SATURATION: f32 = 0.18;
+const ICON_LIGHT_LUM_MIN: f32 = 0.72;
+const ICON_DARK_LUM_MAX: f32 = 0.12;
+const ICON_CONTENT_CONTRAST_MIN: f32 = 2.5;
+const ICON_OUTLINE_ALPHA_LIGHT: f32 = 0.55;
+const ICON_OUTLINE_ALPHA_DARK: f32 = 0.65;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IconTreatment {
+    Untouched,
+    Tinted,
+    Outlined,
+}
+
+fn color_rgb(color: Color) -> [u8; 3] {
+    [color.red(), color.green(), color.blue()]
+}
+
+fn hash_picture(picture: &Picture) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in &picture.rgba {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn analyze_menu_icon(picture: &Picture, menu_bg: Color, dark: bool) -> IconTreatment {
+    let w = picture.width as usize;
+    let h = picture.height as usize;
     let bg_l = relative_luminance(
         menu_bg.red() as f32 / 255.0,
         menu_bg.green() as f32 / 255.0,
         menu_bg.blue() as f32 / 255.0,
     );
-    let mut weighted_cr = 0.0f32;
+    let mut edge_cr_sum = 0.0f32;
+    let mut edge_sat_sum = 0.0f32;
+    let mut edge_w = 0.0f32;
+    let mut light_w = 0.0f32;
+    let mut dark_w = 0.0f32;
+    let mut sat_sum = 0.0f32;
     let mut total_w = 0.0f32;
-    for px in picture.rgba.chunks_exact(4) {
-        let a = px[3];
-        if a < 24 {
-            continue;
+    let mut crs: Vec<f32> = Vec::new();
+    let alpha_at = |x: usize, y: usize| -> u8 {
+        picture.rgba.get((y * w + x) * 4 + 3).copied().unwrap_or(0)
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) * 4;
+            let Some(px) = picture.rgba.get(idx..idx + 4) else { continue };
+            let a = px[3];
+            if a < ICON_OPAQUE_ALPHA {
+                continue;
+            }
+            let af = a as f32;
+            let wt = af / 255.0;
+            let ur = (px[0] as f32 / af).min(1.0);
+            let ug = (px[1] as f32 / af).min(1.0);
+            let ub = (px[2] as f32 / af).min(1.0);
+            let lum = relative_luminance(ur, ug, ub);
+            let max_c = ur.max(ug).max(ub);
+            let min_c = ur.min(ug).min(ub);
+            let sat = if max_c > 0.001 { (max_c - min_c) / max_c } else { 0.0 };
+            let cr = (lum.max(bg_l) + 0.05) / (lum.min(bg_l) + 0.05);
+            total_w += wt;
+            sat_sum += sat * wt;
+            if lum >= ICON_LIGHT_LUM_MIN && sat <= ICON_MAX_SATURATION {
+                light_w += wt;
+            }
+            if lum <= ICON_DARK_LUM_MAX && sat <= ICON_MAX_SATURATION {
+                dark_w += wt;
+            }
+            crs.push(cr);
+            let is_edge = x == 0
+                || y == 0
+                || x + 1 == w
+                || y + 1 == h
+                || alpha_at(x - 1, y) < ICON_OPAQUE_ALPHA
+                || alpha_at(x + 1, y) < ICON_OPAQUE_ALPHA
+                || alpha_at(x, y - 1) < ICON_OPAQUE_ALPHA
+                || alpha_at(x, y + 1) < ICON_OPAQUE_ALPHA;
+            if is_edge {
+                edge_cr_sum += cr * wt;
+                edge_sat_sum += sat * wt;
+                edge_w += wt;
+            }
         }
-        let af = a as f32;
-        let ur = (px[0] as f32 / af).min(1.0);
-        let ug = (px[1] as f32 / af).min(1.0);
-        let ub = (px[2] as f32 / af).min(1.0);
-        let px_l = relative_luminance(ur, ug, ub);
-        let cr = (px_l.max(bg_l) + 0.05) / (px_l.min(bg_l) + 0.05);
-        let w = af / 255.0;
-        weighted_cr += cr * w;
-        total_w += w;
     }
     if total_w <= 0.0 {
-        return false;
+        return IconTreatment::Untouched;
     }
-    (weighted_cr / total_w) < 2.2
+    crs.sort_by(|a, b| a.total_cmp(b));
+    let p90_idx = ((crs.len() - 1) as f32 * 0.9).floor() as usize;
+    let content_contrast = crs[p90_idx];
+    let edge_contrast = if edge_w > 0.0 { edge_cr_sum / edge_w } else { 1.0 };
+    let edge_saturation = if edge_w > 0.0 { edge_sat_sum / edge_w } else { 0.0 };
+    let light_share = light_w / total_w;
+    let dark_share = dark_w / total_w;
+    let saturation = sat_sum / total_w;
+    let edge_clear = edge_contrast >= ICON_EDGE_CONTRAST_MIN
+        || (edge_saturation >= ICON_EDGE_COLOR_SAT_MIN && edge_contrast >= ICON_EDGE_COLOR_CR_MIN);
+    let uniform_share = if dark { dark_share } else { light_share };
+    if edge_clear {
+        IconTreatment::Untouched
+    } else if uniform_share >= ICON_UNIFORM_SHARE_MIN && saturation <= ICON_MAX_SATURATION {
+        IconTreatment::Tinted
+    } else if content_contrast >= ICON_CONTENT_CONTRAST_MIN {
+        IconTreatment::Outlined
+    } else {
+        IconTreatment::Tinted
+    }
+}
+
+fn tint_menu_icon(picture: &Picture, ink: Color) -> Picture {
+    let mut rgba = vec![0u8; picture.rgba.len()];
+    let tr = ink.red() as f32;
+    let tg = ink.green() as f32;
+    let tb = ink.blue() as f32;
+    for (src, dst) in picture.rgba.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+        let a = src[3];
+        if a == 0 {
+            continue;
+        }
+        let af = a as f32 / 255.0;
+        dst[0] = (tr * af).round().clamp(0.0, a as f32) as u8;
+        dst[1] = (tg * af).round().clamp(0.0, a as f32) as u8;
+        dst[2] = (tb * af).round().clamp(0.0, a as f32) as u8;
+        dst[3] = a;
+    }
+    Picture {
+        width: picture.width,
+        height: picture.height,
+        rgba,
+    }
+}
+
+fn outline_menu_icon(picture: &Picture, border: Color, alpha_scale: f32) -> Picture {
+    let sw = picture.width as usize;
+    let sh = picture.height as usize;
+    let dw = sw + 2;
+    let dh = sh + 2;
+    let mut rgba = vec![0u8; dw * dh * 4];
+    let src_at = |ix: isize, iy: isize| -> [u8; 4] {
+        if ix < 0 || iy < 0 || ix >= sw as isize || iy >= sh as isize {
+            return [0, 0, 0, 0];
+        }
+        let o = (iy as usize * sw + ix as usize) * 4;
+        [
+            picture.rgba[o],
+            picture.rgba[o + 1],
+            picture.rgba[o + 2],
+            picture.rgba[o + 3],
+        ]
+    };
+    let br = border.red() as f32;
+    let bg = border.green() as f32;
+    let bb = border.blue() as f32;
+    for dy in 0..dh {
+        let iy = dy as isize - 1;
+        for dx in 0..dw {
+            let ix = dx as isize - 1;
+            let src = src_at(ix, iy);
+            let sa = src[3] as f32 / 255.0;
+            let mut nb = 0.0f32;
+            for (ox, oy, weight) in [
+                (-1, 0, 1.0f32),
+                (1, 0, 1.0),
+                (0, -1, 1.0),
+                (0, 1, 1.0),
+                (-1, -1, 0.5),
+                (1, -1, 0.5),
+                (-1, 1, 0.5),
+                (1, 1, 0.5),
+            ] {
+                let na = src_at(ix + ox, iy + oy)[3] as f32 / 255.0;
+                nb = nb.max(na * weight);
+            }
+            let oa = (nb * alpha_scale).clamp(0.0, 1.0);
+            let inv_sa = 1.0 - sa;
+            let out_a = (sa + oa * inv_sa).clamp(0.0, 1.0);
+            let out_r = (src[0] as f32 + br * oa * inv_sa).round().clamp(0.0, 255.0) as u8;
+            let out_g = (src[1] as f32 + bg * oa * inv_sa).round().clamp(0.0, 255.0) as u8;
+            let out_b = (src[2] as f32 + bb * oa * inv_sa).round().clamp(0.0, 255.0) as u8;
+            let out_a_u8 = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            let dst = (dy * dw + dx) * 4;
+            rgba[dst] = out_r.min(out_a_u8);
+            rgba[dst + 1] = out_g.min(out_a_u8);
+            rgba[dst + 2] = out_b.min(out_a_u8);
+            rgba[dst + 3] = out_a_u8;
+        }
+    }
+    Picture {
+        width: dw as u32,
+        height: dh as u32,
+        rgba,
+    }
+}
+
+fn process_menu_icon(
+    picture: &Picture,
+    menu_bg: Color,
+    ink: Color,
+    border: Color,
+    dark: bool,
+) -> (Picture, IconTreatment) {
+    let treatment = analyze_menu_icon(picture, menu_bg, dark);
+    let out = match treatment {
+        IconTreatment::Untouched => picture.clone(),
+        IconTreatment::Tinted => tint_menu_icon(picture, ink),
+        IconTreatment::Outlined => {
+            let alpha = if dark { ICON_OUTLINE_ALPHA_DARK } else { ICON_OUTLINE_ALPHA_LIGHT };
+            outline_menu_icon(picture, border, alpha)
+        }
+    };
+    (out, treatment)
 }
 
 fn partition_shell_items(
@@ -1791,10 +1992,45 @@ impl Explorer {
         }
     }
 
-    fn shell_entry(item: &system::ShellItem, pinned: bool, menu_bg: Color) -> ShellEntry {
-        let (has_icon, icon, icon_plate) = match &item.icon {
-            Some(picture) => (true, to_image(picture.clone()), needs_icon_plate(picture, menu_bg)),
-            None => (false, Image::default(), false),
+    fn menu_icon_cached(&self, picture: &Picture, window: &AppWindow) -> (Image, f32) {
+        let look = window.global::<Look>();
+        let menu_bg = look.get_menu();
+        let ink = look.get_ink();
+        let border = look.get_muted();
+        let dark = look.get_dark();
+        let dpi = window.window().scale_factor().max(1.0);
+        let key: ShellIconCacheKey = (
+            hash_picture(picture),
+            picture.width,
+            picture.height,
+            color_rgb(menu_bg),
+            color_rgb(ink),
+            color_rgb(border),
+            dark,
+        );
+        if let Some(hit) = self.shell_icon_cache.borrow().get(&key) {
+            let extra = if hit.outlined { 2.0 / dpi } else { 0.0 };
+            return (hit.image.clone(), extra);
+        }
+        let (processed, treatment) = process_menu_icon(picture, menu_bg, ink, border, dark);
+        let outlined = treatment == IconTreatment::Outlined;
+        let image = to_image(processed);
+        let mut cache = self.shell_icon_cache.borrow_mut();
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(key, CachedMenuIcon { image: image.clone(), outlined });
+        let extra = if outlined { 2.0 / dpi } else { 0.0 };
+        (image, extra)
+    }
+
+    fn shell_entry(&self, item: &system::ShellItem, pinned: bool, window: &AppWindow) -> ShellEntry {
+        let (has_icon, icon, icon_extra) = match &item.icon {
+            Some(picture) => {
+                let (img, extra) = self.menu_icon_cached(picture, window);
+                (true, img, extra)
+            }
+            None => (false, Image::default(), 0.0),
         };
         ShellEntry {
             id: item.id as i32,
@@ -1802,7 +2038,7 @@ impl Explorer {
             text: item.text.as_str().into(),
             icon,
             has_icon,
-            icon_plate,
+            icon_extra,
             builtin_shape: item.builtin_shape.as_str().into(),
             enabled: item.enabled,
             submenu: item.submenu,
@@ -1812,23 +2048,22 @@ impl Explorer {
         }
     }
 
-    fn shell_entries(items: &[system::ShellItem], menu_bg: Color) -> Vec<ShellEntry> {
-        items.iter().map(|item| Self::shell_entry(item, false, menu_bg)).collect()
+    fn shell_entries(&self, items: &[system::ShellItem], window: &AppWindow) -> Vec<ShellEntry> {
+        items.iter().map(|item| self.shell_entry(item, false, window)).collect()
     }
 
     fn apply_shell_items(&self) {
         let Some(window) = self.window.upgrade() else { return };
-        let menu_bg = window.global::<Look>().get_menu();
         let items = self.shell_raw_items.borrow();
         let pins = &self.settings.borrow().menu_pins;
         let (main_idx, more_idx) = partition_shell_items(&items, pins);
         let main_entries: Vec<ShellEntry> = main_idx
             .into_iter()
-            .map(|i| Self::shell_entry(&items[i], true, menu_bg))
+            .map(|i| self.shell_entry(&items[i], true, &window))
             .collect();
         let more_entries: Vec<ShellEntry> = more_idx
             .into_iter()
-            .map(|i| Self::shell_entry(&items[i], false, menu_bg))
+            .map(|i| self.shell_entry(&items[i], false, &window))
             .collect();
         window.set_shell_items(model(main_entries));
         window.set_more_items(model(more_entries));
@@ -1895,7 +2130,7 @@ impl Explorer {
                     return;
                 }
                 let Some(window) = self.window.upgrade() else { return };
-                let entries = Self::shell_entries(&items, window.global::<Look>().get_menu());
+                let entries = self.shell_entries(&items, &window);
                 self.shell_sub_cache.borrow_mut().insert(index, entries.clone());
                 if window.get_menu() == 3 && window.get_shell_sub_index() == index as i32 {
                     window.set_shell_sub_items(model(entries));
@@ -4059,6 +4294,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         shell_turn: Cell::new(0),
         shell_raw_items: RefCell::default(),
         shell_sub_cache: RefCell::default(),
+        shell_icon_cache: RefCell::default(),
         preload_gen: Cell::new(0),
         preload_timer: slint::Timer::default(),
         preload_expire: slint::Timer::default(),
@@ -4502,20 +4738,56 @@ mod tests {
     }
 
     #[test]
-    fn contrast_plate_triggers_only_for_low_contrast_icons() {
+    fn menu_icon_contrast_rules_handle_untouched_tinted_and_outlined() {
         let solid = |r: u8, g: u8, b: u8| Picture {
-            width: 4,
-            height: 4,
-            rgba: [r, g, b, 255].repeat(16),
+            width: 8,
+            height: 8,
+            rgba: [r, g, b, 255].repeat(64),
+        };
+        let framed = |edge: [u8; 3], inner: [u8; 3]| {
+            let mut rgba = vec![0u8; 8 * 8 * 4];
+            for y in 0..8 {
+                for x in 0..8 {
+                    let c = if (2..6).contains(&x) && (2..6).contains(&y) { inner } else { edge };
+                    let o = (y * 8 + x) * 4;
+                    rgba[o] = c[0];
+                    rgba[o + 1] = c[1];
+                    rgba[o + 2] = c[2];
+                    rgba[o + 3] = 255;
+                }
+            }
+            Picture { width: 8, height: 8, rgba }
         };
         let white_bg = Color::from_rgb_u8(255, 255, 255);
-        let dark_bg = Color::from_rgb_u8(42, 54, 48);
-        assert!(needs_icon_plate(&solid(245, 245, 245), white_bg));
-        assert!(!needs_icon_plate(&solid(20, 20, 20), white_bg));
-        assert!(needs_icon_plate(&solid(20, 20, 20), dark_bg));
-        assert!(!needs_icon_plate(&solid(245, 245, 245), dark_bg));
-        assert!(!needs_icon_plate(&solid(30, 120, 220), white_bg));
-        assert!(!needs_icon_plate(&solid(30, 120, 220), dark_bg));
+        let dark_bg = Color::from_rgb_u8(46, 56, 52);
+        let dark_ink = Color::from_rgb_u8(34, 54, 47);
+        let border = Color::from_rgb_u8(120, 140, 132);
+
+        assert_eq!(analyze_menu_icon(&solid(250, 250, 250), white_bg, false), IconTreatment::Tinted);
+        assert_eq!(analyze_menu_icon(&solid(250, 250, 250), dark_bg, true), IconTreatment::Untouched);
+        assert_eq!(analyze_menu_icon(&solid(10, 10, 10), white_bg, false), IconTreatment::Untouched);
+        assert_eq!(analyze_menu_icon(&solid(10, 10, 10), dark_bg, true), IconTreatment::Tinted);
+        assert_eq!(analyze_menu_icon(&solid(240, 80, 50), white_bg, false), IconTreatment::Untouched);
+        assert_eq!(analyze_menu_icon(&solid(30, 120, 220), dark_bg, true), IconTreatment::Untouched);
+
+        let light_badge = framed([250, 250, 250], [20, 20, 20]);
+        assert_eq!(analyze_menu_icon(&light_badge, white_bg, false), IconTreatment::Outlined);
+        assert_eq!(analyze_menu_icon(&light_badge, dark_bg, true), IconTreatment::Untouched);
+
+        let dark_badge = framed([24, 24, 24], [240, 240, 240]);
+        assert_eq!(analyze_menu_icon(&dark_badge, white_bg, false), IconTreatment::Untouched);
+        assert_eq!(analyze_menu_icon(&dark_badge, dark_bg, true), IconTreatment::Outlined);
+
+        let (tinted, _) = process_menu_icon(&solid(255, 255, 255), white_bg, dark_ink, border, false);
+        assert_eq!(tinted.width, 8);
+        assert_eq!(&tinted.rgba[0..4], &[34, 54, 47, 255]);
+
+        let (outlined, _) = process_menu_icon(&light_badge, white_bg, dark_ink, border, false);
+        assert_eq!(outlined.width, 10);
+        assert_eq!(outlined.height, 10);
+        assert!(outlined.rgba[4 + 3] > 0);
+        let center_o = (4 * 10 + 4) * 4;
+        assert_eq!(&outlined.rgba[center_o..center_o + 4], &[20, 20, 20, 255]);
     }
 
     #[test]

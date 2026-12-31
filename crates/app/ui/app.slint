@@ -21,7 +21,7 @@ export struct Shortcut { name: string, keys: [string] }
 export struct ToneInfo { name: string, tone: color }
 export struct ThemeInfo { name: string, icon: image }
 export struct AppEntry { name: string, icon: image, has-icon: bool }
-export struct ShellEntry { id: int, index: int, text: string, icon: image, has-icon: bool, icon-plate: bool, builtin-shape: string, enabled: bool, submenu: bool, separator: bool, pin-id: string, pinned: bool }
+export struct ShellEntry { id: int, index: int, text: string, icon: image, has-icon: bool, icon-extra: float, builtin-shape: string, enabled: bool, submenu: bool, separator: bool, pin-id: string, pinned: bool }
 
 export component AppWindow inherits Window {
     in property <[TabInfo]> tabs;
@@ -1534,7 +1534,7 @@ export component AppWindow inherits Window {
                                 text: entry.text;
                                 icon: entry.icon;
                                 has-icon: entry.has-icon;
-                                icon-plate: entry.icon-plate;
+                                icon-extra: entry.icon-extra;
                                 icon-slot: true;
                                 shape: entry.has-icon ? "" : Shape.builtin(entry.builtin-shape);
                                 enabled: entry.enabled;
@@ -1618,7 +1618,7 @@ export component AppWindow inherits Window {
                                     text: entry.text;
                                     icon: entry.icon;
                                     has-icon: entry.has-icon;
-                                    icon-plate: entry.icon-plate;
+                                    icon-extra: entry.icon-extra;
                                     icon-slot: true;
                                     shape: entry.has-icon ? "" : Shape.builtin(entry.builtin-shape);
                                     enabled: entry.enabled;
@@ -1842,7 +1842,7 @@ export component AppWindow inherits Window {
                             text: entry.text;
                             icon: entry.icon;
                             has-icon: entry.has-icon;
-                            icon-plate: entry.icon-plate;
+                            icon-extra: entry.icon-extra;
                             icon-slot: true;
                             shape: entry.has-icon ? "" : Shape.builtin(entry.builtin-shape);
                             enabled: entry.enabled;
@@ -1928,7 +1928,7 @@ export component AppWindow inherits Window {
                             text: entry.text;
                             icon: entry.icon;
                             has-icon: entry.has-icon;
-                            icon-plate: entry.icon-plate;
+                            icon-extra: entry.icon-extra;
                             icon-slot: true;
                             shape: entry.has-icon ? "" : Shape.builtin(entry.builtin-shape);
                             enabled: entry.enabled;
