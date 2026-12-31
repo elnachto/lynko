@@ -36,9 +36,19 @@ fn frame(attributes: WindowAttributes) -> WindowAttributes {
 
 fn main() -> Result<(), slint::PlatformError> {
     let mut words = std::env::args().skip(1);
-    if let (Some("--engine"), Some(line)) = (words.next().as_deref(), words.next()) {
-        let _ = engine::run(&line);
-        return Ok(());
+    match (words.next().as_deref(), words.next()) {
+        (Some("--engine"), Some(line)) => {
+            let _ = engine::run(&line);
+            return Ok(());
+        }
+        (Some("--menu"), None) => {
+            let _ = system::run_menu();
+            return Ok(());
+        }
+        (Some("--menu"), Some(_)) => {
+            return Ok(());
+        }
+        _ => {}
     }
     system::start_host();
     guard::start();

@@ -3,11 +3,13 @@ mod drag;
 #[cfg(windows)]
 mod files;
 #[cfg(windows)]
+mod menu;
+#[cfg(windows)]
 mod pipe;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use {drag::*, files::*, pipe::*, windows::*};
+pub use {drag::*, files::*, menu::*, pipe::*, windows::*};
 
 #[cfg(not(windows))]
 mod other;
@@ -35,6 +37,16 @@ pub struct OpenWithApp {
     pub id: String,
     pub name: String,
     pub icon: Option<Picture>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MenuOutcome {
+    Closed,
+    Invoked,
+    Busy,
+    Elevated,
+    Crashed,
+    Hung,
 }
 
 #[derive(Clone, Debug, PartialEq)]

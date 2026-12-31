@@ -204,6 +204,7 @@ export component AppWindow inherits Window {
     callback choose-app;
     callback compress;
     callback cancel-zip;
+    callback more-options(float, float);
 
     property <length> cell-width: view == 0 ? 196px : view == 1 ? 148px : view == 2 ? 112px * Look.scale : 236px * Look.scale;
     property <length> cell-height: view < 3 ? icon-side + 24px + 34px * Look.scale : view == 3 ? 32px * Look.scale : Look.row;
@@ -1444,6 +1445,7 @@ export component AppWindow inherits Window {
                         Choice { text: Say.t("Open in Terminal", "Abrir en Terminal"); shape: Shape.terminal; hovered => { root.open-with-shown = false; } clicked => { root.close-menu(); root.terminal(); } }
                         Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
                         Choice { text: Say.t("Properties", "Propiedades"); shape: Shape.info; key: "Alt+Enter"; hovered => { root.open-with-shown = false; } clicked => { root.close-menu(); root.properties(); } }
+                        Choice { text: Say.t("More Windows options", "Más opciones de Windows"); shape: Shape.more; hovered => { root.open-with-shown = false; } clicked => { root.close-menu(); root.more-options(main-menu.x / 1px, main-menu.y / 1px); } }
                     }
                     if root.menu == 3 && root.selected < 0: VerticalLayout {
                         Choice { text: Say.t("New folder", "Nueva carpeta"); shape: Shape.new-folder; key: Say.t("Ctrl+Shift+N", "Ctrl+Mayús+N"); enabled: root.plain-folder; first: true; by-key: root.menu-by-key; clicked => { root.close-menu(); root.new-folder(); } }
@@ -1455,6 +1457,7 @@ export component AppWindow inherits Window {
                         Choice { text: Say.t("Copy path", "Copiar ruta"); shape: Shape.link; key: Say.t("Ctrl+Shift+C", "Ctrl+Mayús+C"); enabled: root.plain-folder; clicked => { root.close-menu(); root.copy-path(); } }
                         Choice { text: Say.t("Open in Terminal", "Abrir en Terminal"); shape: Shape.terminal; enabled: root.plain-folder; clicked => { root.close-menu(); root.terminal(); } }
                         Choice { text: Say.t("Properties", "Propiedades"); shape: Shape.info; key: "Alt+Enter"; enabled: root.plain-folder; clicked => { root.close-menu(); root.properties(); } }
+                        Choice { text: Say.t("More Windows options", "Más opciones de Windows"); shape: Shape.more; enabled: root.plain-folder; clicked => { root.close-menu(); root.more-options(main-menu.x / 1px, main-menu.y / 1px); } }
                     }
                     if root.menu == 5: VerticalLayout {
                         Choice { text: Say.t("Restore", "Restaurar"); shape: Shape.undo; enabled: root.can-restore; first: true; by-key: root.menu-by-key; clicked => { root.close-menu(); root.restore(); } }

@@ -736,6 +736,84 @@ impl Explorer {
         }
     }
 
+    fn screen_point(&self, x: f32, y: f32) -> (i32, i32) {
+        let scale = self.window.upgrade().map_or(1.0, |window| window.window().scale_factor());
+        let origin = Cell::new((0i32, 0i32));
+        self.native(|window| {
+            if let Ok(position) = window.inner_position() {
+                origin.set((position.x, position.y));
+            }
+        });
+        let (ox, oy) = origin.get();
+        (ox + (x * scale).round() as i32, oy + (y * scale).round() as i32)
+    }
+
+    fn more_options(&self, x: f32, y: f32) {
+        if self.mode() == 1 {
+            return;
+        }
+        if system::is_elevated() {
+            return self.tell(self.say(
+                "More Windows options is disabled while running as administrator",
+                "Más opciones de Windows no se abre con permisos de administrador",
+            ));
+        }
+        let paths: Vec<String> = self
+            .items
+            .marked_entries()
+            .into_iter()
+            .filter(|entry| entry.state == State::Here && !virtual_place(&entry.path))
+            .map(|entry| entry.path)
+            .collect();
+        let location = self.location();
+        let folder = if paths.is_empty() {
+            if virtual_place(&location) {
+                return;
+            }
+            location
+        } else if !virtual_place(&location) {
+            location
+        } else {
+            paths
+                .first()
+                .and_then(|path| folder::outer(path))
+                .unwrap_or_default()
+        };
+        let (sx, sy) = self.screen_point(x, y);
+        let extended = system::shift_held();
+        system::show_shell_menu(&paths, &folder, sx, sy, extended, |outcome| {
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| explorer.shell_menu_done(outcome));
+            });
+        });
+    }
+
+    fn shell_menu_done(&self, outcome: system::MenuOutcome) {
+        match outcome {
+            system::MenuOutcome::Closed | system::MenuOutcome::Busy => {}
+            system::MenuOutcome::Invoked => {
+                self.refresh_on_focus.set(true);
+                if self.mode() == 0 {
+                    self.folder_changed();
+                } else {
+                    self.load(0.0, 0.0, false);
+                }
+            }
+            system::MenuOutcome::Elevated => self.tell(self.say(
+                "More Windows options is disabled while running as administrator",
+                "Más opciones de Windows no se abre con permisos de administrador",
+            )),
+            system::MenuOutcome::Crashed => self.tell(self.say(
+                "The Windows menu closed unexpectedly",
+                "El menú de Windows se cerró de forma inesperada",
+            )),
+            system::MenuOutcome::Hung => self.tell(self.say(
+                "The Windows menu stopped responding and was closed",
+                "El menú de Windows dejó de responder y se cerró",
+            )),
+        }
+    }
+
     fn zip_done(&self, dest: String, outcome: ZipOutcome) {
         self.zip_cancel.borrow_mut().take();
         if let Some(window) = self.window.upgrade() {
@@ -2914,6 +2992,7 @@ fn connect(window: &AppWindow) {
     window.on_choose_app(|| with(|e| e.choose_app()));
     window.on_compress(|| with(|e| e.compress()));
     window.on_cancel_zip(|| with(|e| e.cancel_zip()));
+    window.on_more_options(|x, y| with(|e| e.more_options(x, y)));
     window.on_set_view(|i| {
         with(|e| {
             if e.mode() != 0 {

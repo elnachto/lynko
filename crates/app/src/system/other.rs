@@ -1,4 +1,4 @@
-use super::{Drive, OpenWithApp, Picture, ShortcutTarget, Visit};
+use super::{Drive, MenuOutcome, OpenWithApp, Picture, ShortcutTarget, Visit};
 use crate::engine::{Reader, Writer};
 use crate::work::{free_name, join, name_of, Binned, Change, Job, Outcome};
 use std::fs::Metadata;
@@ -84,6 +84,29 @@ pub fn open_with_apps(_extension: &str, _size: u32) -> Vec<OpenWithApp> {
 pub fn open_with(_paths: &[String], _extension: &str, _app_id: &str) {}
 
 pub fn choose_app(_path: &str, _owner: isize) {}
+
+pub fn is_elevated() -> bool {
+    false
+}
+
+pub fn shift_held() -> bool {
+    false
+}
+
+pub fn show_shell_menu(
+    _paths: &[String],
+    _folder: &str,
+    _x: i32,
+    _y: i32,
+    _extended: bool,
+    done: impl FnOnce(MenuOutcome) + Send + 'static,
+) {
+    done(MenuOutcome::Closed);
+}
+
+pub fn run_menu() -> std::io::Result<()> {
+    Ok(())
+}
 
 pub fn double_click() -> i64 {
     500
