@@ -6,6 +6,7 @@ use crate::archive::{self, ArchiveFormat, CompressLevel, JobControl, ZipOutcome,
 use crate::engine::{Ask, Engine};
 use crate::extract::{self, ConflictChoice, ExtractMode, ExtractOutcome, ExtractProgress};
 use crate::folder::{self, Entry, Sort, State};
+use crate::games::{self, GameCache, GameEntry, GamesWatcher};
 use crate::guard;
 use crate::layout::{self, Group};
 use crate::names::{Name, Names};
@@ -318,6 +319,10 @@ struct Explorer {
     links: RefCell<HashMap<(String, i64), Option<system::ShortcutTarget>>>,
     waiting_links: RefCell<HashSet<(String, i64)>>,
     folder_sizes: RefCell<folder::FolderSizes>,
+    games: RefCell<Vec<GameEntry>>,
+    games_watcher: RefCell<Option<GamesWatcher>>,
+    games_size_stop: RefCell<Arc<AtomicBool>>,
+    games_turn: Cell<u64>,
     space_opened: Cell<bool>,
     size_stop: RefCell<Arc<AtomicBool>>,
     measuring: Cell<bool>,
@@ -3958,6 +3963,92 @@ impl Explorer {
         }
     }
 
+    fn refresh_games(&self) {
+        let turn = self.games_turn.get().wrapping_add(1);
+        self.games_turn.set(turn);
+        let previous = self.games.borrow().clone();
+        std::thread::spawn(move || {
+            let found = games::discover(&previous);
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| explorer.games_ready(turn, found));
+            });
+        });
+    }
+
+    fn games_ready(&self, turn: u64, found: games::DiscoveryResult) {
+        if turn != self.games_turn.get() {
+            return;
+        }
+        let changed = *self.games.borrow() != found.games;
+        *self.games.borrow_mut() = found.games.clone();
+        if changed {
+            let snapshot = GameCache { games: found.games };
+            std::thread::spawn(move || snapshot.save());
+        }
+        let watcher = GamesWatcher::start(&found.watch_dirs, || {
+            let _ = slint::invoke_from_event_loop(|| {
+                current(|explorer| explorer.refresh_games());
+            });
+        });
+        *self.games_watcher.borrow_mut() = Some(watcher);
+        self.start_game_sizes(turn);
+    }
+
+    fn start_game_sizes(&self, turn: u64) {
+        self.games_size_stop.borrow().store(true, Ordering::Relaxed);
+        let stop = Arc::new(AtomicBool::new(false));
+        *self.games_size_stop.borrow_mut() = Arc::clone(&stop);
+        let pending: Vec<(String, String)> = self
+            .games
+            .borrow()
+            .iter()
+            .filter(|g| g.available && g.size.is_none())
+            .map(|g| (g.id.clone(), g.install_path.clone()))
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        std::thread::spawn(move || {
+            for (id, path) in pending {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(bytes) = games::measure_folder_size(std::path::Path::new(&path), &stop) {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        current(|explorer| explorer.game_size_ready(turn, &id, bytes));
+                    });
+                }
+            }
+        });
+    }
+
+    fn game_size_ready(&self, turn: u64, id: &str, bytes: u64) {
+        if turn != self.games_turn.get() {
+            return;
+        }
+        let mut updated = false;
+        {
+            let mut list = self.games.borrow_mut();
+            if let Some(entry) = list.iter_mut().find(|g| g.id == id) {
+                if entry.size != Some(bytes) {
+                    entry.size = Some(bytes);
+                    updated = true;
+                }
+            }
+        }
+        if updated {
+            let snapshot = GameCache {
+                games: self.games.borrow().clone(),
+            };
+            std::thread::spawn(move || snapshot.save());
+        }
+    }
+
+    fn stop_games_work(&self) {
+        self.games_size_stop.borrow().store(true, Ordering::Relaxed);
+        self.games_watcher.borrow_mut().take();
+    }
+
     fn sidebar(&self) -> Vec<String> {
         let mut paths = vec![HOME.to_string()];
         paths.extend(self.known.iter().map(|known| known.path.clone()));
@@ -6282,6 +6373,10 @@ pub fn run() -> Result<(), slint::PlatformError> {
         links: RefCell::default(),
         waiting_links: RefCell::default(),
         folder_sizes: RefCell::default(),
+        games: RefCell::new(GameCache::load().games),
+        games_watcher: RefCell::default(),
+        games_size_stop: RefCell::new(Arc::new(AtomicBool::new(false))),
+        games_turn: Cell::new(0),
         space_opened: Cell::new(false),
         size_stop: RefCell::new(Arc::new(AtomicBool::new(false))),
         measuring: Cell::new(false),
@@ -6380,9 +6475,11 @@ pub fn run() -> Result<(), slint::PlatformError> {
     explorer.show_clipboard();
     explorer.show_look();
     explorer.load(0.0, 0.0, true);
+    explorer.refresh_games();
     window.show()?;
     watch(&window);
     let result = slint::run_event_loop();
+    explorer.stop_games_work();
     explorer.close_extract_dialog();
     explorer.close_all_compress_jobs();
     explorer.close_compress_options();

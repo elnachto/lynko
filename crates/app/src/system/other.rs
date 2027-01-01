@@ -183,6 +183,40 @@ pub fn bring_to_front(_hwnd: isize) {}
 
 pub fn set_taskbar_progress(_hwnd: isize, _state: super::TaskbarState, _done: u64, _total: u64) {}
 
+pub fn program_data_dir() -> Option<std::path::PathBuf> {
+    None
+}
+
+pub fn reg_read_string(_hive: super::RegHive, _subkey: &str, _value: &str) -> Option<String> {
+    None
+}
+
+pub fn reg_list_subkeys(_hive: super::RegHive, _subkey: &str) -> Vec<String> {
+    Vec::new()
+}
+
+pub fn uninstall_entries() -> Vec<super::RegistryApp> {
+    Vec::new()
+}
+
+pub fn volume_available(path: &str) -> bool {
+    std::path::Path::new(path).exists()
+}
+
+pub fn resolve_package_family_name(_identity_name: &str) -> Option<String> {
+    None
+}
+
+pub fn resolve_package_root(_identity_name: &str) -> Option<std::path::PathBuf> {
+    None
+}
+
+pub fn launch_target(_target: &str, _args: &[String]) {}
+
+pub fn game_art(_art_path: Option<&str>, _exe_path: Option<&str>, _size: u32) -> Option<Picture> {
+    None
+}
+
 pub fn is_elevated() -> bool {
     false
 }

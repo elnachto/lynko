@@ -1,4 +1,4 @@
-use super::{Drive, MenuLocation, OpenWithApp, Picture, ShortcutTarget, TaskbarState};
+use super::{Drive, MenuLocation, OpenWithApp, Picture, RegHive, RegistryApp, ShortcutTarget, TaskbarState};
 use std::collections::HashSet;
 use std::fs::Metadata;
 use std::mem::{size_of, zeroed};
@@ -45,10 +45,11 @@ use windows::Win32::UI::Shell::{
     AssocQueryStringW, BHID_DataObject, FileOpenDialog, IFileOpenDialog, IShellItem,
     IShellItemImageFactory, IShellLinkW, ITaskbarList3, SHAssocEnumHandlers,
     SHCreateItemFromIDList, SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists,
-    SHDefExtractIconW, SHGetFileInfoW, SHLoadIndirectString, SHOpenWithDialog, SHParseDisplayName,
-    SHSimpleIDListFromPath, ShellExecuteW, ShellLink, TaskbarList, ASSOCF_NONE, ASSOCSTR,
-    ASSOCSTR_FRIENDLYAPPNAME, ASSOC_FILTER_RECOMMENDED, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
-    FOS_PICKFOLDERS, OAIF_EXEC, OAIF_HIDE_REGISTRATION, OPENASINFO, SHFILEINFOW, SHGFI_ATTRIBUTES,
+    SHDefExtractIconW, SHGetFileInfoW, SHGetKnownFolderPath, SHLoadIndirectString,
+    SHOpenWithDialog, SHParseDisplayName, SHSimpleIDListFromPath, ShellExecuteW, ShellLink,
+    TaskbarList, ASSOCF_NONE, ASSOCSTR, ASSOCSTR_FRIENDLYAPPNAME, ASSOC_FILTER_RECOMMENDED,
+    FOLDERID_ProgramData, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+    KF_FLAG_DEFAULT, OAIF_EXEC, OAIF_HIDE_REGISTRATION, OPENASINFO, SHFILEINFOW, SHGFI_ATTRIBUTES,
     SHGFI_DISPLAYNAME, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES, SIGDN_FILESYSPATH,
     SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SLGP_RAWPATH, TBPF_ERROR,
     TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED,
@@ -1682,4 +1683,232 @@ pub fn set_taskbar_progress(hwnd: isize, state: TaskbarState, done: u64, total: 
         }
         let _ = unsafe { tb.SetProgressState(handle, flags) };
     });
+}
+
+fn hive_key(hive: RegHive) -> HKEY {
+    match hive {
+        RegHive::CurrentUser => HKEY_CURRENT_USER,
+        RegHive::LocalMachine => HKEY_LOCAL_MACHINE,
+    }
+}
+
+pub fn program_data_dir() -> Option<std::path::PathBuf> {
+    unsafe {
+        if let Ok(raw) = SHGetKnownFolderPath(&FOLDERID_ProgramData, KF_FLAG_DEFAULT, None) {
+            let text = raw.to_string().ok();
+            CoTaskMemFree(Some(raw.0 as *const _));
+            if let Some(path) = text.filter(|s| !s.is_empty()) {
+                return Some(std::path::PathBuf::from(path));
+            }
+        }
+    }
+    std::env::var_os("ProgramData").map(std::path::PathBuf::from)
+}
+
+pub fn reg_read_string(hive: RegHive, subkey: &str, value: &str) -> Option<String> {
+    let val = if value.is_empty() { None } else { Some(value) };
+    reg_string(hive_key(hive), subkey, val)
+}
+
+pub fn reg_list_subkeys(hive: RegHive, subkey: &str) -> Vec<String> {
+    reg_enum_subkeys(hive_key(hive), subkey)
+}
+
+pub fn uninstall_entries() -> Vec<RegistryApp> {
+    let roots = [
+        (HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall"),
+        (HKEY_LOCAL_MACHINE, "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall"),
+        (HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall"),
+    ];
+    let mut entries = Vec::new();
+    for (hive, base) in roots {
+        for sub in reg_enum_subkeys(hive, base) {
+            let path = format!("{base}\\{sub}");
+            let display_name = reg_string(hive, &path, Some("DisplayName")).unwrap_or_default();
+            let install_location = reg_string(hive, &path, Some("InstallLocation")).unwrap_or_default();
+            let uninstall_string = reg_string(hive, &path, Some("UninstallString")).unwrap_or_default();
+            if display_name.is_empty() && install_location.is_empty() && uninstall_string.is_empty() {
+                continue;
+            }
+            let display_icon = reg_string(hive, &path, Some("DisplayIcon")).unwrap_or_default();
+            let publisher = reg_string(hive, &path, Some("Publisher")).unwrap_or_default();
+            let url_info_about = reg_string(hive, &path, Some("URLInfoAbout")).unwrap_or_default();
+            entries.push(RegistryApp {
+                key: sub,
+                display_name,
+                install_location,
+                display_icon,
+                uninstall_string,
+                publisher,
+                url_info_about,
+            });
+        }
+    }
+    entries
+}
+
+pub fn volume_available(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = (bytes[0] as char).to_ascii_uppercase();
+        let root = format!("{drive}:\\");
+        let kind = unsafe { GetDriveTypeW(&HSTRING::from(root.as_str())) };
+        return kind != 0 && kind != 1;
+    }
+    if trimmed.starts_with("\\\\") {
+        let mut parts = trimmed[2..].split(['\\', '/']).filter(|s| !s.is_empty());
+        if let (Some(host), Some(share)) = (parts.next(), parts.next()) {
+            let unc_root = format!("\\\\{host}\\{share}");
+            return std::path::Path::new(&unc_root).exists();
+        }
+    }
+    std::path::Path::new(trimmed).exists()
+}
+
+pub fn resolve_package_family_name(identity_name: &str) -> Option<String> {
+    let prefix = format!("{identity_name}_").to_ascii_lowercase();
+    let base = "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
+    for full in reg_enum_subkeys(HKEY_CURRENT_USER, base) {
+        let lower = full.to_ascii_lowercase();
+        if lower.starts_with(&prefix) {
+            if let Some((_, pub_id)) = full.rsplit_once("__") {
+                if !pub_id.is_empty() {
+                    return Some(format!("{identity_name}_{pub_id}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_package_root(identity_name: &str) -> Option<std::path::PathBuf> {
+    let prefix = format!("{identity_name}_").to_ascii_lowercase();
+    let base = "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
+    for full in reg_enum_subkeys(HKEY_CURRENT_USER, base) {
+        if full.to_ascii_lowercase().starts_with(&prefix) {
+            let sub = format!("{base}\\{full}");
+            if let Some(root) = reg_string(HKEY_CURRENT_USER, &sub, Some("PackageRootFolder")) {
+                let p = std::path::PathBuf::from(root);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
+pub fn launch_target(target: &str, args: &[String]) {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let params = if args.is_empty() {
+        None
+    } else {
+        let joined: Vec<String> = args
+            .iter()
+            .map(|a| {
+                if a.contains(' ') && !a.starts_with('"') {
+                    format!("\"{a}\"")
+                } else {
+                    a.clone()
+                }
+            })
+            .collect();
+        Some(HSTRING::from(joined.join(" ")))
+    };
+    let target_h = HSTRING::from(trimmed);
+    let param_ref = params.as_ref().map(|p| PCWSTR(p.as_ptr()));
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &target_h,
+            param_ref.unwrap_or(PCWSTR::null()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+#[allow(dead_code)]
+fn crop_center_square(src: &Picture) -> Picture {
+    let side = src.width.min(src.height);
+    if side == 0 || (src.width == side && src.height == side) {
+        return src.clone();
+    }
+    let ox = (src.width - side) / 2;
+    let oy = (src.height - side) / 2;
+    let sw = src.width as usize;
+    let side_u = side as usize;
+    let mut rgba = vec![0u8; side_u * side_u * 4];
+    for y in 0..side_u {
+        let src_start = ((oy as usize + y) * sw + ox as usize) * 4;
+        let dst_start = y * side_u * 4;
+        rgba[dst_start..dst_start + side_u * 4]
+            .copy_from_slice(&src.rgba[src_start..src_start + side_u * 4]);
+    }
+    Picture {
+        width: side,
+        height: side,
+        rgba,
+    }
+}
+
+#[allow(dead_code)]
+fn split_icon_spec(spec: &str) -> (&str, i32) {
+    let trimmed = spec.trim().trim_matches('"');
+    if let Some((path, idx)) = trimmed.rsplit_once(',') {
+        if let Ok(parsed) = idx.trim().parse::<i32>() {
+            return (path.trim().trim_matches('"'), parsed);
+        }
+    }
+    (trimmed, 0)
+}
+
+#[allow(dead_code)]
+pub fn game_art(art_path: Option<&str>, exe_path: Option<&str>, size: u32) -> Option<Picture> {
+    let target = size.clamp(16, 512);
+    if let Some(raw_art) = art_path.filter(|s| !s.trim().is_empty()) {
+        let (clean, idx) = split_icon_spec(raw_art);
+        let p = std::path::Path::new(clean);
+        if p.is_file() {
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp") {
+                let req = target.max(256).min(512);
+                if let Some((raw, _, _)) = picture_detailed(clean, req, true) {
+                    let sq = crop_center_square(&raw);
+                    if sq.width >= target {
+                        if sq.width == target {
+                            return Some(sq);
+                        }
+                        if let Some(scaled) = downscale_lanczos3(&sq, target) {
+                            return Some(scaled);
+                        }
+                    }
+                }
+            } else if let Some((pic, _, _)) = unsafe { handler_icon_detailed(clean, idx, target) } {
+                return Some(pic);
+            }
+        }
+    }
+    if let Some(exe) = exe_path.filter(|s| !s.trim().is_empty()) {
+        let (clean, _) = split_icon_spec(exe);
+        if std::path::Path::new(clean).is_file() {
+            if let Some((pic, _, _)) = picture_detailed(clean, target, false) {
+                return Some(pic);
+            }
+        }
+    }
+    None
 }

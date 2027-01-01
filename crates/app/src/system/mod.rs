@@ -59,6 +59,23 @@ pub enum TaskbarState {
     Error,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegHive {
+    CurrentUser,
+    LocalMachine,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegistryApp {
+    pub key: String,
+    pub display_name: String,
+    pub install_location: String,
+    pub display_icon: String,
+    pub uninstall_string: String,
+    pub publisher: String,
+    pub url_info_about: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MenuLocation {
     pub parent: String,

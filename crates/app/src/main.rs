@@ -7,6 +7,7 @@ mod engine;
 mod explorer;
 mod extract;
 mod folder;
+mod games;
 mod guard;
 mod layout;
 mod names;
