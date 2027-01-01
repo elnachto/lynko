@@ -3465,21 +3465,40 @@ export component QuickLookWindow inherits Window {
         ql-keys.focus();
     }
 
+    property <int> tip-seq: Tip.seq;
+    changed tip-seq => {
+        ql-tip-timer.running = false;
+        if (Tip.pending != "") { ql-tip-timer.running = true; }
+    }
+
+    ql-tip-timer := Timer {
+        interval: 500ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            if (Tip.pending != "") {
+                Tip.text = Tip.pending;
+                Tip.shown = true;
+            }
+        }
+    }
+
     ql-keys := FocusScope {
         width: 100%;
         height: 100%;
         init => { self.focus(); }
         key-pressed(event) => {
+            if (event.text == Key.Escape) { Tip.hide(); }
             if (event.text == Key.Escape || event.text == " " || event.text == Key.Space) {
-                if (!event.repeat) { root.dismiss(); }
+                if (!event.repeat) { Tip.hide(); root.dismiss(); }
                 return accept;
             }
             if (event.text == Key.Return) {
-                if (!event.repeat) { root.open-current(); }
+                if (!event.repeat) { Tip.hide(); root.open-current(); }
                 return accept;
             }
-            if (event.text == Key.LeftArrow || event.text == Key.UpArrow) { root.navigate(-1); return accept; }
-            if (event.text == Key.RightArrow || event.text == Key.DownArrow) { root.navigate(1); return accept; }
+            if (event.text == Key.LeftArrow || event.text == Key.UpArrow) { Tip.hide(); root.navigate(-1); return accept; }
+            if (event.text == Key.RightArrow || event.text == Key.DownArrow) { Tip.hide(); root.navigate(1); return accept; }
             return reject;
         }
         Rectangle {
@@ -3513,7 +3532,7 @@ export component QuickLookWindow inherits Window {
                             }
                         }
                     }
-                    Caption { x: parent.width - 46px; y: 0px; height: 34px; shape: Shape.close; danger: true; label: Say.t("Close", "Cerrar"); clicked => { root.dismiss(); } }
+                    Caption { x: parent.width - 46px; y: 0px; height: 34px; shape: Shape.close; danger: true; label: Say.t("Close (Esc)", "Cerrar (Esc)"); clicked => { root.dismiss(); } }
                 }
                 Rectangle {
                     vertical-stretch: 1;
@@ -3668,7 +3687,7 @@ export component QuickLookWindow inherits Window {
                                                     Glyph {
                                                         side: 14px;
                                                         stroke: row.is-dir ? Look.accent : Look.muted;
-                                                        commands: row.is-dir ? Shape.folder : Shape.open;
+                                                        commands: row.is-dir ? Shape.folder : Shape.extension;
                                                     }
                                                 }
                                                 Text {
@@ -3737,13 +3756,39 @@ export component QuickLookWindow inherits Window {
                 HorizontalLayout {
                     padding-left: 14px;
                     padding-right: 14px;
-                    padding-bottom: 12px;
-                    spacing: 8px;
-                    Plain { text: "←"; enabled: root.can-prev; clicked => { root.navigate(-1); } }
-                    Plain { text: "→"; enabled: root.can-next; clicked => { root.navigate(1); } }
-                    if root.preview-mode == 1: Plain { text: "-"; clicked => { root.zoom = max(0.25, root.zoom / 1.25); } }
-                    if root.preview-mode == 1: Plain { text: Say.t("Fit", "Ajustar"); clicked => { root.zoom = 1.0; } }
-                    if root.preview-mode == 1: Plain { text: "+"; clicked => { root.zoom = min(4.0, root.zoom * 1.25); } }
+                    padding-bottom: 10px;
+                    spacing: 6px;
+                    alignment: stretch;
+                    Tool {
+                        shape: Shape.back;
+                        enabled: root.can-prev;
+                        label: Say.t("Previous (Left)", "Anterior (Izquierda)");
+                        clicked => { root.navigate(-1); }
+                    }
+                    Tool {
+                        shape: Shape.forward;
+                        enabled: root.can-next;
+                        label: Say.t("Next (Right)", "Siguiente (Derecha)");
+                        clicked => { root.navigate(1); }
+                    }
+                    if root.preview-mode == 1: Rectangle { width: 1px; height: 18px; y: (Look.tool - self.height) / 2; background: Look.line; }
+                    if root.preview-mode == 1: Tool {
+                        shape: Shape.zoom-out;
+                        enabled: root.zoom > 0.251;
+                        label: Say.t("Zoom out", "Alejar");
+                        clicked => { root.zoom = max(0.25, root.zoom / 1.25); }
+                    }
+                    if root.preview-mode == 1: Tool {
+                        shape: Shape.fit;
+                        label: Say.t("Fit to window", "Ajustar a la ventana");
+                        clicked => { root.zoom = 1.0; }
+                    }
+                    if root.preview-mode == 1: Tool {
+                        shape: Shape.zoom-in;
+                        enabled: root.zoom < 3.99;
+                        label: Say.t("Zoom in", "Acercar");
+                        clicked => { root.zoom = min(4.0, root.zoom * 1.25); }
+                    }
                     Text {
                         text: root.footer-info;
                         color: Look.muted;
@@ -3752,7 +3797,70 @@ export component QuickLookWindow inherits Window {
                         overflow: elide;
                         horizontal-stretch: 1;
                     }
-                    Plain { text: Say.t("Open", "Abrir"); strong: true; clicked => { root.open-current(); } }
+                    ql-open-btn := Rectangle {
+                        height: Look.tool;
+                        width: ql-open-row.preferred-width;
+                        border-radius: 8px;
+                        background: ql-open-touch.pressed ? Look.accent.darker(0.18) : ql-open-touch.has-hover ? Look.accent.darker(0.1) : Look.accent;
+                        animate background { duration: Look.quick; }
+                        accessible-role: button;
+                        accessible-label: Say.t("Open (Enter)", "Abrir (Enter)");
+                        accessible-action-default => { root.open-current(); }
+                        ql-open-row := HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 14px;
+                            spacing: 7px;
+                            alignment: center;
+                            VerticalLayout { alignment: center; Glyph { side: 15px; stroke: Look.pane; commands: Shape.open; } }
+                            Text { text: Say.t("Open", "Abrir"); color: Look.pane; font-weight: 600; vertical-alignment: center; }
+                        }
+                        ql-open-touch := TouchArea {
+                            clicked => { Tip.hide(); root.open-current(); }
+                            changed has-hover => {
+                                if (self.has-hover) {
+                                    Tip.arm(Say.t("Open (Enter)", "Abrir (Enter)"), ql-open-btn.absolute-position.x, ql-open-btn.absolute-position.y, ql-open-btn.width, ql-open-btn.height);
+                                } else {
+                                    Tip.hide();
+                                }
+                            }
+                        }
+                        Reach { chosen => { root.open-current(); } }
+                    }
+                }
+            }
+            if Tip.shown && Tip.text != "": Rectangle {
+                width: ql-tip-box.preferred-width;
+                height: ql-tip-box.preferred-height;
+                property <bool> shell-avoid: root.preview-mode == 5;
+                property <bool> in-top: Tip.y < 40px;
+                x: shell-avoid ? (
+                    in-top
+                        ? clamp(Tip.x - self.width - 8px, 8px, max(8px, root.width - self.width - 8px))
+                        : (Tip.x + Tip.w + 8px + self.width <= root.width - 8px
+                            ? Tip.x + Tip.w + 8px
+                            : clamp(Tip.x - self.width - 8px, 8px, max(8px, root.width - self.width - 8px)))
+                ) : clamp(Tip.x + (Tip.w - self.width) / 2, 8px, max(8px, root.width - self.width - 8px));
+                y: shell-avoid
+                    ? clamp(Tip.y + (Tip.h - self.height) / 2, 4px, max(4px, root.height - self.height - 4px))
+                    : (Tip.y + Tip.h + 6px + self.height <= root.height - 8px ? Tip.y + Tip.h + 6px : max(8px, Tip.y - self.height - 6px));
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: Look.line;
+                background: Look.menu;
+                drop-shadow-blur: 14px;
+                drop-shadow-offset-y: 4px;
+                drop-shadow-color: #000000.with-alpha(0.2);
+                ql-tip-box := HorizontalLayout {
+                    padding-left: 9px;
+                    padding-right: 9px;
+                    padding-top: 5px;
+                    padding-bottom: 5px;
+                    Text {
+                        text: Tip.text;
+                        color: Look.ink;
+                        font-size: Look.small;
+                        vertical-alignment: center;
+                    }
                 }
             }
         }

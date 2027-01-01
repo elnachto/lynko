@@ -43,7 +43,7 @@ export component Tool inherits Rectangle {
     width: text == "" ? Look.tool : row.preferred-width;
     border-radius: 8px;
     property <color> shade: enabled ? Look.ink : Look.ink.mix(Look.pane, 0.35);
-    background: on ? Look.selected : touch.has-hover && enabled ? Look.nav : transparent;
+    background: on ? Look.selected : touch.pressed && enabled ? Look.selected : touch.has-hover && enabled ? Look.nav : transparent;
     animate background { duration: Look.quick; }
     accessible-role: button;
     accessible-label: label;
