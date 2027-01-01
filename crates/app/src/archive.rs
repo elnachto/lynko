@@ -1079,6 +1079,28 @@ pub fn compress_with(
     control: Arc<JobControl>,
     progress: impl Fn(ZipProgress) + Send + Sync,
 ) -> ZipOutcome {
+    compress_with_ram(
+        paths,
+        folder,
+        stem,
+        format,
+        level,
+        crate::system::available_memory_bytes(),
+        control,
+        progress,
+    )
+}
+
+fn compress_with_ram(
+    paths: &[String],
+    folder: &str,
+    stem: &str,
+    format: ArchiveFormat,
+    level: CompressLevel,
+    available_ram: Option<u64>,
+    control: Arc<JobControl>,
+    progress: impl Fn(ZipProgress) + Send + Sync,
+) -> ZipOutcome {
     progress(ZipProgress {
         done: 0,
         total: 0,
@@ -1138,7 +1160,17 @@ pub fn compress_with(
 
     let write_result = match format {
         ArchiveFormat::Zip => write_zip(&plan, counting, level, &control, &done, &items_done, &mut skipped, &report),
-        ArchiveFormat::SevenZ => write_7z(&plan, counting, level, &control, &done, &items_done, &mut skipped, &report),
+        ArchiveFormat::SevenZ => write_7z(
+            &plan,
+            counting,
+            level,
+            available_ram,
+            &control,
+            &done,
+            &items_done,
+            &mut skipped,
+            &report,
+        ),
         ArchiveFormat::Tar => write_tar(&plan, counting, None, &control, &done, &items_done, &mut skipped, &report),
         ArchiveFormat::TarGz => {
             write_tar(&plan, counting, Some(level.gzip_level()), &control, &done, &items_done, &mut skipped, &report)
@@ -1354,16 +1386,43 @@ fn sevenz_entry(item: &PlanItem) -> ArchiveEntry {
     entry
 }
 
-fn max_lzma2_dict(total_bytes: u64) -> u32 {
-    const MIN_DICT: u64 = 4 * 1024 * 1024;
-    const MAX_DICT: u64 = 40 * 1024 * 1024;
-    if total_bytes >= MAX_DICT {
-        return MAX_DICT as u32;
+const DICT_STEPS: [u64; 4] = [
+    40 * 1024 * 1024,
+    32 * 1024 * 1024,
+    16 * 1024 * 1024,
+    8 * 1024 * 1024,
+];
+const MIN_LZMA2_DICT: u64 = 4096;
+const RAM_BUDGET_CAP: u64 = 512 * 1024 * 1024;
+const LZMA2_OVERHEAD: u64 = 32 * 1024 * 1024;
+const LZMA2_DICT_MULTIPLIER: u64 = 12;
+
+fn max_lzma2_dict(total_bytes: u64, available_ram: Option<u64>) -> u32 {
+    let budget = available_ram
+        .map(|avail| (avail / 4).min(RAM_BUDGET_CAP))
+        .unwrap_or(224 * 1024 * 1024);
+    let mut chosen = 8 * 1024 * 1024;
+    for &step in &DICT_STEPS {
+        let est_peak = step
+            .saturating_mul(LZMA2_DICT_MULTIPLIER)
+            .saturating_add(LZMA2_OVERHEAD);
+        if est_peak <= budget {
+            chosen = step;
+            break;
+        }
     }
-    total_bytes.max(MIN_DICT).next_power_of_two().min(MAX_DICT) as u32
+    if total_bytes == 0 {
+        return MIN_LZMA2_DICT as u32;
+    }
+    chosen.min(total_bytes.max(MIN_LZMA2_DICT)) as u32
 }
 
-fn lzma2_methods(level: CompressLevel, solid_bytes: u64, cancel: &Arc<AtomicBool>) -> Vec<EncoderConfiguration> {
+fn lzma2_methods(
+    level: CompressLevel,
+    solid_bytes: u64,
+    available_ram: Option<u64>,
+    cancel: &Arc<AtomicBool>,
+) -> Vec<EncoderConfiguration> {
     let workers = worker_count();
     let mut opts = match level {
         CompressLevel::Fast => {
@@ -1380,7 +1439,7 @@ fn lzma2_methods(level: CompressLevel, solid_bytes: u64, cancel: &Arc<AtomicBool
         }
         CompressLevel::Maximum => {
             let mut o = Lzma2Options::from_level(9);
-            o.set_dictionary_size(max_lzma2_dict(solid_bytes));
+            o.set_dictionary_size(max_lzma2_dict(solid_bytes, available_ram));
             o.set_nice_len(273);
             o
         }
@@ -1467,6 +1526,7 @@ fn write_7z(
     plan: &[PlanItem],
     file: CountingFile,
     level: CompressLevel,
+    available_ram: Option<u64>,
     control: &JobControl,
     done: &AtomicU64,
     items_done: &AtomicUsize,
@@ -1520,7 +1580,7 @@ fn write_7z(
                 .iter()
                 .map(|item| SourceReader::new(LazyProgressReader::new(item, done, items_done, control, report)))
                 .collect();
-            writer.set_content_methods(lzma2_methods(level, solid_total, &cancel_flag));
+            writer.set_content_methods(lzma2_methods(level, solid_total, available_ram, &cancel_flag));
             if let Err(err) = writer.push_archive_entries(solid_entries, solid_readers) {
                 if control.is_cancelled() {
                     return Ok(());
@@ -1548,7 +1608,7 @@ fn write_7z(
         if entries.is_empty() {
             return Ok(());
         }
-        writer.set_content_methods(lzma2_methods(level, *bytes, &cancel_flag));
+        writer.set_content_methods(lzma2_methods(level, *bytes, available_ram, &cancel_flag));
         let batch_entries = std::mem::take(entries);
         let batch_readers = std::mem::take(readers);
         *bytes = 0;
@@ -1614,7 +1674,7 @@ fn write_7z(
         }
         if item.size > SOLID_BLOCK_BYTES {
             flush_solid(&mut writer, &mut solid_entries, &mut solid_readers, &mut solid_bytes)?;
-            writer.set_content_methods(lzma2_methods(level, item.size, &cancel_flag));
+            writer.set_content_methods(lzma2_methods(level, item.size, available_ram, &cancel_flag));
             let reader = LazyProgressReader::new(item, done, items_done, control, report);
             if let Err(err) = writer.push_archive_entry(sevenz_entry(item), Some(reader)) {
                 if control.is_cancelled() {
@@ -2112,9 +2172,16 @@ mod tests {
         let len_max = std::fs::metadata(sz_max.path.as_deref().unwrap_or("")).map_or(0, |m| m.len());
         assert!(len_normal < len_fast / 2, "normal={len_normal} fast={len_fast}");
         assert!(len_max < len_fast / 2, "max={len_max} fast={len_fast}");
-        assert_eq!(max_lzma2_dict(2 * 1024 * 1024), 4 * 1024 * 1024);
-        assert_eq!(max_lzma2_dict(10 * 1024 * 1024), 16 * 1024 * 1024);
-        assert_eq!(max_lzma2_dict(200 * 1024 * 1024), 40 * 1024 * 1024);
+        let gib = 1024 * 1024 * 1024u64;
+        let mib = 1024 * 1024u64;
+        assert_eq!(max_lzma2_dict(200 * mib, Some(8 * gib)), (40 * mib) as u32);
+        assert_eq!(max_lzma2_dict(200 * mib, Some(1800 * mib)), (32 * mib) as u32);
+        assert_eq!(max_lzma2_dict(200 * mib, Some(1024 * mib)), (16 * mib) as u32);
+        assert_eq!(max_lzma2_dict(200 * mib, Some(400 * mib)), (8 * mib) as u32);
+        assert_eq!(max_lzma2_dict(200 * mib, None), (16 * mib) as u32);
+        assert_eq!(max_lzma2_dict(10 * mib, Some(8 * gib)), (10 * mib) as u32);
+        assert_eq!(max_lzma2_dict(2 * mib, Some(8 * gib)), (2 * mib) as u32);
+        assert!(crate::system::available_memory_bytes().unwrap_or(0) > 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

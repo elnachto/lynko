@@ -51,6 +51,10 @@ pub fn free_space(_folder: &str) -> Option<u64> {
     None
 }
 
+pub fn available_memory_bytes() -> Option<u64> {
+    None
+}
+
 pub fn decode_oem_bytes(bytes: &[u8]) -> String {
     if let Ok(text) = std::str::from_utf8(bytes) {
         return text.to_string();
