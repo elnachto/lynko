@@ -1,4 +1,4 @@
-use super::{Drive, MenuLocation, OpenWithApp, Picture, RegHive, RegistryApp, ShortcutTarget, TaskbarState};
+use super::{Drive, MediaMeta, MenuLocation, OpenWithApp, Picture, RegHive, RegistryApp, ShortcutTarget, TaskbarState};
 use std::collections::HashSet;
 use std::fs::Metadata;
 use std::mem::{size_of, zeroed};
@@ -6,7 +6,10 @@ use std::os::windows::fs::MetadataExt;
 use windows::core::{w, BOOL, Interface, HSTRING, PCWSTR, PWSTR};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock};
-use windows::Win32::Foundation::{CloseHandle, COLORREF, FILETIME, HANDLE, HWND, LPARAM, LRESULT, RECT, SIZE, SYSTEMTIME, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, COLORREF, FILETIME, HANDLE, HWND, LPARAM, LRESULT, PROPERTYKEY, RECT, SIZE,
+    SYSTEMTIME, WPARAM,
+};
 use windows::Win32::Globalization::{GetUserDefaultUILanguage, MultiByteToWideChar, CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC, DeleteObject,
@@ -49,7 +52,7 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
 };
 use windows::Win32::UI::Shell::{
     AssocQueryStringW, BHID_DataObject, FileOpenDialog, IFileOpenDialog, IInitializeWithItem,
-    IPreviewHandler, IShellItem, IShellItemImageFactory, IShellLinkW, ITaskbarList3,
+    IPreviewHandler, IShellItem, IShellItem2, IShellItemImageFactory, IShellLinkW, ITaskbarList3,
     SHAssocEnumHandlers,
     SHCreateItemFromIDList, SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists,
     SHDefExtractIconW, SHGetFileInfoW, SHGetKnownFolderPath, SHLoadIndirectString,
@@ -65,16 +68,16 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx,
-    EnumChildWindows, GetClassNameW, GetClientRect, GetIconInfo, GetMessageW, GetParent,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, IsChild, IsWindow, IsWindowVisible, MoveWindow,
-    PeekMessageW, PostThreadMessageW, PrivateExtractIconsW, RegisterClassW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, DI_NORMAL, GWLP_HWNDPARENT, GWLP_USERDATA, GW_CHILD, HICON, HWND_TOP,
-    ICONINFO, MSG, PM_NOREMOVE, PM_REMOVE, SPI_GETCLIENTAREAANIMATION, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WM_APP, WM_DPICHANGED_AFTERPARENT,
-    WM_ERASEBKGND, WM_NULL, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS,
+    EnumChildWindows, GetClassNameW, GetClientRect, GetForegroundWindow, GetIconInfo, GetMessageW,
+    GetParent, GetWindow, GetWindowLongPtrW, GetWindowRect, IsChild, IsWindow, IsWindowVisible,
+    MoveWindow, PeekMessageW, PostThreadMessageW, PrivateExtractIconsW, RegisterClassW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, DI_NORMAL, GWLP_HWNDPARENT, GWLP_USERDATA, GW_CHILD,
+    GW_OWNER, HICON, HWND_TOP, ICONINFO, MSG, PM_NOREMOVE, PM_REMOVE, SPI_GETCLIENTAREAANIMATION,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WM_APP,
+    WM_DPICHANGED_AFTERPARENT, WM_ERASEBKGND, WM_NULL, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
 };
 
 const REMOVABLE: u32 = 2;
@@ -1427,6 +1430,92 @@ pub fn window_dpi(hwnd: isize) -> u32 {
     }
     let dpi = unsafe { GetDpiForWindow(HWND(hwnd as *mut _)) };
     if dpi == 0 { 96 } else { dpi }
+}
+
+pub fn foreground_window() -> isize {
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
+pub fn is_window_or_descendant_foreground(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe {
+        let target = HWND(hwnd as *mut _);
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        if fg == target || IsChild(target, fg).as_bool() {
+            return true;
+        }
+        if let Ok(owner) = GetWindow(fg, GW_OWNER) {
+            if owner == target {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub fn media_meta(path: &str) -> MediaMeta {
+    let mut out = MediaMeta::default();
+    let hpath = HSTRING::from(path);
+    unsafe {
+        let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem2>(&hpath, None) else {
+            return out;
+        };
+        let pkey_duration = PROPERTYKEY {
+            fmtid: windows_core::GUID::from_u128(0x64440490_4C8B_11D1_8B70_080036B11A03),
+            pid: 3,
+        };
+        let pkey_vid_w = PROPERTYKEY {
+            fmtid: windows_core::GUID::from_u128(0x64440491_4C8B_11D1_8B70_080036B11A03),
+            pid: 3,
+        };
+        let pkey_vid_h = PROPERTYKEY {
+            fmtid: windows_core::GUID::from_u128(0x64440491_4C8B_11D1_8B70_080036B11A03),
+            pid: 4,
+        };
+        let pkey_img_w = PROPERTYKEY {
+            fmtid: windows_core::GUID::from_u128(0x6444048F_4C8B_11D1_8B70_080036B11A03),
+            pid: 3,
+        };
+        let pkey_img_h = PROPERTYKEY {
+            fmtid: windows_core::GUID::from_u128(0x6444048F_4C8B_11D1_8B70_080036B11A03),
+            pid: 4,
+        };
+        if let Ok(ticks) = item.GetUInt64(&pkey_duration) {
+            if ticks > 0 {
+                out.duration_secs = Some(ticks as f64 / 10_000_000.0);
+            }
+        }
+        if let Ok(w) = item.GetUInt32(&pkey_vid_w) {
+            if w > 0 {
+                out.width = Some(w);
+            }
+        }
+        if let Ok(h) = item.GetUInt32(&pkey_vid_h) {
+            if h > 0 {
+                out.height = Some(h);
+            }
+        }
+        if out.width.is_none() {
+            if let Ok(w) = item.GetUInt32(&pkey_img_w) {
+                if w > 0 {
+                    out.width = Some(w);
+                }
+            }
+        }
+        if out.height.is_none() {
+            if let Ok(h) = item.GetUInt32(&pkey_img_h) {
+                if h > 0 {
+                    out.height = Some(h);
+                }
+            }
+        }
+    }
+    out
 }
 
 unsafe fn init_preview_handler(handler: &IPreviewHandler, path: &str) -> bool {

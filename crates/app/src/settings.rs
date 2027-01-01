@@ -37,6 +37,7 @@ pub struct Settings {
     pub window_positions: BTreeMap<String, WindowPos>,
     pub window_sizes: BTreeMap<String, WindowSize>,
     pub quick_look_size: Option<WindowSize>,
+    pub quick_look_details: bool,
     pub batch_rename_tab: i32,
     pub details_hint_shown: u32,
     pub games_view: i32,
@@ -68,6 +69,7 @@ impl Default for Settings {
             window_positions: BTreeMap::new(),
             window_sizes: BTreeMap::new(),
             quick_look_size: None,
+            quick_look_details: false,
             batch_rename_tab: 0,
             details_hint_shown: 0,
             games_view: 1,
@@ -133,6 +135,7 @@ mod tests {
         settings.progress_details.insert("compress".to_string(), true);
         settings.progress_details.insert("extract".to_string(), false);
         settings.window_positions.insert("compress".to_string(), WindowPos { x: 180, y: 240 });
+        settings.quick_look_details = true;
         let raw = serde_json::to_string(&settings).unwrap();
         let loaded: Settings = serde_json::from_str(&raw).unwrap();
         assert_eq!(loaded.menu_pins, settings.menu_pins);
@@ -141,5 +144,6 @@ mod tests {
         assert_eq!(loaded.progress_details.get("compress"), Some(&true));
         assert_eq!(loaded.progress_details.get("extract"), Some(&false));
         assert_eq!(loaded.window_positions.get("compress"), Some(&WindowPos { x: 180, y: 240 }));
+        assert!(loaded.quick_look_details);
     }
 }

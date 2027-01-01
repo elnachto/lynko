@@ -110,6 +110,13 @@ pub enum ShellMenuEvent {
     Done(MenuOutcome),
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MediaMeta {
+    pub duration_secs: Option<f64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShortcutTarget {
     pub path: String,

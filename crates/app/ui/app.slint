@@ -3445,10 +3445,22 @@ export component QuickLookWindow inherits Window {
     in property <string> fallback-modified;
     in property <bool> can-prev;
     in property <bool> can-next;
+    in-out property <bool> details-open;
+    in property <[Fact]> detail-facts;
+    in property <string> full-path;
+    in-out property <bool> path-copied;
+    in property <bool> can-open-with;
+    in property <[AppEntry]> open-with-apps;
+    in-out property <bool> open-with-shown;
     callback navigate(int);
     callback open-current;
     callback dismiss;
     callback preview-box-sync(float, float, float, float);
+    callback toggle-details(bool);
+    callback copy-path;
+    callback toggle-open-with(bool);
+    callback open-with-pick(int);
+    callback choose-app-pick;
 
     title: root.item-name;
     no-frame: true;
@@ -3488,7 +3500,14 @@ export component QuickLookWindow inherits Window {
         height: 100%;
         init => { self.focus(); }
         key-pressed(event) => {
-            if (event.text == Key.Escape) { Tip.hide(); }
+            if (event.text == Key.Escape) {
+                Tip.hide();
+                if (root.open-with-shown) {
+                    root.open-with-shown = false;
+                    root.toggle-open-with(false);
+                    return accept;
+                }
+            }
             if (event.text == Key.Escape || event.text == " " || event.text == Key.Space) {
                 if (!event.repeat) { Tip.hide(); root.dismiss(); }
                 return accept;
@@ -3513,16 +3532,33 @@ export component QuickLookWindow inherits Window {
                     WindowMoveArea {
                         HorizontalLayout {
                             padding-left: 14px;
-                            padding-right: 52px;
-                            spacing: 8px;
+                            padding-right: 92px;
+                            spacing: 10px;
                             alignment: start;
-                            Text {
-                                text: root.item-name;
-                                color: Look.ink;
-                                font-weight: 600;
-                                vertical-alignment: center;
-                                overflow: elide;
+                            ql-title-box := Rectangle {
                                 horizontal-stretch: 1;
+                                height: 100%;
+                                background: transparent;
+                                HorizontalLayout {
+                                    alignment: start;
+                                    Text {
+                                        text: root.item-name;
+                                        color: Look.ink;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                                TouchArea {
+                                    changed has-hover => {
+                                        if (self.has-hover && root.item-name != "") {
+                                            Tip.arm(root.item-name, ql-title-box.absolute-position.x, ql-title-box.absolute-position.y, min(ql-title-box.width, 320px), ql-title-box.height);
+                                        } else {
+                                            Tip.hide();
+                                        }
+                                    }
+                                }
                             }
                             if root.counter-text != "": Text {
                                 text: root.counter-text;
@@ -3530,6 +3566,20 @@ export component QuickLookWindow inherits Window {
                                 font-size: Look.small;
                                 vertical-alignment: center;
                             }
+                        }
+                    }
+                    Tool {
+                        x: parent.width - 84px;
+                        y: (parent.height - self.height) / 2;
+                        width: 32px;
+                        height: 28px;
+                        side: 16px;
+                        shape: Shape.side;
+                        on: root.details-open;
+                        label: Say.t("Details", "Detalles");
+                        clicked => {
+                            root.details-open = !root.details-open;
+                            root.toggle-details(root.details-open);
                         }
                     }
                     Caption { x: parent.width - 46px; y: 0px; height: 34px; shape: Shape.close; danger: true; label: Say.t("Close (Esc)", "Cerrar (Esc)"); clicked => { root.dismiss(); } }
@@ -3540,22 +3590,27 @@ export component QuickLookWindow inherits Window {
                         padding-left: 14px;
                         padding-right: 14px;
                         padding-bottom: 10px;
-                        ql-stage := Rectangle {
+                        Rectangle {
                             vertical-stretch: 1;
                             border-radius: 12px;
                             border-width: 1px;
                             border-color: Look.line;
                             background: Look.pane;
                             clip: true;
-                            property <float> bx: self.absolute-position.x / 1px;
-                            property <float> by: self.absolute-position.y / 1px;
-                            property <float> bw: self.width / 1px;
-                            property <float> bh: self.height / 1px;
-                            init => { root.preview-box-sync(self.bx, self.by, self.bw, self.bh); }
-                            changed bx => { root.preview-box-sync(self.bx, self.by, self.bw, self.bh); }
-                            changed by => { root.preview-box-sync(self.bx, self.by, self.bw, self.bh); }
-                            changed bw => { root.preview-box-sync(self.bx, self.by, self.bw, self.bh); }
-                            changed bh => { root.preview-box-sync(self.bx, self.by, self.bw, self.bh); }
+                            HorizontalLayout {
+                                ql-stage := Rectangle {
+                                    horizontal-stretch: 1;
+                                    background: Look.pane;
+                                    clip: true;
+                                    property <float> bx: self.absolute-position.x / 1px;
+                                    property <float> by: self.absolute-position.y / 1px;
+                                    property <float> bw: self.width / 1px;
+                                    property <float> bh: self.height / 1px;
+                                    init => { root.preview-box-sync(self.bx, self.by, self.bw, self.bh); }
+                                    changed bx => { root.preview-box-sync(self.bx, self.by, self.bw, self.bh); }
+                                    changed by => { root.preview-box-sync(self.bx, self.by, self.bw, self.bh); }
+                                    changed bw => { root.preview-box-sync(self.bx, self.by, self.bw, self.bh); }
+                                    changed bh => { root.preview-box-sync(self.bx, self.by, self.bw, self.bh); }
 
                             if root.preview-mode == 0: VerticalLayout {
                                 alignment: center;
@@ -3751,8 +3806,77 @@ export component QuickLookWindow inherits Window {
                                 }
                             }
                         }
+                        if root.details-open: Rectangle {
+                            width: 1px;
+                            background: Look.line;
+                        }
+                        if root.details-open: ScrollView {
+                            width: 248px * Look.scale;
+                            content-width: 248px * Look.scale;
+                            content-height: ql-det-body.preferred-height;
+                            ql-det-body := VerticalLayout {
+                                width: 248px * Look.scale;
+                                padding: 16px;
+                                spacing: 10px;
+                                alignment: start;
+                                Text {
+                                    text: root.item-name;
+                                    color: Look.ink;
+                                    font-size: Look.title;
+                                    font-weight: 700;
+                                    wrap: char-wrap;
+                                }
+                                Rectangle { height: 1px; background: Look.line; }
+                                for fact in root.detail-facts: HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        width: 90px * Look.scale;
+                                        text: fact.name;
+                                        color: Look.muted;
+                                        font-size: Look.small;
+                                        wrap: word-wrap;
+                                    }
+                                    Text {
+                                        text: fact.value;
+                                        color: Look.ink;
+                                        font-size: Look.small;
+                                        wrap: word-wrap;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                                if root.full-path != "": VerticalLayout {
+                                    spacing: 6px;
+                                    padding-top: 4px;
+                                    Rectangle { height: 1px; background: Look.line; }
+                                    Text {
+                                        text: Say.t("Location", "Ubicación");
+                                        color: Look.muted;
+                                        font-size: Look.small;
+                                    }
+                                    Text {
+                                        text: root.full-path;
+                                        color: Look.ink;
+                                        font-size: Look.small;
+                                        wrap: char-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        padding-top: 2px;
+                                        Tool {
+                                            shape: root.path-copied ? Shape.check : Shape.copy;
+                                            text: root.path-copied ? Say.t("Copied", "Copiado") : Say.t("Copy path", "Copiar ruta");
+                                            on: root.path-copied;
+                                            side: 15px;
+                                            clicked => { root.copy-path(); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
+            }
+        }
                 HorizontalLayout {
                     padding-left: 14px;
                     padding-right: 14px;
@@ -3797,6 +3921,17 @@ export component QuickLookWindow inherits Window {
                         overflow: elide;
                         horizontal-stretch: 1;
                     }
+                    if root.can-open-with: ql-open-with-btn := Tool {
+                        shape: Shape.open;
+                        text: Say.t("Open with", "Abrir con");
+                        menu: true;
+                        on: root.open-with-shown;
+                        side: 15px;
+                        clicked => {
+                            root.open-with-shown = !root.open-with-shown;
+                            root.toggle-open-with(root.open-with-shown);
+                        }
+                    }
                     ql-open-btn := Rectangle {
                         height: Look.tool;
                         width: ql-open-row.preferred-width;
@@ -3825,6 +3960,58 @@ export component QuickLookWindow inherits Window {
                             }
                         }
                         Reach { chosen => { root.open-current(); } }
+                    }
+                }
+            }
+            if root.open-with-shown: TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => {
+                    root.open-with-shown = false;
+                    root.toggle-open-with(false);
+                }
+            }
+            if root.open-with-shown: Rectangle {
+                width: 248px * Look.scale;
+                height: ql-ow-rows.preferred-height + 12px;
+                x: clamp(root.width - self.width - 14px, 8px, max(8px, root.width - self.width - 8px));
+                y: max(40px, root.height - Look.tool - 18px - self.height);
+                border-radius: 11px;
+                border-width: 1px;
+                border-color: Look.line;
+                background: Look.menu;
+                drop-shadow-blur: 18px;
+                drop-shadow-offset-y: 6px;
+                drop-shadow-color: #000000.with-alpha(0.22);
+                TouchArea {}
+                ql-ow-rows := VerticalLayout {
+                    x: 6px;
+                    y: 6px;
+                    width: parent.width - 12px;
+                    spacing: 2px;
+                    for app[i] in root.open-with-apps: Choice {
+                        text: app.name;
+                        icon: app.icon;
+                        has-icon: app.has-icon;
+                        icon-slot: true;
+                        clicked => {
+                            root.open-with-shown = false;
+                            root.toggle-open-with(false);
+                            root.open-with-pick(i);
+                        }
+                    }
+                    if root.open-with-apps.length > 0: Rectangle {
+                        height: 9px;
+                        Rectangle { y: 4px; height: 1px; background: Look.line; }
+                    }
+                    Choice {
+                        text: Say.t("Choose another app...", "Elegir otra aplicación...");
+                        shape: Shape.open;
+                        clicked => {
+                            root.open-with-shown = false;
+                            root.toggle-open-with(false);
+                            root.choose-app-pick();
+                        }
                     }
                 }
             }

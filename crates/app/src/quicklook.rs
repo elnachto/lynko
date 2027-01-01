@@ -76,6 +76,20 @@ pub fn is_media_extension(ext: &str) -> bool {
     matches!(ext, "mp4" | "mkv" | "mov" | "avi" | "webm" | "wmv" | "m4v")
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct PdfDetails {
+    pub aspect: f32,
+    pub width_pt: f32,
+    pub height_pt: f32,
+    pub pages: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct QuickDetails {
+    pub facts: Vec<(String, String)>,
+    pub path: String,
+}
+
 fn parse_pdf_box_dims(data: &[u8]) -> Option<(f32, f32)> {
     let find_box = |needle: &[u8]| -> Option<(usize, f32, f32)> {
         let mut pos = 0usize;
@@ -127,6 +141,41 @@ fn parse_pdf_box_dims(data: &[u8]) -> Option<(f32, f32)> {
     Some((w, h))
 }
 
+fn parse_pdf_pages_count(data: &[u8]) -> Option<u32> {
+    let needle = b"/Count";
+    let mut pos = 0usize;
+    let mut best: Option<u32> = None;
+    while pos + needle.len() < data.len() {
+        let Some(found) = data[pos..].windows(needle.len()).position(|w| w == needle) else {
+            break;
+        };
+        let idx = pos + found + needle.len();
+        pos = idx;
+        let ctx_start = idx.saturating_sub(256);
+        let ctx_end = (idx + 256).min(data.len());
+        let ctx = &data[ctx_start..ctx_end];
+        if !ctx.windows(6).any(|w| w == b"/Pages") {
+            continue;
+        }
+        let mut i = idx;
+        while i < data.len() && data[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        while i < data.len() && data[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > start {
+            if let Ok(n) = std::str::from_utf8(&data[start..i]).unwrap_or("").parse::<u32>() {
+                if n > 0 && n <= 100_000 {
+                    best = Some(best.map_or(n, |cur| cur.max(n)));
+                }
+            }
+        }
+    }
+    best
+}
+
 fn inflate_pdf_stream(raw: &[u8]) -> Option<Vec<u8>> {
     use flate2::read::{DeflateDecoder, ZlibDecoder};
     const MAX_OUT: usize = 4 * 1024 * 1024;
@@ -143,11 +192,14 @@ fn inflate_pdf_stream(raw: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-fn scan_pdf_objstm(data: &[u8], dims: &mut Option<(f32, f32)>) {
+fn scan_pdf_objstm(data: &[u8], dims: &mut Option<(f32, f32)>, pages: &mut Option<u32>) {
     let needle = b"/ObjStm";
     let mut pos = 0usize;
     let mut scanned = 0usize;
-    while pos + needle.len() < data.len() && scanned < 32 && dims.is_none() {
+    while pos + needle.len() < data.len() && scanned < 32 {
+        if dims.is_some() && pages.is_some() {
+            break;
+        }
         let Some(found) = data[pos..].windows(needle.len()).position(|w| w == needle) else {
             break;
         };
@@ -188,11 +240,16 @@ fn scan_pdf_objstm(data: &[u8], dims: &mut Option<(f32, f32)>) {
         } else {
             raw
         };
-        *dims = parse_pdf_box_dims(bytes);
+        if dims.is_none() {
+            *dims = parse_pdf_box_dims(bytes);
+        }
+        if let Some(c) = parse_pdf_pages_count(bytes) {
+            *pages = Some(pages.map_or(c, |cur| cur.max(c)));
+        }
     }
 }
 
-pub fn pdf_page_aspect(path: &Path) -> Option<f32> {
+pub fn pdf_details(path: &Path) -> Option<PdfDetails> {
     use std::io::{Seek, SeekFrom};
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
@@ -204,37 +261,231 @@ pub fn pdf_page_aspect(path: &Path) -> Option<f32> {
         return None;
     }
     let mut dims = parse_pdf_box_dims(&buf);
-    if dims.is_none() {
-        scan_pdf_objstm(&buf, &mut dims);
+    let mut pages = parse_pdf_pages_count(&buf);
+    if dims.is_none() || pages.is_none() {
+        scan_pdf_objstm(&buf, &mut dims, &mut pages);
     }
-    if dims.is_none() && len > 262_144 {
+    if (dims.is_none() || pages.is_none()) && len > 262_144 {
         let tail_start = len.saturating_sub(262_144);
         if file.seek(SeekFrom::Start(tail_start)).is_ok() {
             let mut tail = vec![0u8; (len - tail_start) as usize];
             if let Ok(tn) = file.read(&mut tail) {
                 tail.truncate(tn);
-                dims = parse_pdf_box_dims(&tail);
                 if dims.is_none() {
-                    scan_pdf_objstm(&tail, &mut dims);
+                    dims = parse_pdf_box_dims(&tail);
+                }
+                if let Some(c) = parse_pdf_pages_count(&tail) {
+                    pages = Some(pages.map_or(c, |cur| cur.max(c)));
+                }
+                if dims.is_none() || pages.is_none() {
+                    scan_pdf_objstm(&tail, &mut dims, &mut pages);
                 }
             }
         }
     }
-    if dims.is_none() && len > 524_288 {
+    if (dims.is_none() || pages.is_none()) && len > 524_288 {
         let scan_cap = (len as usize).min(4 * 1024 * 1024);
         if file.seek(SeekFrom::Start(0)).is_ok() {
             let mut full = vec![0u8; scan_cap];
             if let Ok(fn_) = file.read(&mut full) {
                 full.truncate(fn_);
-                dims = parse_pdf_box_dims(&full);
                 if dims.is_none() {
-                    scan_pdf_objstm(&full, &mut dims);
+                    dims = parse_pdf_box_dims(&full);
+                }
+                if let Some(c) = parse_pdf_pages_count(&full) {
+                    pages = Some(pages.map_or(c, |cur| cur.max(c)));
+                }
+                if dims.is_none() || pages.is_none() {
+                    scan_pdf_objstm(&full, &mut dims, &mut pages);
                 }
             }
         }
     }
     let (w, h) = dims?;
-    Some((w / h).clamp(0.35, 3.0))
+    Some(PdfDetails {
+        aspect: (w / h).clamp(0.35, 3.0),
+        width_pt: w,
+        height_pt: h,
+        pages,
+    })
+}
+
+pub fn pdf_page_aspect(path: &Path) -> Option<f32> {
+    pdf_details(path).map(|d| d.aspect)
+}
+
+fn format_duration(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+fn format_page_size(w_pt: f32, h_pt: f32) -> String {
+    let w_mm = (w_pt * 25.4 / 72.0).round() as u32;
+    let h_mm = (h_pt * 25.4 / 72.0).round() as u32;
+    format!("{w_mm} × {h_mm} mm")
+}
+
+fn detect_text_stats(path: &Path, spanish: bool) -> Option<(u64, String)> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let mut first = [0u8; 4096];
+    let n0 = file.read(&mut first).ok()?;
+    if n0 == 0 {
+        return Some((0, "UTF-8".to_string()));
+    }
+    let head = &first[..n0];
+    let encoding = if head.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        "UTF-8 (BOM)".to_string()
+    } else if head.starts_with(&[0xFF, 0xFE]) {
+        "UTF-16 LE".to_string()
+    } else if head.starts_with(&[0xFE, 0xFF]) {
+        "UTF-16 BE".to_string()
+    } else if head.contains(&0) {
+        return None;
+    } else if std::str::from_utf8(head).is_ok() {
+        "UTF-8".to_string()
+    } else if spanish {
+        "ANSI / Latin-1".to_string()
+    } else {
+        "ANSI / Latin-1".to_string()
+    };
+    let is_utf16 = encoding.starts_with("UTF-16");
+    let mut lines: u64 = 0;
+    let mut last_byte = 0u8;
+    let mut read_total = n0 as u64;
+    if is_utf16 {
+        let lo = if encoding == "UTF-16 LE" { 0 } else { 1 };
+        let hi = 1 - lo;
+        for chunk in head.chunks_exact(2) {
+            if chunk[lo] == b'\n' && chunk[hi] == 0 {
+                lines += 1;
+            }
+        }
+    } else {
+        lines += head.iter().filter(|&&b| b == b'\n').count() as u64;
+        last_byte = *head.last().unwrap_or(&0);
+    }
+    let cap: u64 = 16 * 1024 * 1024;
+    let mut chunk = [0u8; 32 * 1024];
+    while read_total < cap && read_total < file_len {
+        let Ok(k) = file.read(&mut chunk) else { break };
+        if k == 0 {
+            break;
+        }
+        read_total += k as u64;
+        if is_utf16 {
+            let lo = if encoding == "UTF-16 LE" { 0 } else { 1 };
+            let hi = 1 - lo;
+            for pair in chunk[..k].chunks_exact(2) {
+                if pair[lo] == b'\n' && pair[hi] == 0 {
+                    lines += 1;
+                }
+            }
+        } else {
+            lines += chunk[..k].iter().filter(|&&b| b == b'\n').count() as u64;
+            last_byte = chunk[k - 1];
+        }
+    }
+    if !is_utf16 && last_byte != b'\n' && read_total > 0 {
+        lines += 1;
+    } else if is_utf16 && lines == 0 && read_total > 2 {
+        lines = 1;
+    }
+    Some((lines, encoding))
+}
+
+fn created_epoch(path: &Path) -> Option<i64> {
+    let created = fs::metadata(path).ok()?.created().ok()?;
+    let dur = created.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(dur.as_secs() as i64)
+}
+
+pub fn load_details(
+    path_str: &str,
+    is_dir: bool,
+    size: u64,
+    modified: i64,
+    content: &PreviewContent,
+    spanish: bool,
+) -> QuickDetails {
+    let path = Path::new(path_str);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let label = |en: &str, es: &str| if spanish { es.to_string() } else { en.to_string() };
+    let mut facts: Vec<(String, String)> = Vec::new();
+    let kind = if is_dir {
+        label("Folder", "Carpeta")
+    } else if !ext.is_empty() {
+        system::kind(&ext).unwrap_or_else(|| ext.to_ascii_uppercase())
+    } else {
+        label("File", "Archivo")
+    };
+    facts.push((label("Type", "Tipo"), kind));
+    if !is_dir {
+        facts.push((label("Size", "Tamaño"), folder::size(size, spanish)));
+    }
+    if !is_dir {
+        if ext == "pdf" {
+            if let Some(pdf) = pdf_details(path) {
+                if let Some(pages) = pdf.pages {
+                    facts.push((label("Pages", "Páginas"), pages.to_string()));
+                }
+                facts.push((
+                    label("Page size", "Tamaño de página"),
+                    format_page_size(pdf.width_pt, pdf.height_pt),
+                ));
+            }
+        } else if is_image_extension(&ext) {
+            let meta = system::media_meta(path_str);
+            let dims = match (meta.width, meta.height) {
+                (Some(w), Some(h)) => Some((w, h)),
+                _ => match content {
+                    PreviewContent::Image { picture, .. } if picture.width > 0 && picture.height > 0 => {
+                        Some((picture.width, picture.height))
+                    }
+                    _ => None,
+                },
+            };
+            if let Some((w, h)) = dims {
+                facts.push((label("Dimensions", "Dimensiones"), format!("{w} × {h} px")));
+            }
+        } else if is_media_extension(&ext) {
+            let meta = system::media_meta(path_str);
+            if let Some(secs) = meta.duration_secs {
+                facts.push((label("Duration", "Duración"), format_duration(secs)));
+            }
+            if let (Some(w), Some(h)) = (meta.width, meta.height) {
+                facts.push((label("Resolution", "Resolución"), format!("{w} × {h}")));
+            }
+        } else if matches!(content, PreviewContent::Text { .. }) {
+            if let Some((lines, enc)) = detect_text_stats(path, spanish) {
+                facts.push((label("Lines", "Líneas"), lines.to_string()));
+                facts.push((label("Encoding", "Codificación"), enc));
+            }
+        }
+    }
+    if modified > 0 {
+        facts.push((label("Modified", "Modificado"), folder::date(modified, spanish)));
+    }
+    if let Some(cr) = created_epoch(path) {
+        if cr > 0 {
+            facts.push((label("Created", "Creado"), folder::date(cr, spanish)));
+        }
+    }
+    QuickDetails {
+        facts,
+        path: path_str.to_string(),
+    }
 }
 
 pub fn content_aspect_hint(path: &Path, content: &PreviewContent) -> (Option<f32>, bool) {
@@ -331,10 +582,13 @@ pub fn load_preview(
         .unwrap_or_default();
     if is_image_extension(&ext) {
         if let Some(picture) = system::preview_image(path_str, max_image_px) {
+            let meta = system::media_meta(path_str);
+            let (dw, dh) = match (meta.width, meta.height) {
+                (Some(w), Some(h)) => (w, h),
+                _ => (picture.width, picture.height),
+            };
             let info = format!(
-                "{} × {} · {}",
-                picture.width,
-                picture.height,
+                "{dw} × {dh} · {}",
                 folder::size(size, spanish)
             );
             return PreviewContent::Image { picture, info };
@@ -776,8 +1030,18 @@ mod tests {
         objstm_pdf.extend_from_slice(b"\nendstream endobj\n%%EOF\n");
         let objstm_path = dir.join("objstm.pdf");
         let _ = fs::write(&objstm_path, &objstm_pdf);
-        let obj_a = pdf_page_aspect(&objstm_path).unwrap_or(0.0);
-        assert!((obj_a - (842.0 / 595.0)).abs() < 0.01);
+        let pdf_d = pdf_details(&objstm_path).expect("objstm pdf details");
+        assert!((pdf_d.aspect - (842.0 / 595.0)).abs() < 0.01);
+        assert_eq!(pdf_d.pages, Some(4));
+        assert_eq!(format_page_size(pdf_d.width_pt, pdf_d.height_pt), "297 × 210 mm");
+
+        let bom_txt = dir.join("bom.txt");
+        let _ = fs::write(&bom_txt, b"\xEF\xBB\xBFline1\nline2\nline3");
+        let (lines, enc) = detect_text_stats(&bom_txt, false).expect("bom text stats");
+        assert_eq!(lines, 3);
+        assert_eq!(enc, "UTF-8 (BOM)");
+        assert_eq!(format_duration(3725.0), "1:02:05");
+        assert_eq!(format_duration(84.0), "1:24");
 
         let _ = fs::remove_dir_all(&dir);
     }

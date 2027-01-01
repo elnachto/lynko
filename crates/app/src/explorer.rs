@@ -327,6 +327,14 @@ struct QuickLookState {
     user_resized: bool,
     pending_saved_size: Option<WindowSize>,
     last_dpi: u32,
+    opened_at: Instant,
+    details_open: bool,
+    open_with_open: bool,
+    choosing_app: bool,
+    open_with_turn: u64,
+    open_with_ext: String,
+    open_with_ids: Vec<String>,
+    path_copied_timer: slint::Timer,
     programmatic_until: Option<Instant>,
     box_rect: (f32, f32, f32, f32),
     settle_timer: slint::Timer,
@@ -5308,6 +5316,8 @@ impl Explorer {
         let Ok(ql) = QuickLookWindow::new() else { return };
         sync_child_look(&main, &ql.global::<Look>(), &ql.global::<Say>());
         let saved_size = self.settings.borrow().quick_look_size;
+        let details_open = self.settings.borrow().quick_look_details;
+        ql.set_details_open(details_open);
         let owner = self.owner();
         let owner_dpi = system::window_dpi(owner);
         ql.on_navigate(|delta| {
@@ -5321,6 +5331,21 @@ impl Explorer {
         });
         ql.on_preview_box_sync(|bx, by, bw, bh| {
             current(|explorer| explorer.quick_look_box_sync(bx, by, bw, bh));
+        });
+        ql.on_toggle_details(|open| {
+            current(|explorer| explorer.quick_look_toggle_details(open));
+        });
+        ql.on_copy_path(|| {
+            current(|explorer| explorer.quick_look_copy_path());
+        });
+        ql.on_toggle_open_with(|open| {
+            current(|explorer| explorer.quick_look_toggle_open_with(open));
+        });
+        ql.on_open_with_pick(|idx| {
+            current(|explorer| explorer.quick_look_open_with_pick(idx as usize));
+        });
+        ql.on_choose_app_pick(|| {
+            current(|explorer| explorer.quick_look_choose_app());
         });
         ql.window().on_close_requested(|| {
             current(|explorer| explorer.close_quick_look());
@@ -5341,6 +5366,11 @@ impl Explorer {
                                     state.window.invoke_focus_keys();
                                 }
                             });
+                        });
+                    }
+                    WinitEvent::Focused(false) => {
+                        slint::Timer::single_shot(Duration::from_millis(70), || {
+                            current(|explorer| explorer.quick_look_focus_lost());
                         });
                     }
                     WinitEvent::Resized(_) => {
@@ -5386,6 +5416,14 @@ impl Explorer {
             user_resized: saved_size.is_some(),
             pending_saved_size: saved_size,
             last_dpi: owner_dpi,
+            opened_at: Instant::now(),
+            details_open,
+            open_with_open: false,
+            choosing_app: false,
+            open_with_turn: 0,
+            open_with_ext: String::new(),
+            open_with_ids: Vec::new(),
+            path_copied_timer: slint::Timer::default(),
             programmatic_until: Some(Instant::now() + Duration::from_millis(450)),
             box_rect: (0.0, 0.0, 0.0, 0.0),
             settle_timer: slint::Timer::default(),
@@ -5537,7 +5575,12 @@ impl Explorer {
                 .max(state.window.window().scale_factor())
                 .max(1.0);
             let look_scale = state.window.global::<Look>().get_scale().max(0.5);
-            let (tw, th) = quick_look_target_size(aspect, is_pdf, work, dpr, look_scale);
+            let (mut tw, th) = quick_look_target_size(aspect, is_pdf, work, dpr, look_scale);
+            if state.details_open {
+                let max_w = (((work.2 - work.0).max(480) as f32) * 0.90).round() as i32;
+                let extra = (249.0 * look_scale * dpr).round() as i32;
+                tw = (tw + extra).min(max_w);
+            }
             let cur = state.window.window().size();
             if (cur.width as i32 - tw).abs() < 6 && (cur.height as i32 - th).abs() < 6 {
                 return;
@@ -5643,6 +5686,121 @@ impl Explorer {
         }
     }
 
+    fn quick_look_toggle_details(&self, open: bool) {
+        self.settings.borrow_mut().quick_look_details = open;
+        self.save_soon();
+        let owner = self.owner();
+        {
+            let mut slot = self.quick_look_win.borrow_mut();
+            let Some(state) = slot.as_mut() else { return };
+            state.details_open = open;
+            if open {
+                let child_hwnd = window_hwnd(state.window.window());
+                let work = system::monitor_work_area_for_window(child_hwnd)
+                    .or_else(|| system::monitor_work_area_for_window(owner))
+                    .unwrap_or_else(|| system::monitor_work_areas().into_iter().next().unwrap_or((0, 0, 1280, 800)));
+                let dpr = (system::window_dpi(child_hwnd) as f32 / 96.0)
+                    .max(state.window.window().scale_factor())
+                    .max(1.0);
+                let look_scale = state.window.global::<Look>().get_scale().max(0.5);
+                let max_w = (((work.2 - work.0).max(480) as f32) * 0.90).round() as i32;
+                let cur = state.window.window().size();
+                let wanted = ((cur.width as i32) + (249.0 * look_scale * dpr).round() as i32).min(max_w);
+                if wanted > (cur.width as i32) + 8 {
+                    state.programmatic_until = Some(Instant::now() + Duration::from_millis(350));
+                    state.window.window().set_size(slint::PhysicalSize::new(wanted as u32, cur.height));
+                    if let Some((x, y, _, h)) = system::window_rect(child_hwnd) {
+                        let (cx, cy) = clamp_window_position((x, y), (wanted, h), &[work]);
+                        system::set_window_position(child_hwnd, cx, cy);
+                    }
+                }
+            }
+        }
+        self.sync_quick_look_host();
+    }
+
+    fn quick_look_copy_path(&self) {
+        let mut slot = self.quick_look_win.borrow_mut();
+        let Some(state) = slot.as_mut() else { return };
+        let path = state.window.get_full_path().to_string();
+        if path.is_empty() {
+            return;
+        }
+        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+            let _ = clipboard.set_text(path);
+            state.window.set_path_copied(true);
+            state.path_copied_timer.start(
+                slint::TimerMode::SingleShot,
+                Duration::from_millis(1600),
+                || {
+                    current(|explorer| {
+                        if let Some(st) = explorer.quick_look_win.borrow().as_ref() {
+                            st.window.set_path_copied(false);
+                        }
+                    });
+                },
+            );
+        }
+    }
+
+    fn quick_look_toggle_open_with(&self, open: bool) {
+        let mut slot = self.quick_look_win.borrow_mut();
+        let Some(state) = slot.as_mut() else { return };
+        state.open_with_open = open;
+        if let Some(host) = state.host.as_ref() {
+            host.set_visible(!open);
+            if !open {
+                host.force_sync();
+            }
+        }
+    }
+
+    fn quick_look_open_with_pick(&self, index: usize) {
+        let picked = {
+            let slot = self.quick_look_win.borrow();
+            let Some(state) = slot.as_ref() else { return };
+            let app_id = state.open_with_ids.get(index).cloned();
+            app_id.map(|id| (state.entry.path.clone(), state.open_with_ext.clone(), id))
+        };
+        let Some((path, ext, app_id)) = picked else { return };
+        self.close_quick_look_with_focus(false);
+        self.refresh_on_focus.set(true);
+        system::open_with(&[path], &ext, &app_id);
+    }
+
+    fn quick_look_choose_app(&self) {
+        let path = {
+            let mut slot = self.quick_look_win.borrow_mut();
+            let Some(state) = slot.as_mut() else { return };
+            state.choosing_app = true;
+            state.entry.path.clone()
+        };
+        let owner = self.owner();
+        self.close_quick_look_with_focus(false);
+        self.refresh_on_focus.set(true);
+        system::choose_app(&path, owner);
+    }
+
+    fn quick_look_focus_lost(&self) {
+        let action = {
+            let slot = self.quick_look_win.borrow();
+            let Some(state) = slot.as_ref() else { return };
+            if state.opened_at.elapsed() < Duration::from_millis(350)
+                || state.open_with_open
+                || state.choosing_app
+            {
+                return;
+            }
+            let ql_hwnd = window_hwnd(state.window.window());
+            if system::is_window_or_descendant_foreground(ql_hwnd) {
+                return;
+            }
+            let fg = system::foreground_window();
+            fg != 0 && fg == self.owner()
+        };
+        self.close_quick_look_with_focus(action);
+    }
+
     fn quick_look_open(&self) {
         let row = self.quick_look_win.borrow().as_ref().map(|s| s.row);
         self.close_quick_look();
@@ -5652,21 +5810,32 @@ impl Explorer {
     }
 
     fn close_quick_look(&self) {
-        if let Some(mut state) = self.quick_look_win.borrow_mut().take() {
+        self.close_quick_look_with_focus(true);
+    }
+
+    fn close_quick_look_with_focus(&self, restore_focus: bool) {
+        let closed_row = if let Some(mut state) = self.quick_look_win.borrow_mut().take() {
+            let row = state.row;
             state.settle_timer.stop();
+            state.path_copied_timer.stop();
             state.folder_size_stop.store(true, Ordering::Relaxed);
             state.host_timeout.stop();
             if let Some(host) = state.host.take() {
                 host.stop();
             }
             let _ = state.window.hide();
-        }
-        let owner = self.owner();
-        if owner != 0 {
-            system::bring_to_front(owner);
-        }
-        if let Some(main) = self.window.upgrade() {
-            main.invoke_focus_keys();
+            Some(row)
+        } else {
+            None
+        };
+        if restore_focus && closed_row.is_some() {
+            let owner = self.owner();
+            if owner != 0 {
+                system::bring_to_front(owner);
+            }
+            if let Some(main) = self.window.upgrade() {
+                main.invoke_focus_keys();
+            }
         }
         self.details_overlay_changed();
     }
@@ -5715,9 +5884,17 @@ impl Explorer {
         state.row = row;
         state.entry = entry.clone();
         state.turn = state.turn.wrapping_add(1).max(1);
+        state.open_with_open = false;
+        state.choosing_app = false;
+        state.path_copied_timer.stop();
         let win = &state.window;
         win.set_item_name(entry.name.as_str().into());
-        win.set_counter_text(format!("{} / {total}", row + 1).into());
+        let counter = if self.spanish {
+            format!("{} de {total}", row + 1)
+        } else {
+            format!("{} of {total}", row + 1)
+        };
+        win.set_counter_text(counter.into());
         win.set_footer_info(Default::default());
         win.set_can_prev(row > 0);
         win.set_can_next(row + 1 < total);
@@ -5727,7 +5904,73 @@ impl Explorer {
         win.set_list_rows(model(Vec::new()));
         win.set_summary_text(Default::default());
         win.set_folder_size_text(Default::default());
-        state.turn
+        win.set_detail_facts(model(Vec::new()));
+        win.set_path_copied(false);
+        win.set_open_with_shown(false);
+        let is_game = entry.path.starts_with(":game:");
+        win.set_full_path(if is_game { Default::default() } else { entry.path.as_str().into() });
+        let ext = if entry.folder || is_game {
+            String::new()
+        } else {
+            std::path::Path::new(&entry.path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default()
+        };
+        let can_ow = !ext.is_empty() && entry.state == State::Here;
+        win.set_can_open_with(can_ow);
+        let ow_fetch = if can_ow {
+            if state.open_with_ext != ext || state.open_with_ids.is_empty() {
+                state.open_with_turn = state.open_with_turn.wrapping_add(1).max(1);
+                state.open_with_ext = ext.clone();
+                state.open_with_ids.clear();
+                win.set_open_with_apps(model(Vec::new()));
+                Some((state.open_with_turn, ext, self.slot_pixels(18.0, true)))
+            } else {
+                None
+            }
+        } else {
+            state.open_with_ext.clear();
+            state.open_with_ids.clear();
+            win.set_open_with_apps(model(Vec::new()));
+            None
+        };
+        let turn = state.turn;
+        drop(slot);
+        if let Some((ow_turn, ext, icon_px)) = ow_fetch {
+            std::thread::spawn(move || {
+                let apps = system::open_with_apps(&ext, icon_px);
+                let _ = slint::invoke_from_event_loop(move || {
+                    current(|explorer| explorer.quick_look_open_with_ready(ow_turn, ext, apps));
+                });
+            });
+        }
+        turn
+    }
+
+    fn quick_look_open_with_ready(&self, ow_turn: u64, ext: String, apps: Vec<system::OpenWithApp>) {
+        let mut slot = self.quick_look_win.borrow_mut();
+        let Some(state) = slot.as_mut() else { return };
+        if state.open_with_turn != ow_turn || state.open_with_ext != ext {
+            return;
+        }
+        let mut ids = Vec::with_capacity(apps.len());
+        let mut rows = Vec::with_capacity(apps.len());
+        for app in apps {
+            ids.push(app.id);
+            let (has_icon, icon) = match app.icon {
+                Some(picture) => (true, to_image(picture)),
+                None => (false, Image::default()),
+            };
+            rows.push(AppEntry {
+                name: app.name.into(),
+                icon,
+                has_icon,
+            });
+        }
+        state.open_with_ids = ids;
+        state.window.set_open_with_apps(model(rows));
     }
 
     fn start_quick_look_load(&self, turn: u64) {
@@ -5779,6 +6022,24 @@ impl Explorer {
                     String::new()
                 };
                 let summary = format!("{}{saves_note}", game.install_path);
+                let install_path = game.install_path.clone();
+                let mut game_facts: Vec<(String, String)> = Vec::new();
+                game_facts.push((
+                    if spanish { "Plataforma".to_string() } else { "Launcher".to_string() },
+                    game.launcher.clone(),
+                ));
+                if !size_text.is_empty() {
+                    game_facts.push((
+                        if spanish { "Tamaño".to_string() } else { "Size".to_string() },
+                        size_text.clone(),
+                    ));
+                }
+                if !played_text.is_empty() {
+                    game_facts.push((
+                        if spanish { "Último jugado".to_string() } else { "Last played".to_string() },
+                        game.last_played.map(|t| folder::date(t, spanish)).unwrap_or_default(),
+                    ));
+                }
                 let art_path = game.icon_path.clone();
                 let exe_path = game.exe_path.clone();
                 std::thread::spawn(move || {
@@ -5787,7 +6048,16 @@ impl Explorer {
                     system::finish_thread();
                     let _ = slint::invoke_from_event_loop(move || {
                         current(|explorer| {
-                            explorer.quick_look_game_ready(turn, pic, kind_text, size_text, played_text, summary);
+                            explorer.quick_look_game_ready(
+                                turn,
+                                pic,
+                                kind_text,
+                                size_text,
+                                played_text,
+                                summary,
+                                game_facts,
+                                install_path,
+                            );
                         });
                     });
                 });
@@ -5811,10 +6081,11 @@ impl Explorer {
                 fallback_px,
                 spanish,
             );
+            let details = quicklook::load_details(&path, is_dir, size, modified, &content, spanish);
             let (aspect, is_pdf) = quicklook::content_aspect_hint(std::path::Path::new(&path), &content);
             system::finish_thread();
             let _ = slint::invoke_from_event_loop(move || {
-                current(|explorer| explorer.quick_look_content_ready(turn, content, aspect, is_pdf));
+                current(|explorer| explorer.quick_look_content_ready(turn, content, Some(details), aspect, is_pdf));
             });
         });
     }
@@ -5827,6 +6098,8 @@ impl Explorer {
         size: String,
         modified: String,
         summary: String,
+        facts: Vec<(String, String)>,
+        install_path: String,
     ) {
         let slot = self.quick_look_win.borrow();
         let Some(state) = slot.as_ref() else { return };
@@ -5845,6 +6118,12 @@ impl Explorer {
         win.set_fallback_size(size.into());
         win.set_fallback_modified(modified.into());
         win.set_summary_text(summary.into());
+        win.set_full_path(install_path.into());
+        let fact_rows: Vec<Fact> = facts
+            .into_iter()
+            .map(|(n, v)| Fact { name: n.into(), value: v.into() })
+            .collect();
+        win.set_detail_facts(model(fact_rows));
         win.set_preview_mode(6);
     }
 
@@ -5852,6 +6131,7 @@ impl Explorer {
         &self,
         turn: u64,
         content: PreviewContent,
+        details: Option<quicklook::QuickDetails>,
         aspect: Option<f32>,
         is_pdf: bool,
     ) {
@@ -5873,6 +6153,15 @@ impl Explorer {
                 return;
             }
             let win = &state.window;
+            if let Some(det) = details {
+                let fact_rows: Vec<Fact> = det
+                    .facts
+                    .into_iter()
+                    .map(|(n, v)| Fact { name: n.into(), value: v.into() })
+                    .collect();
+                win.set_detail_facts(model(fact_rows));
+                win.set_full_path(det.path.into());
+            }
             match content {
                 PreviewContent::Image { picture, info } => {
                     win.set_image_width(picture.width as f32);
@@ -6076,7 +6365,7 @@ impl Explorer {
             );
             system::finish_thread();
             let _ = slint::invoke_from_event_loop(move || {
-                current(|explorer| explorer.quick_look_content_ready(turn, fb, None, false));
+                current(|explorer| explorer.quick_look_content_ready(turn, fb, None, None, false));
             });
         });
     }

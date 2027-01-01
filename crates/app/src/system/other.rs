@@ -184,6 +184,18 @@ pub fn window_dpi(_hwnd: isize) -> u32 {
     96
 }
 
+pub fn foreground_window() -> isize {
+    0
+}
+
+pub fn is_window_or_descendant_foreground(_hwnd: isize) -> bool {
+    true
+}
+
+pub fn media_meta(_path: &str) -> super::MediaMeta {
+    super::MediaMeta::default()
+}
+
 pub fn kind(_extension: &str) -> Option<String> {
     None
 }
