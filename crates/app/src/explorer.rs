@@ -5477,12 +5477,15 @@ impl Explorer {
         let Some(window) = self.window.upgrade() else { return };
         let tabs = self.tabs.borrow();
         window.set_tab_count(tabs.len() as i32);
+        let games_shape = window.global::<Shape>().get_games();
         for (i, tab) in tabs.iter().enumerate() {
             let row = self.strip.iter().position(|info| info.id == tab.id);
+            let is_games = tab.location() == GAMES;
             let info = TabInfo {
                 id: tab.id,
                 name: self.folder_name(tab.location()).into(),
-                icon: self.folder_icon(tab.location(), self.slot_pixels(17.0, true)),
+                icon: if is_games { Image::default() } else { self.folder_icon(tab.location(), self.slot_pixels(17.0, true)) },
+                shape: if is_games { games_shape.clone() } else { Default::default() },
                 active: i == self.tab.get(),
                 fresh: row.is_none() && self.strip.row_count() > 0,
                 closing: false,

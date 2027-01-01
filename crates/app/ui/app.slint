@@ -1288,9 +1288,11 @@ export component AppWindow inherits Window {
                                             border-radius: 6px;
                                             background: folder-touch.has-hover ? Look.selected : Look.nav;
                                             folder-row := HorizontalLayout {
-                                                padding-left: 8px;
+                                                padding-left: 7px;
                                                 padding-right: 8px;
+                                                spacing: 4px;
                                                 alignment: center;
+                                                VerticalLayout { alignment: center; Glyph { side: 12px; commands: Shape.folder; } }
                                                 Text { text: Say.t("Folder", "Carpeta"); color: Look.ink; font-size: 11px * Look.scale; font-weight: 600; vertical-alignment: center; }
                                             }
                                             folder-touch := TouchArea {
@@ -1305,9 +1307,11 @@ export component AppWindow inherits Window {
                                             border-radius: 6px;
                                             background: mods-touch.has-hover ? Look.selected : Look.nav;
                                             mods-row := HorizontalLayout {
-                                                padding-left: 8px;
+                                                padding-left: 7px;
                                                 padding-right: 8px;
+                                                spacing: 4px;
                                                 alignment: center;
+                                                VerticalLayout { alignment: center; Glyph { side: 12px; commands: Shape.mods; } }
                                                 Text { text: "Mods"; color: Look.ink; font-size: 11px * Look.scale; font-weight: 600; vertical-alignment: center; }
                                             }
                                             mods-touch := TouchArea {
@@ -1322,9 +1326,11 @@ export component AppWindow inherits Window {
                                             border-radius: 6px;
                                             background: worlds-touch.has-hover ? Look.selected : Look.nav;
                                             worlds-row := HorizontalLayout {
-                                                padding-left: 8px;
+                                                padding-left: 7px;
                                                 padding-right: 8px;
+                                                spacing: 4px;
                                                 alignment: center;
+                                                VerticalLayout { alignment: center; Glyph { side: 12px; commands: Shape.worlds; } }
                                                 Text { text: Say.t("Worlds", "Mundos"); color: Look.ink; font-size: 11px * Look.scale; font-weight: 600; vertical-alignment: center; }
                                             }
                                             worlds-touch := TouchArea {
@@ -1339,9 +1345,11 @@ export component AppWindow inherits Window {
                                             border-radius: 6px;
                                             background: packs-touch.has-hover ? Look.selected : Look.nav;
                                             packs-row := HorizontalLayout {
-                                                padding-left: 8px;
+                                                padding-left: 7px;
                                                 padding-right: 8px;
+                                                spacing: 4px;
                                                 alignment: center;
+                                                VerticalLayout { alignment: center; Glyph { side: 12px; commands: Shape.packs; } }
                                                 Text { text: Say.t("Packs", "Paquetes"); color: Look.ink; font-size: 11px * Look.scale; font-weight: 600; vertical-alignment: center; }
                                             }
                                             packs-touch := TouchArea {
@@ -1356,9 +1364,11 @@ export component AppWindow inherits Window {
                                             border-radius: 6px;
                                             background: shaders-touch.has-hover ? Look.selected : Look.nav;
                                             shaders-row := HorizontalLayout {
-                                                padding-left: 8px;
+                                                padding-left: 7px;
                                                 padding-right: 8px;
+                                                spacing: 4px;
                                                 alignment: center;
+                                                VerticalLayout { alignment: center; Glyph { side: 12px; commands: Shape.sun; } }
                                                 Text { text: "Shaders"; color: Look.ink; font-size: 11px * Look.scale; font-weight: 600; vertical-alignment: center; }
                                             }
                                             shaders-touch := TouchArea {
@@ -2059,10 +2069,10 @@ export component AppWindow inherits Window {
                     }
                     if root.menu == 6 && root.menu-game >= 0 && root.menu-game < root.game-cards.length: VerticalLayout {
                         property <GameCard> g: root.game-cards[root.menu-game];
-                        Choice { text: Say.t("Open game folder", "Abrir carpeta del juego"); shape: Shape.open; enabled: g.available; first: true; by-key: root.menu-by-key; clicked => { root.close-menu(); root.game-action(g.id, "folder"); } }
-                        if g.has-mods: Choice { text: Say.t("Open mods folder", "Abrir carpeta de mods"); shape: Shape.folder-size; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "mods"); } }
-                        if g.minecraft && g.has-worlds: Choice { text: Say.t("Worlds", "Mundos"); shape: Shape.open; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "worlds"); } }
-                        if g.minecraft && g.has-resource-packs: Choice { text: Say.t("Resource packs", "Paquetes de recursos"); shape: Shape.shapes; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "resourcepacks"); } }
+                        Choice { text: Say.t("Open game folder", "Abrir carpeta del juego"); shape: Shape.folder; enabled: g.available; first: true; by-key: root.menu-by-key; clicked => { root.close-menu(); root.game-action(g.id, "folder"); } }
+                        if g.has-mods: Choice { text: Say.t("Open mods folder", "Abrir carpeta de mods"); shape: Shape.mods; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "mods"); } }
+                        if g.minecraft && g.has-worlds: Choice { text: Say.t("Worlds", "Mundos"); shape: Shape.worlds; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "worlds"); } }
+                        if g.minecraft && g.has-resource-packs: Choice { text: Say.t("Resource packs", "Paquetes de recursos"); shape: Shape.packs; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "resourcepacks"); } }
                         if g.minecraft && g.has-shaders: Choice { text: "Shaders"; shape: Shape.sun; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "shaders"); } }
                         if g.can-play: Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
                         if g.can-play: Choice { text: Say.t("Play", "Jugar"); shape: Shape.play; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "play"); } }

@@ -1,6 +1,6 @@
 import { Look, Nav, Say, Shape, Tip } from "look.slint";
 
-export struct TabInfo { id: int, name: string, icon: image, active: bool, fresh: bool, closing: bool }
+export struct TabInfo { id: int, name: string, icon: image, shape: string, active: bool, fresh: bool, closing: bool }
 
 export component Glyph inherits Path {
     in property <length> side: 20px;
@@ -10,6 +10,8 @@ export component Glyph inherits Path {
     viewbox-height: 20;
     stroke: Look.ink;
     stroke-width: 1.6px * (side / 20px);
+    stroke-line-cap: round;
+    stroke-line-join: round;
 }
 
 export component Reach inherits FocusScope {
@@ -377,7 +379,8 @@ export component TabView inherits Rectangle {
                 if (event.button == PointerEventButton.middle && event.kind == PointerEventKind.up) { root.closed(); }
             }
         }
-        Image { x: 12px; width: round(17 * Look.scale) * 1px; height: round(17 * Look.scale) * 1px; source: root.info.icon; image-fit: fill; }
+        if root.info.shape == "": Image { x: 12px; width: round(17 * Look.scale) * 1px; height: round(17 * Look.scale) * 1px; source: root.info.icon; image-fit: fill; }
+        if root.info.shape != "": Glyph { x: 12px; side: round(17 * Look.scale) * 1px; commands: root.info.shape; }
         Text { x: 38px; width: parent.width - 72px; text: root.info.name; color: Look.ink; font-weight: 600; overflow: elide; }
         Tool { x: parent.width - 31px; width: 25px; height: 25px; side: 13px; shape: Shape.close; stops: false; label: Say.t("Close tab (Ctrl+W)", "Cerrar pestaña (Ctrl+W)"); clicked => { root.closed(); } }
         Reach { enabled: !root.closing; chosen => { root.picked(); } }
