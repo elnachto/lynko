@@ -169,6 +169,8 @@ impl PreviewHost {
 
     pub fn set_visible(&self, _visible: bool) {}
 
+    pub fn force_sync(&self) {}
+
     pub fn stop(self) {}
 }
 

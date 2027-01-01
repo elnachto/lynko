@@ -325,6 +325,8 @@ struct QuickLookState {
     turn: u64,
     placed: bool,
     user_resized: bool,
+    pending_saved_size: Option<WindowSize>,
+    last_dpi: u32,
     programmatic_until: Option<Instant>,
     box_rect: (f32, f32, f32, f32),
     settle_timer: slint::Timer,
@@ -5307,23 +5309,7 @@ impl Explorer {
         sync_child_look(&main, &ql.global::<Look>(), &ql.global::<Say>());
         let saved_size = self.settings.borrow().quick_look_size;
         let owner = self.owner();
-        let owner_dpi = system::window_dpi(owner) as f32 / 96.0;
-        let look_scale = main.global::<Look>().get_scale().max(0.5);
-        let work = system::monitor_work_area_for_window(owner)
-            .unwrap_or_else(|| system::monitor_work_areas().into_iter().next().unwrap_or((0, 0, 1280, 800)));
-        if let Some(sz) = saved_size {
-            let work_w = (work.2 - work.0).max(480);
-            let work_h = (work.3 - work.1).max(360);
-            let max_w = ((work_w as f32) * 0.92).round() as i32;
-            let max_h = ((work_h as f32) * 0.92).round() as i32;
-            let pw = ((sz.width as f32) * owner_dpi).round() as i32;
-            let ph = ((sz.height as f32) * owner_dpi).round() as i32;
-            let min_w = (460.0 * look_scale * owner_dpi).round() as i32;
-            let min_h = (360.0 * look_scale * owner_dpi).round() as i32;
-            let w = pw.clamp(min_w.min(max_w), max_w).max(200) as u32;
-            let h = ph.clamp(min_h.min(max_h), max_h).max(200) as u32;
-            ql.window().set_size(slint::PhysicalSize::new(w, h));
-        }
+        let owner_dpi = system::window_dpi(owner);
         ql.on_navigate(|delta| {
             current(|explorer| explorer.quick_look_navigate(delta));
         });
@@ -5364,14 +5350,9 @@ impl Explorer {
                     }
                     WinitEvent::ScaleFactorChanged { .. } => {
                         let _ = slint::invoke_from_event_loop(|| {
-                            current(|explorer| {
-                                if let Some(state) = explorer.quick_look_win.borrow_mut().as_mut() {
-                                    state.programmatic_until = Some(Instant::now() + Duration::from_millis(350));
-                                }
-                                explorer.sync_quick_look_host();
-                            });
+                            current(|explorer| explorer.quick_look_scale_changed());
                         });
-                        slint::Timer::single_shot(Duration::from_millis(60), || {
+                        slint::Timer::single_shot(Duration::from_millis(80), || {
                             current(|explorer| explorer.sync_quick_look_host());
                         });
                     }
@@ -5403,7 +5384,9 @@ impl Explorer {
             turn: 0,
             placed: false,
             user_resized: saved_size.is_some(),
-            programmatic_until: Some(Instant::now() + Duration::from_millis(350)),
+            pending_saved_size: saved_size,
+            last_dpi: owner_dpi,
+            programmatic_until: Some(Instant::now() + Duration::from_millis(450)),
             box_rect: (0.0, 0.0, 0.0, 0.0),
             settle_timer: slint::Timer::default(),
             folder_size_stop: Arc::new(AtomicBool::new(false)),
@@ -5435,28 +5418,106 @@ impl Explorer {
             if child_hwnd == 0 {
                 return;
             }
-            let Some((_, _, cur_w, cur_h)) = system::window_rect(child_hwnd) else { return };
+            let Some((_, _, mut cur_w, mut cur_h)) = system::window_rect(child_hwnd) else { return };
             if cur_w <= 0 || cur_h <= 0 {
                 return;
             }
-            state.programmatic_until = Some(Instant::now() + Duration::from_millis(300));
+            state.programmatic_until = Some(Instant::now() + Duration::from_millis(450));
             system::set_window_owner(child_hwnd, owner);
-            let area = system::monitor_work_area_for_window(owner)
-                .map(|a| vec![a])
-                .unwrap_or_else(system::monitor_work_areas);
+            let work = system::monitor_work_area_for_window(owner)
+                .unwrap_or_else(|| system::monitor_work_areas().into_iter().next().unwrap_or((0, 0, 1280, 800)));
+            let area = vec![work];
             let base = system::window_rect(owner)
                 .map(|(mx, my, mw, mh)| (mx + (mw - cur_w) / 2, my + (mh - cur_h) / 2))
-                .unwrap_or((100, 100));
+                .unwrap_or((work.0 + 40, work.1 + 40));
             let (tx, ty) = clamp_window_position(base, (cur_w, cur_h), &area);
             system::set_window_position(child_hwnd, tx, ty);
+            let actual_dpi = system::window_dpi(child_hwnd);
+            state.last_dpi = actual_dpi;
+            let dpr = (actual_dpi as f32 / 96.0).max(1.0);
+            let look_scale = state.window.global::<Look>().get_scale().max(0.5);
+            let work_w = (work.2 - work.0).max(480);
+            let work_h = (work.3 - work.1).max(360);
+            let max_w = ((work_w as f32) * 0.90).round() as i32;
+            let max_h = ((work_h as f32) * 0.90).round() as i32;
+            let min_w = (460.0 * look_scale * dpr).round() as i32;
+            let min_h = (360.0 * look_scale * dpr).round() as i32;
+            if let Some(sz) = state.pending_saved_size.take() {
+                let pw = ((sz.width as f32) * dpr).round() as i32;
+                let ph = ((sz.height as f32) * dpr).round() as i32;
+                let w = pw.clamp(min_w.min(max_w), max_w).max(200);
+                let h = ph.clamp(min_h.min(max_h), max_h).max(200);
+                state.window.window().set_size(slint::PhysicalSize::new(w as u32, h as u32));
+                cur_w = w;
+                cur_h = h;
+            } else if cur_w > max_w || cur_h > max_h {
+                let w = cur_w.clamp(min_w.min(max_w), max_w).max(200);
+                let h = cur_h.clamp(min_h.min(max_h), max_h).max(200);
+                state.window.window().set_size(slint::PhysicalSize::new(w as u32, h as u32));
+                cur_w = w;
+                cur_h = h;
+            }
+            let base2 = system::window_rect(owner)
+                .map(|(mx, my, mw, mh)| (mx + (mw - cur_w) / 2, my + (mh - cur_h) / 2))
+                .unwrap_or((work.0 + (work_w - cur_w) / 2, work.1 + (work_h - cur_h) / 2));
+            let (tx2, ty2) = clamp_window_position(base2, (cur_w, cur_h), &area);
+            system::set_window_position(child_hwnd, tx2, ty2);
             system::bring_to_front(child_hwnd);
             state.window.invoke_focus_keys();
             state.placed = true;
         }
         self.sync_quick_look_host();
-        slint::Timer::single_shot(Duration::from_millis(50), || {
+        slint::Timer::single_shot(Duration::from_millis(60), || {
             current(|explorer| explorer.sync_quick_look_host());
         });
+    }
+
+    fn quick_look_scale_changed(&self) {
+        let reload = {
+            let mut slot = self.quick_look_win.borrow_mut();
+            let Some(state) = slot.as_mut() else { return };
+            state.programmatic_until = Some(Instant::now() + Duration::from_millis(500));
+            let child_hwnd = window_hwnd(state.window.window());
+            let new_dpi = system::window_dpi(child_hwnd);
+            if let Some(work) = system::monitor_work_area_for_window(child_hwnd) {
+                let work_w = (work.2 - work.0).max(480);
+                let work_h = (work.3 - work.1).max(360);
+                let max_w = ((work_w as f32) * 0.90).round() as i32;
+                let max_h = ((work_h as f32) * 0.90).round() as i32;
+                let cur = state.window.window().size();
+                if (cur.width as i32) > max_w || (cur.height as i32) > max_h {
+                    let nw = (cur.width as i32).min(max_w).max(200);
+                    let nh = (cur.height as i32).min(max_h).max(200);
+                    state.window.window().set_size(slint::PhysicalSize::new(nw as u32, nh as u32));
+                    if let Some((x, y, _, _)) = system::window_rect(child_hwnd) {
+                        let (cx, cy) = clamp_window_position((x, y), (nw, nh), &[work]);
+                        system::set_window_position(child_hwnd, cx, cy);
+                    }
+                }
+            }
+            let dpi_changed = new_dpi != state.last_dpi;
+            state.last_dpi = new_dpi;
+            if dpi_changed && state.host.is_some() {
+                if let Some(host) = state.host.take() {
+                    host.stop();
+                }
+                Some((state.turn, state.entry.path.clone()))
+            } else {
+                None
+            }
+        };
+        if let Some((turn, path)) = reload {
+            slint::Timer::single_shot(Duration::from_millis(90), move || {
+                current(|explorer| explorer.start_quick_look_shell_host(turn, path));
+            });
+        } else {
+            self.sync_quick_look_host();
+            if let Some(state) = self.quick_look_win.borrow().as_ref() {
+                if let Some(host) = state.host.as_ref() {
+                    host.force_sync();
+                }
+            }
+        }
     }
 
     fn apply_quick_look_content_size(&self, aspect: Option<f32>, is_pdf: bool) {
@@ -5985,6 +6046,7 @@ impl Explorer {
                     let rect = self.quick_look_preview_rect(state);
                     host.resize(rect);
                     host.set_visible(true);
+                    host.force_sync();
                 }
                 return;
             }
@@ -9884,6 +9946,15 @@ pub fn run() -> Result<(), slint::PlatformError> {
     explorer.show_look();
     explorer.load(0.0, 0.0, true);
     explorer.refresh_games();
+    window.window().on_close_requested(|| {
+        current(|explorer| {
+            explorer.close_quick_look();
+            explorer.close_batch_rename();
+            explorer.close_compress_options();
+            explorer.clear_details_preview();
+        });
+        slint::CloseRequestResponse::HideWindow
+    });
     window.show()?;
     watch(&window);
     let result = slint::run_event_loop();

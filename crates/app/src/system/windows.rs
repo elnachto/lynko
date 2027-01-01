@@ -11,8 +11,9 @@ use windows::Win32::Globalization::{GetUserDefaultUILanguage, MultiByteToWideCha
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC, DeleteObject,
     EnumDisplayMonitors, FillRect, GetDC, GetDIBits, GetDeviceCaps, GetMonitorInfoW, GetObjectW,
-    MonitorFromWindow, ReleaseDC, SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
+    MonitorFromWindow, RedrawWindow, ReleaseDC, SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
     DIB_RGB_COLORS, HBITMAP, HDC, HMONITOR, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    RDW_ALLCHILDREN, RDW_INVALIDATE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetLogicalDrives,
@@ -64,13 +65,16 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx,
-    GetClientRect, GetIconInfo, GetMessageW, GetWindowLongPtrW, GetWindowRect, IsWindow,
-    MoveWindow, PeekMessageW, PostThreadMessageW, PrivateExtractIconsW, RegisterClassW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, DI_NORMAL, GWLP_HWNDPARENT, GWLP_USERDATA, HICON, HWND_TOP, ICONINFO, MSG,
-    PM_NOREMOVE, PM_REMOVE, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    WINDOW_EX_STYLE, WM_APP, WM_ERASEBKGND, WM_NULL, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+    EnumChildWindows, GetClassNameW, GetClientRect, GetIconInfo, GetMessageW, GetParent,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, IsChild, IsWindow, IsWindowVisible, MoveWindow,
+    PeekMessageW, PostThreadMessageW, PrivateExtractIconsW, RegisterClassW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, DI_NORMAL, GWLP_HWNDPARENT, GWLP_USERDATA, GW_CHILD, HICON, HWND_TOP,
+    ICONINFO, MSG, PM_NOREMOVE, PM_REMOVE, SPI_GETCLIENTAREAANIMATION, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WM_APP, WM_DPICHANGED_AFTERPARENT,
+    WM_ERASEBKGND, WM_NULL, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS,
 };
 
 const REMOVABLE: u32 = 2;
@@ -751,8 +755,237 @@ pub struct PreviewHost {
 
 const PREVIEW_RESIZE_MSG: u32 = WM_APP + 11;
 const PREVIEW_QUIT_MSG: u32 = WM_APP + 12;
+const PREVIEW_SYNC_MSG: u32 = WM_APP + 13;
+
+const EVENT_OBJECT_CREATE: u32 = 0x8000;
+const EVENT_OBJECT_SHOW: u32 = 0x8002;
+const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
+const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+const OBJID_WINDOW: i32 = 0;
+
+type WinEventProc = unsafe extern "system" fn(
+    isize,
+    u32,
+    HWND,
+    i32,
+    i32,
+    u32,
+    u32,
+);
+
+#[link(name = "user32")]
+extern "system" {
+    fn SetWinEventHook(
+        event_min: u32,
+        event_max: u32,
+        hmod: isize,
+        cb: WinEventProc,
+        id_process: u32,
+        id_thread: u32,
+        flags: u32,
+    ) -> isize;
+    fn UnhookWinEvent(hook: isize) -> i32;
+}
 
 static PREVIEW_HOST_CLASS: OnceLock<()> = OnceLock::new();
+static PREVIEW_HOST_THREADS: OnceLock<Mutex<std::collections::HashMap<isize, u32>>> = OnceLock::new();
+
+fn preview_host_threads() -> &'static Mutex<std::collections::HashMap<isize, u32>> {
+    PREVIEW_HOST_THREADS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+struct PreviewEventState {
+    host: isize,
+    tid: u32,
+    last_post: Option<std::time::Instant>,
+    syncing: bool,
+}
+
+thread_local! {
+    static PREVIEW_EVENT_STATE: std::cell::RefCell<Option<PreviewEventState>> = const { std::cell::RefCell::new(None) };
+}
+
+unsafe fn window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let n = GetClassNameW(hwnd, &mut buf);
+    if n > 0 {
+        String::from_utf16_lossy(&buf[..n as usize])
+    } else {
+        String::new()
+    }
+}
+
+unsafe fn child_drifted_from_host(host: HWND, child: HWND) -> bool {
+    if !IsWindowVisible(child).as_bool() {
+        return false;
+    }
+    let mut host_wr = RECT::default();
+    let mut host_cr = RECT::default();
+    let mut ch_wr = RECT::default();
+    if GetWindowRect(host, &mut host_wr).is_err()
+        || GetClientRect(host, &mut host_cr).is_err()
+        || GetWindowRect(child, &mut ch_wr).is_err()
+    {
+        return false;
+    }
+    let cw = host_cr.right - host_cr.left;
+    let ch = host_cr.bottom - host_cr.top;
+    if cw <= 4 || ch <= 4 {
+        return false;
+    }
+    let cls = window_class_name(child);
+    if cls == "Intermediate D3D Window" {
+        return (ch_wr.left - host_wr.left).abs() > 2 || (ch_wr.top - host_wr.top).abs() > 2;
+    }
+    let is_direct = GetParent(child).ok() == Some(host);
+    let is_webview = matches!(
+        cls.as_str(),
+        "PdfWebviewPreview"
+            | "Chrome_WidgetWin_0"
+            | "Chrome_WidgetWin_1"
+            | "Chrome_RenderWidgetHostHWND"
+    );
+    if !is_direct && !is_webview {
+        return false;
+    }
+    let ch_w = ch_wr.right - ch_wr.left;
+    let ch_h = ch_wr.bottom - ch_wr.top;
+    (ch_wr.left - host_wr.left).abs() > 2
+        || (ch_wr.top - host_wr.top).abs() > 2
+        || (ch_w - cw).abs() > 2
+        || (ch_h - ch).abs() > 2
+}
+
+unsafe extern "system" fn preview_win_event_proc(
+    _hook: isize,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if id_object != OBJID_WINDOW || hwnd.0.is_null() {
+        return;
+    }
+    if event != EVENT_OBJECT_CREATE
+        && event != EVENT_OBJECT_SHOW
+        && event != EVENT_OBJECT_LOCATIONCHANGE
+    {
+        return;
+    }
+    PREVIEW_EVENT_STATE.with(|slot| {
+        let Ok(mut guard) = slot.try_borrow_mut() else { return };
+        let Some(state) = guard.as_mut() else { return };
+        if state.syncing || state.host == 0 {
+            return;
+        }
+        let host = HWND(state.host as *mut _);
+        if !IsWindow(Some(host)).as_bool() || !IsChild(host, hwnd).as_bool() {
+            return;
+        }
+        let should_sync = event != EVENT_OBJECT_LOCATIONCHANGE || child_drifted_from_host(host, hwnd);
+        if !should_sync {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if let Some(prev) = state.last_post {
+            if now.duration_since(prev) < std::time::Duration::from_millis(60) {
+                return;
+            }
+        }
+        state.last_post = Some(now);
+        let _ = PostThreadMessageW(state.tid, PREVIEW_SYNC_MSG, WPARAM(0), LPARAM(0));
+    });
+}
+
+struct ChildFixCtx {
+    host: HWND,
+    host_wr: RECT,
+    cw: i32,
+    ch: i32,
+}
+
+unsafe extern "system" fn fix_preview_child_proc(child: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &*(lparam.0 as *const ChildFixCtx);
+    if !IsWindowVisible(child).as_bool() {
+        return BOOL(1);
+    }
+    let cls = window_class_name(child);
+    if cls == "Intermediate D3D Window" {
+        return BOOL(1);
+    }
+    let is_direct = GetParent(child).ok() == Some(ctx.host);
+    let is_webview = matches!(
+        cls.as_str(),
+        "PdfWebviewPreview"
+            | "Chrome_WidgetWin_0"
+            | "Chrome_WidgetWin_1"
+            | "Chrome_RenderWidgetHostHWND"
+    );
+    if !is_direct && !is_webview {
+        return BOOL(1);
+    }
+    let mut wr = RECT::default();
+    if GetWindowRect(child, &mut wr).is_ok() {
+        let w = wr.right - wr.left;
+        let h = wr.bottom - wr.top;
+        if (wr.left - ctx.host_wr.left).abs() > 2
+            || (wr.top - ctx.host_wr.top).abs() > 2
+            || (w - ctx.cw).abs() > 2
+            || (h - ctx.ch).abs() > 2
+        {
+            let _ = SetWindowPos(
+                child,
+                None,
+                0,
+                0,
+                ctx.cw.max(1),
+                ctx.ch.max(1),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            );
+        }
+    }
+    BOOL(1)
+}
+
+unsafe fn sync_preview_children(host: HWND, cw: i32, ch: i32) {
+    let mut host_wr = RECT::default();
+    if GetWindowRect(host, &mut host_wr).is_err() {
+        return;
+    }
+    let ctx = ChildFixCtx {
+        host,
+        host_wr,
+        cw,
+        ch,
+    };
+    let _ = EnumChildWindows(
+        Some(host),
+        Some(fix_preview_child_proc),
+        LPARAM(&ctx as *const ChildFixCtx as isize),
+    );
+}
+
+unsafe fn host_covered_by_child(host: HWND, rc: &RECT) -> bool {
+    let cw = rc.right - rc.left;
+    let ch = rc.bottom - rc.top;
+    if cw <= 0 || ch <= 0 {
+        return false;
+    }
+    let Ok(child) = GetWindow(host, GW_CHILD) else {
+        return false;
+    };
+    if child.0.is_null() || !IsWindowVisible(child).as_bool() {
+        return false;
+    }
+    let mut cr = RECT::default();
+    if GetClientRect(child, &mut cr).is_err() {
+        return false;
+    }
+    (cr.right - cr.left) >= cw - 2 && (cr.bottom - cr.top) >= ch - 2
+}
 
 unsafe extern "system" fn preview_host_wndproc(
     hwnd: HWND,
@@ -761,14 +994,26 @@ unsafe extern "system" fn preview_host_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_ERASEBKGND {
-        let hdc = HDC(wparam.0 as *mut _);
         let mut rc = RECT::default();
         if GetClientRect(hwnd, &mut rc).is_ok() {
+            if host_covered_by_child(hwnd, &rc) {
+                return LRESULT(1);
+            }
+            let hdc = HDC(wparam.0 as *mut _);
             let color = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u32;
             let brush = CreateSolidBrush(COLORREF(color));
             let _ = FillRect(hdc, &rc, brush);
             let _ = DeleteObject(brush.into());
             return LRESULT(1);
+        }
+    }
+    if msg == WM_SIZE || msg == WM_WINDOWPOSCHANGED || msg == WM_DPICHANGED_AFTERPARENT {
+        if let Ok(map) = preview_host_threads().lock() {
+            if let Some(&tid) = map.get(&(hwnd.0 as isize)) {
+                if tid != 0 {
+                    let _ = PostThreadMessageW(tid, PREVIEW_RESIZE_MSG, WPARAM(0), LPARAM(0));
+                }
+            }
         }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -777,6 +1022,7 @@ unsafe extern "system" fn preview_host_wndproc(
 fn ensure_preview_host_class() {
     PREVIEW_HOST_CLASS.get_or_init(|| unsafe {
         let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(preview_host_wndproc),
             lpszClassName: w!("LynkoPreviewHost"),
             ..zeroed()
@@ -805,7 +1051,7 @@ impl PreviewHost {
                 WINDOW_EX_STYLE(0),
                 w!("LynkoPreviewHost"),
                 w!(""),
-                WS_CHILD | WS_CLIPCHILDREN,
+                WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
                 x,
                 y,
                 w.max(1),
@@ -856,6 +1102,9 @@ impl PreviewHost {
         std::thread::spawn(move || {
             let tid = unsafe { GetCurrentThreadId() };
             tid_clone.store(tid, std::sync::atomic::Ordering::Release);
+            if let Ok(mut map) = preview_host_threads().lock() {
+                map.insert(host_raw, tid);
+            }
             unsafe {
                 let mut msg = MSG::default();
                 let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
@@ -941,6 +1190,26 @@ impl PreviewHost {
             if let Some(handler) = handler {
                 if !cancel_clone.load(std::sync::atomic::Ordering::Acquire) {
                     on_result(true);
+                    let mut last_rect = live_host_size(host_raw, &size_clone);
+                    PREVIEW_EVENT_STATE.with(|slot| {
+                        *slot.borrow_mut() = Some(PreviewEventState {
+                            host: host_raw,
+                            tid,
+                            last_post: None,
+                            syncing: false,
+                        });
+                    });
+                    let hook = unsafe {
+                        SetWinEventHook(
+                            EVENT_OBJECT_CREATE,
+                            EVENT_OBJECT_LOCATIONCHANGE,
+                            0,
+                            preview_win_event_proc,
+                            0,
+                            0,
+                            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                        )
+                    };
                     let mut msg = MSG::default();
                     unsafe {
                         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -949,8 +1218,25 @@ impl PreviewHost {
                             {
                                 break;
                             }
-                            if msg.message == PREVIEW_RESIZE_MSG {
+                            if msg.message == PREVIEW_RESIZE_MSG || msg.message == PREVIEW_SYNC_MSG {
                                 let (nw, nh) = live_host_size(host_raw, &size_clone);
+                                let nudge = msg.message == PREVIEW_SYNC_MSG || (nw, nh) == last_rect;
+                                PREVIEW_EVENT_STATE.with(|slot| {
+                                    if let Ok(mut g) = slot.try_borrow_mut() {
+                                        if let Some(st) = g.as_mut() {
+                                            st.syncing = true;
+                                        }
+                                    }
+                                });
+                                if nudge && nw > 2 {
+                                    let rc_nudge = RECT {
+                                        left: 0,
+                                        top: 0,
+                                        right: (nw - 1).max(1),
+                                        bottom: nh.max(1),
+                                    };
+                                    let _ = handler.SetRect(&rc_nudge);
+                                }
                                 let rc = RECT {
                                     left: 0,
                                     top: 0,
@@ -958,12 +1244,39 @@ impl PreviewHost {
                                     bottom: nh.max(1),
                                 };
                                 let _ = handler.SetRect(&rc);
+                                last_rect = (nw, nh);
+                                let host = HWND(host_raw as *mut _);
+                                if IsWindow(Some(host)).as_bool() {
+                                    sync_preview_children(host, nw, nh);
+                                    let _ = RedrawWindow(
+                                        Some(host),
+                                        None,
+                                        None,
+                                        RDW_INVALIDATE | RDW_ALLCHILDREN,
+                                    );
+                                }
+                                PREVIEW_EVENT_STATE.with(|slot| {
+                                    if let Ok(mut g) = slot.try_borrow_mut() {
+                                        if let Some(st) = g.as_mut() {
+                                            st.syncing = false;
+                                            st.last_post = Some(std::time::Instant::now());
+                                        }
+                                    }
+                                });
                                 continue;
                             }
                             let _ = TranslateMessage(&msg);
                             DispatchMessageW(&msg);
                         }
                     }
+                    if hook != 0 {
+                        unsafe {
+                            let _ = UnhookWinEvent(hook);
+                        }
+                    }
+                    PREVIEW_EVENT_STATE.with(|slot| {
+                        *slot.borrow_mut() = None;
+                    });
                 } else {
                     on_result(false);
                 }
@@ -973,6 +1286,10 @@ impl PreviewHost {
                 }
             } else {
                 on_result(false);
+            }
+
+            if let Ok(mut map) = preview_host_threads().lock() {
+                map.remove(&host_raw);
             }
 
             if com_ok {
@@ -1038,8 +1355,18 @@ impl PreviewHost {
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
+                let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
             } else {
                 let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    pub fn force_sync(&self) {
+        let tid = self.thread_id.load(std::sync::atomic::Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, PREVIEW_SYNC_MSG, WPARAM(0), LPARAM(0));
             }
         }
     }
