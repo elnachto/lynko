@@ -343,6 +343,9 @@ fn copy(from: &str, to: &str) -> std::io::Result<()> {
 }
 
 pub fn perform(job: &Job, _owner: isize) -> Outcome {
+    if let Job::RenameMany(pairs) = job {
+        return crate::batch_rename::execute_batch_rename(pairs);
+    }
     let bin = std::env::temp_dir().join("lynko-bin").to_string_lossy().into_owned();
     let _ = std::fs::create_dir_all(&bin);
     let mut outcome = Outcome::default();

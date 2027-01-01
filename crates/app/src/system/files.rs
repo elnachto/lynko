@@ -250,7 +250,7 @@ fn plan(operation: &IFileOperation, job: &Job) -> Result<()> {
                     }
                 }
             }
-            Job::Restore(_) => {}
+            Job::Restore(_) | Job::RenameMany(_) => {}
         }
     }
     Ok(())
@@ -337,6 +337,9 @@ pub fn empty_bin(owner: isize) {
 }
 
 pub fn perform(job: &Job, owner: isize) -> Outcome {
+    if let Job::RenameMany(pairs) = job {
+        return crate::batch_rename::execute_batch_rename(pairs);
+    }
     let owner = HWND(owner as *mut _);
     let started = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let outcome = if let Job::Restore(changes) = job {

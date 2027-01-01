@@ -2,6 +2,7 @@
 
 mod address;
 mod archive;
+mod batch_rename;
 mod blocks;
 mod engine;
 mod explorer;

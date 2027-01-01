@@ -14,6 +14,7 @@ pub enum Job {
     Move { paths: Vec<String>, to: String },
     Delete { paths: Vec<String>, forever: bool },
     Rename { path: String, name: String },
+    RenameMany(Vec<(String, String)>),
     Create { folder: String, name: String },
     Return(Vec<Change>),
     Restore(Vec<Change>),
@@ -120,6 +121,13 @@ impl Job {
                 forever: false,
             }),
             Job::Move { .. } | Job::Rename { .. } => Some(Job::Return(clean)),
+            Job::RenameMany(_) => Some(Job::RenameMany(
+                clean
+                    .into_iter()
+                    .rev()
+                    .map(|change| (change.to, name_of(&change.from)))
+                    .collect(),
+            )),
             Job::Delete { forever: false, .. } => {
                 let kept: Vec<Change> =
                     clean.into_iter().filter(|change| !change.trace.is_empty()).collect();

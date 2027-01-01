@@ -31,6 +31,7 @@ export struct BackupItem { path: string, kind: string, date: string, size: strin
 export struct CodeSpan { text: string, tone: int }
 export struct CodeLine { number: string, spans: [CodeSpan] }
 export struct PreviewRow { name: string, detail: string, is-dir: bool }
+export struct BatchRenameRow { current: string, proposed: string, changed: bool, conflict: string }
 export struct Item { name: string, icon: image, modified: string, kind: string, size: string, marked: bool, faded: bool, gone: bool, hidden: bool, shortcut: bool }
 export struct DriveInfo { name: string, icon: image, format: string, free: string, used: float, system: bool }
 export { Block }
@@ -840,7 +841,7 @@ export component AppWindow inherits Window {
                     Tool { shape: Shape.cut; label: Say.t("Cut (Ctrl+X)", "Cortar (Ctrl+X)"); enabled: root.marked > 0 && root.mode != 1; clicked => { root.cut(); } }
                     Tool { shape: Shape.copy; label: Say.t("Copy (Ctrl+C)", "Copiar (Ctrl+C)"); enabled: root.marked > 0 && root.mode != 1; clicked => { root.copy(); } }
                     Tool { shape: Shape.paste; label: Say.t("Paste (Ctrl+V)", "Pegar (Ctrl+V)"); enabled: root.can-paste && root.plain-folder; clicked => { root.paste(); } }
-                    Tool { shape: Shape.rename; label: Say.t("Rename (F2)", "Cambiar nombre (F2)"); enabled: root.marked == 1 && root.mode != 1; clicked => { root.rename(); } }
+                    Tool { shape: Shape.rename; label: Say.t("Rename (F2)", "Cambiar nombre (F2)"); enabled: root.marked > 0 && root.mode != 1; clicked => { root.rename(); } }
                     Tool { shape: Shape.trash; label: Say.t("Delete (Del)", "Eliminar (Supr)"); enabled: root.marked > 0 && root.mode != 1; clicked => { root.delete(false); } }
                     Tool { shape: Shape.undo; label: root.undo-name + " (Ctrl+Z)"; enabled: root.can-undo; clicked => { root.undo(); } }
                     Rectangle { width: 9px; Rectangle { width: 1px; height: 20px; background: Look.line; } }
@@ -1857,7 +1858,7 @@ export component AppWindow inherits Window {
                             Tool { shape: Shape.cut; stops: false; label: Say.t("Cut (Ctrl+X)", "Cortar (Ctrl+X)"); clicked => { root.close-menu(); root.cut(); } }
                             Tool { shape: Shape.copy; stops: false; label: Say.t("Copy (Ctrl+C)", "Copiar (Ctrl+C)"); clicked => { root.close-menu(); root.copy(); } }
                             Tool { shape: Shape.paste; stops: false; label: Say.t("Paste (Ctrl+V)", "Pegar (Ctrl+V)"); enabled: root.can-paste && root.plain-folder; clicked => { root.close-menu(); root.paste(); } }
-                            Tool { shape: Shape.rename; stops: false; label: Say.t("Rename (F2)", "Cambiar nombre (F2)"); enabled: root.marked == 1; clicked => { root.close-menu(); root.rename(); } }
+                            Tool { shape: Shape.rename; stops: false; label: Say.t("Rename (F2)", "Cambiar nombre (F2)"); enabled: root.marked > 0; clicked => { root.close-menu(); root.rename(); } }
                             Tool { shape: Shape.trash; stops: false; label: Say.t("Delete (Del)", "Eliminar (Supr)"); clicked => { root.close-menu(); root.delete(false); } }
                         }
                         Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
@@ -3975,6 +3976,438 @@ export component QuickLookWindow inherits Window {
                         horizontal-stretch: 1;
                     }
                     Plain { text: Say.t("Open", "Abrir"); strong: true; clicked => { root.open-current(); } }
+                }
+            }
+        }
+    }
+}
+
+export component BatchRenameWindow inherits Window {
+    in property <string> heading;
+    in-out property <string> find-text;
+    in-out property <string> replace-text;
+    in-out property <bool> match-case;
+    in-out property <bool> numbering;
+    in-out property <string> pattern-text: "Photo ###";
+    in-out property <string> start-text: "1";
+    in-out property <string> step-text: "1";
+    in-out property <string> prefix-text;
+    in-out property <string> suffix-text;
+    in-out property <int> case-mode;
+    in-out property <bool> change-ext;
+    in-out property <string> ext-text;
+    in property <[BatchRenameRow]> rows;
+    in property <int> changed-count;
+    in property <int> conflict-count;
+    in property <string> summary-text;
+    callback options-changed;
+    callback apply;
+    callback dismiss;
+
+    title: Say.t("Batch rename", "Cambiar nombre en lote");
+    no-frame: true;
+    default-font-family: "Figtree";
+    default-font-size: Look.body;
+    background: Look.window;
+    width: 760px * Look.scale;
+    height: 620px * Look.scale;
+
+    FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) { root.dismiss(); return accept; }
+            if (event.text == Key.Return && root.conflict-count == 0 && root.changed-count > 0) {
+                root.apply();
+                return accept;
+            }
+            return reject;
+        }
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Look.window;
+            border-width: 1px;
+            border-color: Look.line;
+            VerticalLayout {
+                Rectangle {
+                    height: 36px;
+                    WindowMoveArea {
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 52px;
+                            spacing: 8px;
+                            alignment: start;
+                            VerticalLayout { alignment: center; Glyph { side: 16px; commands: Shape.rename; } }
+                            Text {
+                                text: root.heading;
+                                color: Look.ink;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+                    Caption { x: parent.width - 46px; y: 0px; height: 34px; shape: Shape.close; danger: true; label: Say.t("Cancel", "Cancelar"); clicked => { root.dismiss(); } }
+                }
+                VerticalLayout {
+                    vertical-stretch: 1;
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    padding-bottom: 12px;
+                    spacing: 10px;
+                    Rectangle {
+                        border-radius: 12px;
+                        border-width: 1px;
+                        border-color: Look.line;
+                        background: Look.pane;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text { width: 88px * Look.scale; text: Say.t("Find", "Buscar"); color: Look.muted; font-size: Look.small; vertical-alignment: center; }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 28px * Look.scale;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: Look.line;
+                                    background: Look.window;
+                                    TextInput {
+                                        x: 8px;
+                                        width: parent.width - 16px;
+                                        height: 100%;
+                                        text <=> root.find-text;
+                                        color: Look.ink;
+                                        font-size: Look.small;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                        edited => { root.options-changed(); }
+                                    }
+                                }
+                                Text { text: Say.t("Replace", "Reemplazar"); color: Look.muted; font-size: Look.small; vertical-alignment: center; }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 28px * Look.scale;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: Look.line;
+                                    background: Look.window;
+                                    TextInput {
+                                        x: 8px;
+                                        width: parent.width - 16px;
+                                        height: 100%;
+                                        text <=> root.replace-text;
+                                        color: Look.ink;
+                                        font-size: Look.small;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                        edited => { root.options-changed(); }
+                                    }
+                                }
+                                Rectangle {
+                                    height: 28px * Look.scale;
+                                    width: mc-row.preferred-width;
+                                    border-radius: 6px;
+                                    background: root.match-case ? Look.selected : Look.nav;
+                                    mc-row := HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        Text {
+                                            text: Say.t("Match case", "Mayús./minús.");
+                                            color: root.match-case ? Look.accent : Look.ink;
+                                            font-size: Look.small;
+                                            font-weight: root.match-case ? 600 : 400;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    TouchArea { clicked => { root.match-case = !root.match-case; root.options-changed(); } }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Rectangle {
+                                    width: 88px * Look.scale;
+                                    height: 28px * Look.scale;
+                                    border-radius: 6px;
+                                    background: root.numbering ? Look.selected : Look.nav;
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        alignment: center;
+                                        Text {
+                                            text: Say.t("Numbering", "Numerar");
+                                            color: root.numbering ? Look.accent : Look.ink;
+                                            font-size: Look.small;
+                                            font-weight: root.numbering ? 600 : 400;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    TouchArea { clicked => { root.numbering = !root.numbering; root.options-changed(); } }
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 2;
+                                    height: 28px * Look.scale;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: Look.line;
+                                    background: Look.window;
+                                    opacity: root.numbering ? 1.0 : 0.55;
+                                    TextInput {
+                                        x: 8px;
+                                        width: parent.width - 16px;
+                                        height: 100%;
+                                        text <=> root.pattern-text;
+                                        color: Look.ink;
+                                        font-size: Look.small;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                        enabled: root.numbering;
+                                        edited => { root.options-changed(); }
+                                    }
+                                }
+                                Text { text: Say.t("Start", "Inicio"); color: Look.muted; font-size: Look.small; vertical-alignment: center; }
+                                Rectangle {
+                                    width: 58px * Look.scale;
+                                    height: 28px * Look.scale;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: Look.line;
+                                    background: Look.window;
+                                    opacity: root.numbering ? 1.0 : 0.55;
+                                    TextInput {
+                                        x: 8px;
+                                        width: parent.width - 16px;
+                                        height: 100%;
+                                        text <=> root.start-text;
+                                        color: Look.ink;
+                                        font-size: Look.small;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                        enabled: root.numbering;
+                                        edited => { root.options-changed(); }
+                                    }
+                                }
+                                Text { text: Say.t("Step", "Paso"); color: Look.muted; font-size: Look.small; vertical-alignment: center; }
+                                Rectangle {
+                                    width: 58px * Look.scale;
+                                    height: 28px * Look.scale;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: Look.line;
+                                    background: Look.window;
+                                    opacity: root.numbering ? 1.0 : 0.55;
+                                    TextInput {
+                                        x: 8px;
+                                        width: parent.width - 16px;
+                                        height: 100%;
+                                        text <=> root.step-text;
+                                        color: Look.ink;
+                                        font-size: Look.small;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                        enabled: root.numbering;
+                                        edited => { root.options-changed(); }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text { width: 88px * Look.scale; text: Say.t("Add text", "Añadir texto"); color: Look.muted; font-size: Look.small; vertical-alignment: center; }
+                                Text { text: Say.t("Before", "Antes"); color: Look.muted; font-size: Look.small; vertical-alignment: center; }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 28px * Look.scale;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: Look.line;
+                                    background: Look.window;
+                                    TextInput {
+                                        x: 8px;
+                                        width: parent.width - 16px;
+                                        height: 100%;
+                                        text <=> root.prefix-text;
+                                        color: Look.ink;
+                                        font-size: Look.small;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                        edited => { root.options-changed(); }
+                                    }
+                                }
+                                Text { text: Say.t("After", "Después"); color: Look.muted; font-size: Look.small; vertical-alignment: center; }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 28px * Look.scale;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: Look.line;
+                                    background: Look.window;
+                                    TextInput {
+                                        x: 8px;
+                                        width: parent.width - 16px;
+                                        height: 100%;
+                                        text <=> root.suffix-text;
+                                        color: Look.ink;
+                                        font-size: Look.small;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                        edited => { root.options-changed(); }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text { width: 88px * Look.scale; text: Say.t("Case", "Mayúsculas"); color: Look.muted; font-size: Look.small; vertical-alignment: center; }
+                                for label[idx] in [
+                                    Say.t("Keep", "Igual"),
+                                    Say.t("lower", "minús."),
+                                    Say.t("UPPER", "MAYÚS."),
+                                    Say.t("Title", "Título"),
+                                ]: Rectangle {
+                                    height: 26px * Look.scale;
+                                    width: cm-lbl.preferred-width + 16px;
+                                    border-radius: 6px;
+                                    background: root.case-mode == idx ? Look.selected : Look.nav;
+                                    cm-lbl := Text {
+                                        text: label;
+                                        color: root.case-mode == idx ? Look.accent : Look.ink;
+                                        font-size: Look.small;
+                                        font-weight: root.case-mode == idx ? 600 : 400;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    TouchArea { clicked => { root.case-mode = idx; root.options-changed(); } }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                Rectangle {
+                                    height: 26px * Look.scale;
+                                    width: ext-btn.preferred-width + 16px;
+                                    border-radius: 6px;
+                                    background: root.change-ext ? Look.selected : Look.nav;
+                                    ext-btn := Text {
+                                        text: Say.t("Change ext", "Cambiar ext.");
+                                        color: root.change-ext ? Look.accent : Look.ink;
+                                        font-size: Look.small;
+                                        font-weight: root.change-ext ? 600 : 400;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    TouchArea { clicked => { root.change-ext = !root.change-ext; root.options-changed(); } }
+                                }
+                                Rectangle {
+                                    width: 74px * Look.scale;
+                                    height: 26px * Look.scale;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: Look.line;
+                                    background: Look.window;
+                                    opacity: root.change-ext ? 1.0 : 0.55;
+                                    TextInput {
+                                        x: 8px;
+                                        width: parent.width - 16px;
+                                        height: 100%;
+                                        text <=> root.ext-text;
+                                        color: Look.ink;
+                                        font-size: Look.small;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                        enabled: root.change-ext;
+                                        edited => { root.options-changed(); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        border-radius: 12px;
+                        border-width: 1px;
+                        border-color: Look.line;
+                        background: Look.pane;
+                        clip: true;
+                        VerticalLayout {
+                            HorizontalLayout {
+                                height: 28px * Look.scale;
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                spacing: 10px;
+                                Text { text: Say.t("Current name", "Nombre actual"); color: Look.muted; font-size: Look.small; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                                Text { text: Say.t("New name", "Nuevo nombre"); color: Look.muted; font-size: Look.small; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                                Text { width: 110px * Look.scale; text: Say.t("Status", "Estado"); color: Look.muted; font-size: Look.small; font-weight: 600; vertical-alignment: center; horizontal-alignment: right; }
+                            }
+                            Rectangle { height: 1px; background: Look.line; }
+                            ScrollView {
+                                vertical-stretch: 1;
+                                content-width: self.width;
+                                content-height: pv-list.preferred-height;
+                                pv-list := VerticalLayout {
+                                    width: 100%;
+                                    padding: 6px;
+                                    spacing: 2px;
+                                    alignment: start;
+                                    for row in root.rows: Rectangle {
+                                        height: 28px * Look.scale;
+                                        border-radius: 6px;
+                                        background: row.conflict != "" ? Look.danger.with-alpha(0.14) : transparent;
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            spacing: 10px;
+                                            Text {
+                                                text: row.current;
+                                                color: Look.muted;
+                                                font-size: Look.small;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                                horizontal-stretch: 1;
+                                            }
+                                            Text {
+                                                text: row.proposed;
+                                                color: row.conflict != "" ? Look.danger : (row.changed ? Look.ink : Look.muted);
+                                                font-size: Look.small;
+                                                font-weight: row.changed ? 600 : 400;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                                horizontal-stretch: 1;
+                                            }
+                                            Text {
+                                                width: 110px * Look.scale;
+                                                text: row.conflict;
+                                                color: Look.danger;
+                                                font-size: 10px * Look.scale;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                                horizontal-alignment: right;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: root.summary-text;
+                            color: root.conflict-count > 0 ? Look.danger : Look.muted;
+                            font-size: Look.small;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        Plain { text: Say.t("Cancel", "Cancelar"); clicked => { root.dismiss(); } }
+                        Plain {
+                            text: Say.t("Apply", "Aplicar");
+                            strong: true;
+                            enabled: root.conflict-count == 0 && root.changed-count > 0;
+                            clicked => { root.apply(); }
+                        }
+                    }
                 }
             }
         }
