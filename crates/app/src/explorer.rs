@@ -15,7 +15,7 @@ use crate::settings::{self, Settings, WindowPos};
 use crate::system::{self, Drive, Picture, TaskbarState};
 use crate::theme::{self, Themes, Tone};
 use crate::work::{self, Change, Job, Outcome};
-use crate::{AppEntry, AppWindow, CompressOptionsWindow, CompressProgressWindow, DriveInfo, ExtractConflictWindow, ExtractPasswordWindow, Fact, Item, Line, Look, Nav, Place, Say, ShellEntry, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
+use crate::{AppEntry, AppWindow, CompressOptionsWindow, CompressProgressWindow, DriveInfo, ExtractConflictWindow, ExtractPasswordWindow, Fact, GameCard, Item, Line, Look, Nav, Place, Say, Shape, ShellEntry, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
 use slint::platform::{Key as Pressed, WindowEvent};
 use slint::{Color, ComponentHandle, Image, Model, ModelNotify, ModelRc, ModelTracker, VecModel};
 use std::cell::{Cell, RefCell};
@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 const HOME: &str = "";
 const COMPUTER: &str = ":computer";
+const GAMES: &str = ":games";
 const DELETED: &str = ":deleted";
 const SPACE: &str = ":space";
 const FOUND: &str = ":found:";
@@ -323,6 +324,10 @@ struct Explorer {
     games_watcher: RefCell<Option<GamesWatcher>>,
     games_size_stop: RefCell<Arc<AtomicBool>>,
     games_turn: Cell<u64>,
+    game_sort: Cell<i32>,
+    game_launcher: RefCell<String>,
+    game_icons: RefCell<HashMap<(String, u32), Option<Image>>>,
+    game_icons_pending: RefCell<HashSet<(String, u32)>>,
     space_opened: Cell<bool>,
     size_stop: RefCell<Arc<AtomicBool>>,
     measuring: Cell<bool>,
@@ -3979,8 +3984,10 @@ impl Explorer {
         if turn != self.games_turn.get() {
             return;
         }
+        let was_empty = self.games.borrow().is_empty();
         let changed = *self.games.borrow() != found.games;
         *self.games.borrow_mut() = found.games.clone();
+        let now_empty = self.games.borrow().is_empty();
         if changed {
             let snapshot = GameCache { games: found.games };
             std::thread::spawn(move || snapshot.save());
@@ -3991,6 +3998,12 @@ impl Explorer {
             });
         });
         *self.games_watcher.borrow_mut() = Some(watcher);
+        if was_empty != now_empty || changed {
+            self.show_frame();
+        }
+        if self.location() == GAMES {
+            self.show_games();
+        }
         self.start_game_sizes(turn);
     }
 
@@ -4037,6 +4050,9 @@ impl Explorer {
             }
         }
         if updated {
+            if self.location() == GAMES {
+                self.show_games();
+            }
             let snapshot = GameCache {
                 games: self.games.borrow().clone(),
             };
@@ -4049,9 +4065,220 @@ impl Explorer {
         self.games_watcher.borrow_mut().take();
     }
 
+    fn game_launcher_list(&self) -> Vec<String> {
+        let mut launchers: BTreeSet<String> = BTreeSet::new();
+        for g in self.games.borrow().iter() {
+            launchers.insert(g.launcher.clone());
+        }
+        let mut list = vec![self.say("All", "Todos")];
+        list.extend(launchers);
+        list
+    }
+
+    fn set_game_sort(&self, sort: i32) {
+        let next = sort.clamp(0, 2);
+        if self.game_sort.get() != next {
+            self.game_sort.set(next);
+            self.show_games();
+        }
+    }
+
+    fn set_game_launcher(&self, index: i32) {
+        let list = self.game_launcher_list();
+        let chosen = if index <= 0 {
+            String::new()
+        } else {
+            list.get(index as usize).cloned().unwrap_or_default()
+        };
+        if *self.game_launcher.borrow() != chosen {
+            *self.game_launcher.borrow_mut() = chosen;
+            self.show_games();
+        }
+    }
+
+    fn show_games(&self) {
+        let Some(window) = self.window.upgrade() else { return };
+        let launchers = self.game_launcher_list();
+        let active_launcher = self.game_launcher.borrow().clone();
+        let launcher_idx = if active_launcher.is_empty() {
+            0
+        } else {
+            launchers
+                .iter()
+                .position(|l| l == &active_launcher)
+                .unwrap_or(0)
+        };
+        if launcher_idx == 0 && !active_launcher.is_empty() {
+            self.game_launcher.borrow_mut().clear();
+        }
+        let filter = window.get_filter().to_string();
+        let sort = self.game_sort.get();
+        let filtered = filter_and_sort_games(
+            &self.games.borrow(),
+            if launcher_idx == 0 { "" } else { &launchers[launcher_idx] },
+            &filter,
+            sort,
+        );
+        let icon_px = self.slot_pixels(64.0, true);
+        let mut missing: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+        let mut cards = Vec::with_capacity(filtered.len());
+        {
+            let icons = self.game_icons.borrow();
+            let mut pending = self.game_icons_pending.borrow_mut();
+            for g in &filtered {
+                let key = (g.id.clone(), icon_px);
+                let (has_icon, icon) = match icons.get(&key) {
+                    Some(Some(img)) => (true, img.clone()),
+                    Some(None) => (false, Image::default()),
+                    None => {
+                        if (g.icon_path.is_some() || g.exe_path.is_some()) && pending.insert(key) {
+                            missing.push((g.id.clone(), g.icon_path.clone(), g.exe_path.clone()));
+                        }
+                        (false, Image::default())
+                    }
+                };
+                let detail = if !g.available {
+                    self.say("Drive disconnected", "Disco desconectado")
+                } else {
+                    match (&g.mc_version, &g.mc_loader) {
+                        (Some(v), Some(l)) => format!("{v} · {l}"),
+                        (Some(v), None) => v.clone(),
+                        (None, Some(l)) => l.clone(),
+                        (None, None) => String::new(),
+                    }
+                };
+                let size_text = match g.size {
+                    Some(bytes) => folder::size(bytes, self.spanish),
+                    None if g.available => self.say("Calculating...", "Calculando..."),
+                    None => String::new(),
+                };
+                cards.push(GameCard {
+                    id: g.id.as_str().into(),
+                    name: g.name.as_str().into(),
+                    launcher: g.launcher.as_str().into(),
+                    detail: detail.into(),
+                    size: size_text.into(),
+                    icon,
+                    has_icon,
+                    available: g.available,
+                    can_play: g.launch_target.is_some(),
+                    has_mods: g.mods_path.is_some(),
+                    minecraft: g.minecraft,
+                    has_worlds: g.worlds_path.is_some(),
+                    has_resource_packs: g.resource_packs_path.is_some(),
+                    has_shaders: g.shader_packs_path.is_some(),
+                });
+            }
+        }
+        let count = cards.len();
+        window.set_game_launchers(model(launchers.into_iter().map(Into::into).collect()));
+        window.set_game_launcher(launcher_idx as i32);
+        window.set_game_sort(sort);
+        window.set_game_cards(model(cards));
+        let status = if count == 1 {
+            self.say("1 game", "1 juego")
+        } else {
+            self.say(&format!("{count} games"), &format!("{count} juegos"))
+        };
+        window.set_status(status.into());
+        if !missing.is_empty() {
+            std::thread::spawn(move || {
+                system::prepare_thread();
+                let mut loaded = Vec::with_capacity(missing.len());
+                for (id, art, exe) in missing {
+                    let pic = system::game_art(art.as_deref(), exe.as_deref(), icon_px);
+                    loaded.push((id, pic));
+                }
+                system::finish_thread();
+                let _ = slint::invoke_from_event_loop(move || {
+                    current(|explorer| explorer.game_icons_ready(icon_px, loaded));
+                });
+            });
+        }
+    }
+
+    fn game_icons_ready(&self, px: u32, loaded: Vec<(String, Option<Picture>)>) {
+        let mut any = false;
+        {
+            let mut icons = self.game_icons.borrow_mut();
+            let mut pending = self.game_icons_pending.borrow_mut();
+            for (id, pic) in loaded {
+                let key = (id, px);
+                pending.remove(&key);
+                let img = pic.map(to_image);
+                if img.is_some() {
+                    any = true;
+                }
+                icons.insert(key, img);
+            }
+        }
+        if any && self.location() == GAMES {
+            self.show_games();
+        }
+    }
+
+    fn game_action(&self, id: &str, action: &str) {
+        let target = self
+            .games
+            .borrow()
+            .iter()
+            .find(|g| g.id == id)
+            .cloned();
+        let Some(game) = target else { return };
+        match action {
+            "folder" => {
+                if game.available {
+                    self.go(&game.install_path, STEP, 0.0);
+                }
+            }
+            "mods" => {
+                if let Some(p) = &game.mods_path {
+                    self.go(p, STEP, 0.0);
+                }
+            }
+            "worlds" => {
+                if let Some(p) = &game.worlds_path {
+                    self.go(p, STEP, 0.0);
+                }
+            }
+            "resourcepacks" => {
+                if let Some(p) = &game.resource_packs_path {
+                    self.go(p, STEP, 0.0);
+                }
+            }
+            "shaders" => {
+                if let Some(p) = &game.shader_packs_path {
+                    self.go(p, STEP, 0.0);
+                }
+            }
+            "play" => {
+                if game.available {
+                    if let Some(launch) = &game.launch_target {
+                        system::launch_target(launch, &game.launch_args);
+                    }
+                }
+            }
+            "copy-path" => {
+                if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                    let _ = clipboard.set_text(game.install_path);
+                }
+            }
+            "properties" => {
+                if game.available {
+                    self.refresh_on_focus.set(true);
+                    system::properties(&[game.install_path], self.owner());
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn sidebar(&self) -> Vec<String> {
         let mut paths = vec![HOME.to_string()];
         paths.extend(self.known.iter().map(|known| known.path.clone()));
+        if !self.games.borrow().is_empty() {
+            paths.push(GAMES.to_string());
+        }
         let pinned = self.settings.borrow().pinned.clone();
         for path in pinned {
             if !paths.contains(&path) {
@@ -4080,24 +4307,43 @@ impl Explorer {
         let sidebar_px = self.slot_pixels(20.0, true);
         let quick_px = self.slot_pixels(64.0, false);
         let drive_px = self.slot_pixels(48.0, false);
+        let games_shape = window.global::<Shape>().get_games();
         window.set_places(model(
             paths
                 .iter()
                 .enumerate()
                 .map(|(i, path)| Place {
                     name: self.folder_name(path).into(),
-                    icon: self.folder_icon(path, sidebar_px),
+                    icon: if path == GAMES { Image::default() } else { self.folder_icon(path, sidebar_px) },
+                    shape: if path == GAMES { games_shape.clone() } else { Default::default() },
                     section: if i >= deleted { 3 } else if i >= computer { 2 } else { i32::from(i > 0) },
                     starts: i == 1 || i == computer || i == deleted,
-                    pinned: i > self.known.len() && i < computer,
+                    pinned: path != GAMES && i > self.known.len() && i < computer,
                 })
                 .collect(),
         ));
-        let within = if location.starts_with(SPACE) || location.starts_with(FOUND) { SPACE } else { location.as_str() };
+        let game_crumb = game_breadcrumb(&location, &self.games.borrow(), self.spanish);
+        let within = if location.starts_with(SPACE) || location.starts_with(FOUND) {
+            SPACE
+        } else if game_crumb.is_some() {
+            GAMES
+        } else {
+            location.as_str()
+        };
         window.set_place(paths.iter().position(|path| *path == within).map_or(-1, |i| i as i32));
-        window.set_location_icon(self.folder_icon(&location, sidebar_px));
+        if location == GAMES {
+            window.set_location_icon(Image::default());
+            window.set_location_shape(games_shape);
+        } else {
+            window.set_location_icon(self.folder_icon(&location, sidebar_px));
+            window.set_location_shape(Default::default());
+        }
         window.set_can_narrow(self.search_origin().is_some());
-        window.set_crumbs(model(self.trail().iter().map(|path| self.folder_name(path).into()).collect()));
+        let crumb_labels: Vec<slint::SharedString> = match &game_crumb {
+            Some((_, labels)) => labels.iter().map(|s| s.as_str().into()).collect(),
+            None => self.trail().iter().map(|path| self.folder_name(path).into()).collect(),
+        };
+        window.set_crumbs(model(crumb_labels));
         window.set_address(if virtual_place(&location) { Default::default() } else { location.as_str().into() });
         window.set_quick(model(
             self.known
@@ -4133,8 +4379,11 @@ impl Explorer {
 
     fn trail(&self) -> Vec<String> {
         let location = self.location();
-        if location == HOME {
+        if location == HOME || location == GAMES {
             return vec![location];
+        }
+        if let Some((paths, _)) = game_breadcrumb(&location, &self.games.borrow(), self.spanish) {
+            return paths;
         }
         let mut trail = vec![location];
         while let Some(parent) = self.above(&trail[trail.len() - 1]) {
@@ -4201,6 +4450,7 @@ impl Explorer {
             self.watch.take();
             self.show_mode();
             window.set_show_space(location == SPACE);
+            window.set_show_games(location == GAMES);
             window.set_at_home(true);
             window.set_show_quick(location == HOME);
             self.items.entries.borrow_mut().clear();
@@ -4211,6 +4461,8 @@ impl Explorer {
             }
             if location == SPACE {
                 self.show_overview();
+            } else if location == GAMES {
+                self.show_games();
             }
             return;
         }
@@ -5001,6 +5253,8 @@ impl Explorer {
         self.show_frame();
         if self.location() == SPACE {
             self.show_overview();
+        } else if self.location() == GAMES {
+            self.show_games();
         }
         self.items.notify.reset();
         self.show_facts();
@@ -5842,6 +6096,119 @@ impl Explorer {
     }
 }
 
+fn filter_and_sort_games(
+    games: &[GameEntry],
+    launcher: &str,
+    query: &str,
+    sort: i32,
+) -> Vec<GameEntry> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut out: Vec<GameEntry> = games
+        .iter()
+        .filter(|g| launcher.is_empty() || g.launcher == launcher)
+        .filter(|g| {
+            if q.is_empty() {
+                return true;
+            }
+            g.name.to_ascii_lowercase().contains(&q)
+                || g.launcher.to_ascii_lowercase().contains(&q)
+                || g.mc_version
+                    .as_deref()
+                    .is_some_and(|v| v.to_ascii_lowercase().contains(&q))
+                || g.mc_loader
+                    .as_deref()
+                    .is_some_and(|l| l.to_ascii_lowercase().contains(&q))
+        })
+        .cloned()
+        .collect();
+    match sort {
+        1 => out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+        2 => out.sort_by(|a, b| {
+            b.available
+                .cmp(&a.available)
+                .then_with(|| b.size.unwrap_or(0).cmp(&a.size.unwrap_or(0)))
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        }),
+        _ => out.sort_by(|a, b| {
+            b.available
+                .cmp(&a.available)
+                .then_with(|| b.last_played.is_some().cmp(&a.last_played.is_some()))
+                .then_with(|| b.last_played.unwrap_or(0).cmp(&a.last_played.unwrap_or(0)))
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        }),
+    }
+    out
+}
+
+fn path_relative_parts<'a>(path: &'a str, base: &str) -> Option<Vec<&'a str>> {
+    let p = path.trim_end_matches(['\\', '/']);
+    let b = base.trim_end_matches(['\\', '/']);
+    if b.is_empty() || p.len() < b.len() {
+        return None;
+    }
+    let head = p.get(..b.len())?;
+    if !head.eq_ignore_ascii_case(b) {
+        return None;
+    }
+    let rest = &p[b.len()..];
+    if rest.is_empty() {
+        return Some(Vec::new());
+    }
+    if !rest.starts_with('\\') && !rest.starts_with('/') {
+        return None;
+    }
+    Some(
+        rest.split(['\\', '/'])
+            .filter(|s| !s.is_empty())
+            .collect(),
+    )
+}
+
+fn game_breadcrumb(location: &str, games: &[GameEntry], spanish: bool) -> Option<(Vec<String>, Vec<String>)> {
+    if location.is_empty() || virtual_place(location) {
+        return None;
+    }
+    let games_label = if spanish { "Juegos" } else { "Games" }.to_string();
+    for game in games {
+        if let Some(rel) = path_relative_parts(location, &game.install_path) {
+            let mut paths = vec![GAMES.to_string(), game.install_path.clone()];
+            let mut labels = vec![games_label, game.name.clone()];
+            let mut cur = game.install_path.trim_end_matches(['\\', '/']).to_string();
+            for seg in rel {
+                cur.push('\\');
+                cur.push_str(seg);
+                paths.push(cur.clone());
+                labels.push(seg.to_string());
+            }
+            return Some((paths, labels));
+        }
+        let extra = [
+            (&game.worlds_path, if spanish { "Mundos" } else { "Worlds" }),
+            (&game.mods_path, "Mods"),
+            (&game.resource_packs_path, if spanish { "Paquetes de recursos" } else { "Resource packs" }),
+            (&game.shader_packs_path, "Shaders"),
+            (&game.screenshots_path, if spanish { "Capturas" } else { "Screenshots" }),
+        ];
+        for (slot, label) in extra {
+            if let Some(extra_base) = slot {
+                if let Some(rel) = path_relative_parts(location, extra_base) {
+                    let mut paths = vec![GAMES.to_string(), game.install_path.clone(), extra_base.clone()];
+                    let mut labels = vec![games_label, game.name.clone(), label.to_string()];
+                    let mut cur = extra_base.trim_end_matches(['\\', '/']).to_string();
+                    for seg in rel {
+                        cur.push('\\');
+                        cur.push_str(seg);
+                        paths.push(cur.clone());
+                        labels.push(seg.to_string());
+                    }
+                    return Some((paths, labels));
+                }
+            }
+        }
+    }
+    None
+}
+
 fn hex([r, g, b]: [u8; 3]) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
@@ -6345,7 +6712,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     window.global::<Say>().set_spanish(spanish);
     let start = std::env::args()
         .nth(1)
-        .filter(|path| std::path::Path::new(path).is_dir())
+        .filter(|path| path == GAMES || std::path::Path::new(path).is_dir())
         .unwrap_or_else(|| HOME.to_string());
     let items = Rc::new(Items {
         entries: RefCell::default(),
@@ -6377,6 +6744,10 @@ pub fn run() -> Result<(), slint::PlatformError> {
         games_watcher: RefCell::default(),
         games_size_stop: RefCell::new(Arc::new(AtomicBool::new(false))),
         games_turn: Cell::new(0),
+        game_sort: Cell::new(0),
+        game_launcher: RefCell::default(),
+        game_icons: RefCell::default(),
+        game_icons_pending: RefCell::default(),
         space_opened: Cell::new(false),
         size_stop: RefCell::new(Arc::new(AtomicBool::new(false))),
         measuring: Cell::new(false),
@@ -6738,6 +7109,9 @@ fn connect(window: &AppWindow) {
     window.on_invoke_shell(|id| with(|e| if let Ok(cmd) = u32::try_from(id) { e.invoke_shell(cmd); }));
     window.on_toggle_pin(|pin_id| with(|e| e.toggle_pin(&pin_id)));
     window.on_more_options(|x, y| with(|e| e.more_options(x, y)));
+    window.on_set_game_sort(|sort| with(|e| e.set_game_sort(sort)));
+    window.on_set_game_launcher(|idx| with(|e| e.set_game_launcher(idx)));
+    window.on_game_action(|id, action| with(|e| e.game_action(&id, &action)));
     window.on_set_view(|i| {
         with(|e| {
             if e.mode() != 0 {
@@ -7367,6 +7741,62 @@ mod tests {
                 clamped.0 >= l && clamped.0 + 488 <= r && clamped.1 >= t && clamped.1 + 276 <= b
             }));
         }
+    }
+
+    #[test]
+    fn sorts_filters_and_builds_game_breadcrumbs() {
+        let mk = |id: &str, name: &str, launcher: &str, path: &str, size: Option<u64>, last: Option<i64>| GameEntry {
+            id: id.into(),
+            name: name.into(),
+            launcher: launcher.into(),
+            install_path: path.into(),
+            size,
+            icon_path: None,
+            exe_path: None,
+            launch_target: None,
+            launch_args: Vec::new(),
+            last_played: last,
+            available: true,
+            minecraft: false,
+            mc_version: None,
+            mc_loader: None,
+            mods_path: None,
+            worlds_path: None,
+            resource_packs_path: None,
+            shader_packs_path: None,
+            screenshots_path: None,
+        };
+        let mut mc = mk("mc:1", "Sandbox", "Xbox", "C:\\Games\\Sandbox", Some(500), Some(100));
+        mc.minecraft = true;
+        mc.worlds_path = Some("C:\\Users\\Data\\Bedrock\\minecraftWorlds".into());
+        let list = vec![
+            mk("s:1", "Zeta", "Steam", "D:\\Steam\\Zeta", Some(10_000), Some(200)),
+            mk("e:1", "Alpha", "Epic Games", "D:\\Epic\\Alpha", Some(50_000), None),
+            mc,
+        ];
+
+        let by_last = filter_and_sort_games(&list, "", "", 0);
+        assert_eq!(by_last.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), vec!["Zeta", "Sandbox", "Alpha"]);
+        let by_name = filter_and_sort_games(&list, "", "", 1);
+        assert_eq!(by_name.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), vec!["Alpha", "Sandbox", "Zeta"]);
+        let by_size = filter_and_sort_games(&list, "", "", 2);
+        assert_eq!(by_size.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), vec!["Alpha", "Zeta", "Sandbox"]);
+        let only_steam = filter_and_sort_games(&list, "Steam", "", 1);
+        assert_eq!(only_steam.len(), 1);
+        let search_hit = filter_and_sort_games(&list, "", "sand", 1);
+        assert_eq!(search_hit.len(), 1);
+
+        let (p1, l1) = game_breadcrumb("D:\\Steam\\Zeta\\Data\\Mods", &list, false)
+            .unwrap_or_else(|| panic!("expected breadcrumb"));
+        assert_eq!(l1, vec!["Games", "Zeta", "Data", "Mods"]);
+        assert_eq!(p1[0], GAMES);
+        assert_eq!(p1[1], "D:\\Steam\\Zeta");
+
+        let (p2, l2) = game_breadcrumb("C:\\Users\\Data\\Bedrock\\minecraftWorlds\\MyWorld", &list, true)
+            .unwrap_or_else(|| panic!("expected external breadcrumb"));
+        assert_eq!(l2, vec!["Juegos", "Sandbox", "Mundos", "MyWorld"]);
+        assert_eq!(p2[0], GAMES);
+        assert!(game_breadcrumb("C:\\Windows\\System32", &list, false).is_none());
     }
 
     #[cfg(windows)]

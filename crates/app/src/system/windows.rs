@@ -1802,7 +1802,6 @@ pub fn resolve_package_root(identity_name: &str) -> Option<std::path::PathBuf> {
     None
 }
 
-#[allow(dead_code)]
 pub fn launch_target(target: &str, args: &[String]) {
     let trimmed = target.trim();
     if trimmed.is_empty() {
@@ -1837,7 +1836,6 @@ pub fn launch_target(target: &str, args: &[String]) {
     }
 }
 
-#[allow(dead_code)]
 fn crop_center_square(src: &Picture) -> Picture {
     let side = src.width.min(src.height);
     if side == 0 || (src.width == side && src.height == side) {
@@ -1861,7 +1859,6 @@ fn crop_center_square(src: &Picture) -> Picture {
     }
 }
 
-#[allow(dead_code)]
 fn split_icon_spec(spec: &str) -> (&str, i32) {
     let trimmed = spec.trim().trim_matches('"');
     if let Some((path, idx)) = trimmed.rsplit_once(',') {
@@ -1872,7 +1869,6 @@ fn split_icon_spec(spec: &str) -> (&str, i32) {
     (trimmed, 0)
 }
 
-#[allow(dead_code)]
 pub fn game_art(art_path: Option<&str>, exe_path: Option<&str>, size: u32) -> Option<Picture> {
     let target = size.clamp(16, 512);
     if let Some(raw_art) = art_path.filter(|s| !s.trim().is_empty()) {

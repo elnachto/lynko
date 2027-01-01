@@ -1,4 +1,4 @@
-use super::{current, model, paint, virtual_place, Explorer, BY_RELEVANCE, DELETED, FOUND, SEARCH, SPACE, STEP};
+use super::{current, model, paint, virtual_place, Explorer, BY_RELEVANCE, DELETED, FOUND, GAMES, SEARCH, SPACE, STEP};
 use crate::blocks;
 use crate::engine::{self, Answer, Ask, Engine, Row};
 use crate::folder::{self, Entry, State};
@@ -108,6 +108,9 @@ fn back(action: impl FnOnce(&std::rc::Rc<Explorer>) + Send + 'static) {
 
 impl Explorer {
     pub(super) fn view_name(&self, path: &str) -> Option<String> {
+        if path == GAMES {
+            return Some(self.say("Games", "Juegos"));
+        }
         if path == DELETED {
             return Some(self.say("Deleted", "Borrados"));
         }
@@ -136,7 +139,7 @@ impl Explorer {
     }
 
     pub(super) fn view_above(&self, path: &str) -> Option<String> {
-        if path == DELETED || path == SPACE || path.starts_with(SEARCH) {
+        if path == GAMES || path == DELETED || path == SPACE || path.starts_with(SEARCH) {
             return Some(String::new());
         }
         if path.starts_with(FOUND) {
@@ -352,6 +355,10 @@ impl Explorer {
 
     pub(super) fn filtered(&self) {
         let Some(window) = self.window.upgrade() else { return };
+        if self.location() == GAMES {
+            self.show_games();
+            return;
+        }
         let text = window.get_filter().trim().to_string();
         match self.mode() {
             1 => self.load(0.0, 0.0, false),
