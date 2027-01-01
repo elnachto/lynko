@@ -324,6 +324,10 @@ struct QuickLookState {
     entry: Entry,
     turn: u64,
     placed: bool,
+    user_resized: bool,
+    programmatic_until: Option<Instant>,
+    box_rect: (f32, f32, f32, f32),
+    settle_timer: slint::Timer,
     folder_size_stop: Arc<AtomicBool>,
     host: Option<system::PreviewHost>,
     host_timeout: slint::Timer,
@@ -5282,7 +5286,10 @@ impl Explorer {
                 self.close_quick_look();
                 return;
             }
-            self.load_quick_look_row(row);
+            let turn = self.prepare_quick_look_row(row);
+            if turn > 0 {
+                self.start_quick_look_load(turn);
+            }
             self.position_quick_look_window(true);
             return;
         }
@@ -5295,9 +5302,28 @@ impl Explorer {
             main.set_fact_quicklook_hint(false);
             self.save_soon();
         }
-        self.sync_details_host();
+        self.stop_details_preview_host();
         let Ok(ql) = QuickLookWindow::new() else { return };
         sync_child_look(&main, &ql.global::<Look>(), &ql.global::<Say>());
+        let saved_size = self.settings.borrow().quick_look_size;
+        let owner = self.owner();
+        let owner_dpi = system::window_dpi(owner) as f32 / 96.0;
+        let look_scale = main.global::<Look>().get_scale().max(0.5);
+        let work = system::monitor_work_area_for_window(owner)
+            .unwrap_or_else(|| system::monitor_work_areas().into_iter().next().unwrap_or((0, 0, 1280, 800)));
+        if let Some(sz) = saved_size {
+            let work_w = (work.2 - work.0).max(480);
+            let work_h = (work.3 - work.1).max(360);
+            let max_w = ((work_w as f32) * 0.92).round() as i32;
+            let max_h = ((work_h as f32) * 0.92).round() as i32;
+            let pw = ((sz.width as f32) * owner_dpi).round() as i32;
+            let ph = ((sz.height as f32) * owner_dpi).round() as i32;
+            let min_w = (460.0 * look_scale * owner_dpi).round() as i32;
+            let min_h = (360.0 * look_scale * owner_dpi).round() as i32;
+            let w = pw.clamp(min_w.min(max_w), max_w).max(200) as u32;
+            let h = ph.clamp(min_h.min(max_h), max_h).max(200) as u32;
+            ql.window().set_size(slint::PhysicalSize::new(w, h));
+        }
         ql.on_navigate(|delta| {
             current(|explorer| explorer.quick_look_navigate(delta));
         });
@@ -5306,6 +5332,9 @@ impl Explorer {
         });
         ql.on_dismiss(|| {
             current(|explorer| explorer.close_quick_look());
+        });
+        ql.on_preview_box_sync(|bx, by, bw, bh| {
+            current(|explorer| explorer.quick_look_box_sync(bx, by, bw, bh));
         });
         ql.window().on_close_requested(|| {
             current(|explorer| explorer.close_quick_look());
@@ -5328,13 +5357,27 @@ impl Explorer {
                             });
                         });
                     }
-                    WinitEvent::Resized(_) | WinitEvent::ScaleFactorChanged { .. } => {
-                        current(|explorer| {
-                            if let Some(state) = explorer.quick_look_win.borrow().as_ref() {
-                                if let Some(host) = state.host.as_ref() {
-                                    host.resize(explorer.quick_look_preview_rect(&state.window));
+                    WinitEvent::Resized(_) => {
+                        let _ = slint::invoke_from_event_loop(|| {
+                            current(|explorer| explorer.quick_look_resized());
+                        });
+                    }
+                    WinitEvent::ScaleFactorChanged { .. } => {
+                        let _ = slint::invoke_from_event_loop(|| {
+                            current(|explorer| {
+                                if let Some(state) = explorer.quick_look_win.borrow_mut().as_mut() {
+                                    state.programmatic_until = Some(Instant::now() + Duration::from_millis(350));
                                 }
-                            }
+                                explorer.sync_quick_look_host();
+                            });
+                        });
+                        slint::Timer::single_shot(Duration::from_millis(60), || {
+                            current(|explorer| explorer.sync_quick_look_host());
+                        });
+                    }
+                    WinitEvent::Moved(_) => {
+                        let _ = slint::invoke_from_event_loop(|| {
+                            current(|explorer| explorer.sync_quick_look_host());
                         });
                     }
                     WinitEvent::RedrawRequested => {
@@ -5359,6 +5402,10 @@ impl Explorer {
             entry,
             turn: 0,
             placed: false,
+            user_resized: saved_size.is_some(),
+            programmatic_until: Some(Instant::now() + Duration::from_millis(350)),
+            box_rect: (0.0, 0.0, 0.0, 0.0),
+            settle_timer: slint::Timer::default(),
             folder_size_stop: Arc::new(AtomicBool::new(false)),
             host: None,
             host_timeout: slint::Timer::default(),
@@ -5370,36 +5417,138 @@ impl Explorer {
         slint::Timer::single_shot(Duration::from_millis(30), || {
             current(|explorer| explorer.position_quick_look_window(false));
         });
-        self.load_quick_look_row(row);
+        let turn = self.prepare_quick_look_row(row);
+        if turn > 0 {
+            self.start_quick_look_load(turn);
+        }
     }
 
     fn position_quick_look_window(&self, force: bool) {
         let owner = self.owner();
-        let mut slot = self.quick_look_win.borrow_mut();
-        let Some(state) = slot.as_mut() else { return };
-        if state.placed && !force {
-            return;
+        {
+            let mut slot = self.quick_look_win.borrow_mut();
+            let Some(state) = slot.as_mut() else { return };
+            if state.placed && !force {
+                return;
+            }
+            let child_hwnd = window_hwnd(state.window.window());
+            if child_hwnd == 0 {
+                return;
+            }
+            let Some((_, _, cur_w, cur_h)) = system::window_rect(child_hwnd) else { return };
+            if cur_w <= 0 || cur_h <= 0 {
+                return;
+            }
+            state.programmatic_until = Some(Instant::now() + Duration::from_millis(300));
+            system::set_window_owner(child_hwnd, owner);
+            let area = system::monitor_work_area_for_window(owner)
+                .map(|a| vec![a])
+                .unwrap_or_else(system::monitor_work_areas);
+            let base = system::window_rect(owner)
+                .map(|(mx, my, mw, mh)| (mx + (mw - cur_w) / 2, my + (mh - cur_h) / 2))
+                .unwrap_or((100, 100));
+            let (tx, ty) = clamp_window_position(base, (cur_w, cur_h), &area);
+            system::set_window_position(child_hwnd, tx, ty);
+            system::bring_to_front(child_hwnd);
+            state.window.invoke_focus_keys();
+            state.placed = true;
         }
-        let child_hwnd = window_hwnd(state.window.window());
-        if child_hwnd == 0 {
-            return;
+        self.sync_quick_look_host();
+        slint::Timer::single_shot(Duration::from_millis(50), || {
+            current(|explorer| explorer.sync_quick_look_host());
+        });
+    }
+
+    fn apply_quick_look_content_size(&self, aspect: Option<f32>, is_pdf: bool) {
+        let owner = self.owner();
+        let resized = {
+            let mut slot = self.quick_look_win.borrow_mut();
+            let Some(state) = slot.as_mut() else { return };
+            if state.user_resized {
+                return;
+            }
+            let child_hwnd = window_hwnd(state.window.window());
+            let target_hwnd = if child_hwnd != 0 { child_hwnd } else { owner };
+            let work = system::monitor_work_area_for_window(owner)
+                .or_else(|| system::monitor_work_area_for_window(target_hwnd))
+                .unwrap_or_else(|| system::monitor_work_areas().into_iter().next().unwrap_or((0, 0, 1280, 800)));
+            let dpr = (system::window_dpi(target_hwnd) as f32 / 96.0)
+                .max(state.window.window().scale_factor())
+                .max(1.0);
+            let look_scale = state.window.global::<Look>().get_scale().max(0.5);
+            let (tw, th) = quick_look_target_size(aspect, is_pdf, work, dpr, look_scale);
+            let cur = state.window.window().size();
+            if (cur.width as i32 - tw).abs() < 6 && (cur.height as i32 - th).abs() < 6 {
+                return;
+            }
+            state.programmatic_until = Some(Instant::now() + Duration::from_millis(350));
+            state.window.window().set_size(slint::PhysicalSize::new(tw.max(200) as u32, th.max(200) as u32));
+            if child_hwnd != 0 {
+                let area = vec![work];
+                let work_w = (work.2 - work.0).max(1);
+                let work_h = (work.3 - work.1).max(1);
+                let base = system::window_rect(owner)
+                    .map(|(mx, my, mw, mh)| (mx + (mw - tw) / 2, my + (mh - th) / 2))
+                    .unwrap_or((work.0 + (work_w - tw) / 2, work.1 + (work_h - th) / 2));
+                let (tx, ty) = clamp_window_position(base, (tw, th), &area);
+                system::set_window_position(child_hwnd, tx, ty);
+            }
+            true
+        };
+        if resized {
+            self.sync_quick_look_host();
         }
-        let Some((_, _, cur_w, cur_h)) = system::window_rect(child_hwnd) else { return };
-        if cur_w <= 0 || cur_h <= 0 {
-            return;
+    }
+
+    fn quick_look_box_sync(&self, bx: f32, by: f32, bw: f32, bh: f32) {
+        {
+            let mut slot = self.quick_look_win.borrow_mut();
+            let Some(state) = slot.as_mut() else { return };
+            state.box_rect = (bx, by, bw, bh);
         }
-        system::set_window_owner(child_hwnd, owner);
-        let area = system::monitor_work_area_for_window(owner)
-            .map(|a| vec![a])
-            .unwrap_or_else(system::monitor_work_areas);
-        let base = system::window_rect(owner)
-            .map(|(mx, my, mw, mh)| (mx + (mw - cur_w) / 2, my + (mh - cur_h) / 2))
-            .unwrap_or((100, 100));
-        let (tx, ty) = clamp_window_position(base, (cur_w, cur_h), &area);
-        system::set_window_position(child_hwnd, tx, ty);
-        system::bring_to_front(child_hwnd);
-        state.window.invoke_focus_keys();
-        state.placed = true;
+        self.sync_quick_look_host();
+    }
+
+    fn quick_look_resized(&self) {
+        let save_logical = {
+            let mut slot = self.quick_look_win.borrow_mut();
+            let Some(state) = slot.as_mut() else { return };
+            let manual = state.placed
+                && state
+                    .programmatic_until
+                    .is_none_or(|until| Instant::now() > until);
+            if manual {
+                let hwnd = window_hwnd(state.window.window());
+                let dpr = (system::window_dpi(hwnd) as f32 / 96.0)
+                    .max(state.window.window().scale_factor())
+                    .max(1.0);
+                let sz = state.window.window().size();
+                let lw = (sz.width as f32 / dpr).round() as i32;
+                let lh = (sz.height as f32 / dpr).round() as i32;
+                if lw >= 360 && lh >= 280 {
+                    state.user_resized = true;
+                    Some(WindowSize { width: lw, height: lh })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(sz) = save_logical {
+            self.settings.borrow_mut().quick_look_size = Some(sz);
+            self.save_soon();
+        }
+        self.sync_quick_look_host();
+    }
+
+    fn sync_quick_look_host(&self) {
+        let slot = self.quick_look_win.borrow();
+        let Some(state) = slot.as_ref() else { return };
+        if let Some(host) = state.host.as_ref() {
+            let rect = self.quick_look_preview_rect(state);
+            host.resize(rect);
+        }
     }
 
     fn quick_look_navigate(&self, delta: i32) {
@@ -5417,7 +5566,20 @@ impl Explorer {
             return;
         }
         self.choose(next as i32);
-        self.load_quick_look_row(next);
+        let turn = self.prepare_quick_look_row(next);
+        if turn == 0 {
+            return;
+        }
+        let mut slot = self.quick_look_win.borrow_mut();
+        if let Some(state) = slot.as_mut() {
+            state.settle_timer.start(
+                slint::TimerMode::SingleShot,
+                Duration::from_millis(120),
+                move || {
+                    current(|explorer| explorer.start_quick_look_load(turn));
+                },
+            );
+        }
     }
 
     fn quick_look_open(&self) {
@@ -5430,6 +5592,7 @@ impl Explorer {
 
     fn close_quick_look(&self) {
         if let Some(mut state) = self.quick_look_win.borrow_mut().take() {
+            state.settle_timer.stop();
             state.folder_size_stop.store(true, Ordering::Relaxed);
             state.host_timeout.stop();
             if let Some(host) = state.host.take() {
@@ -5444,54 +5607,79 @@ impl Explorer {
         if let Some(main) = self.window.upgrade() {
             main.invoke_focus_keys();
         }
-        self.sync_details_host();
+        self.details_overlay_changed();
     }
 
-    fn quick_look_preview_rect(&self, win: &QuickLookWindow) -> (i32, i32, i32, i32) {
+    fn quick_look_preview_rect(&self, state: &QuickLookState) -> (i32, i32, i32, i32) {
+        let win = &state.window;
+        let hwnd = window_hwnd(win.window());
         let dpr = win.window().scale_factor().max(1.0);
+        let (cli_w, cli_h) = system::window_client_size(hwnd).unwrap_or_else(|| {
+            let phys = win.window().size();
+            (phys.width as i32, phys.height as i32)
+        });
+        let (bx, by, bw, bh) = state.box_rect;
+        if bw >= 20.0 && bh >= 20.0 {
+            let x = ((bx + 1.0) * dpr).round() as i32;
+            let y = ((by + 1.0) * dpr).round() as i32;
+            let max_w = (cli_w - x).max(16);
+            let max_h = (cli_h - y).max(16);
+            let w = (((bw - 2.0) * dpr).round() as i32).clamp(16, max_w);
+            let h = (((bh - 2.0) * dpr).round() as i32).clamp(16, max_h);
+            return (x.max(0), y.max(0), w, h);
+        }
         let look_scale = win.global::<Look>().get_scale().max(0.5);
-        let phys = win.window().size();
         let pad_x = (15.0 * dpr).round() as i32;
         let top = (37.0 * dpr).round() as i32;
-        let bottom = (58.0 * look_scale * dpr).round() as i32;
-        let w = (phys.width as i32 - pad_x * 2).max(16);
-        let h = (phys.height as i32 - top - bottom).max(16);
+        let bottom = ((32.0 * look_scale + 30.0) * dpr).round() as i32;
+        let w = (cli_w - pad_x * 2).max(16);
+        let h = (cli_h - top - bottom).max(16);
         (pad_x, top, w, h)
     }
 
-    fn load_quick_look_row(&self, row: usize) {
+    fn prepare_quick_look_row(&self, row: usize) -> u64 {
         let Some(entry) = self.items.entry(row) else {
             self.close_quick_look();
-            return;
+            return 0;
         };
         let total = self.items.order.borrow().len();
-        let (turn, max_img_px, fallback_px, spanish) = {
-            let mut slot = self.quick_look_win.borrow_mut();
-            let Some(state) = slot.as_mut() else { return };
-            state.folder_size_stop.store(true, Ordering::Relaxed);
-            state.host_timeout.stop();
-            if let Some(host) = state.host.take() {
-                host.stop();
+        let mut slot = self.quick_look_win.borrow_mut();
+        let Some(state) = slot.as_mut() else { return 0 };
+        state.settle_timer.stop();
+        state.folder_size_stop.store(true, Ordering::Relaxed);
+        state.host_timeout.stop();
+        if let Some(host) = state.host.take() {
+            host.stop();
+        }
+        state.row = row;
+        state.entry = entry.clone();
+        state.turn = state.turn.wrapping_add(1).max(1);
+        let win = &state.window;
+        win.set_item_name(entry.name.as_str().into());
+        win.set_counter_text(format!("{} / {total}", row + 1).into());
+        win.set_footer_info(Default::default());
+        win.set_can_prev(row > 0);
+        win.set_can_next(row + 1 < total);
+        win.set_zoom(1.0);
+        win.set_preview_mode(0);
+        win.set_code_lines(model(Vec::new()));
+        win.set_list_rows(model(Vec::new()));
+        win.set_summary_text(Default::default());
+        win.set_folder_size_text(Default::default());
+        state.turn
+    }
+
+    fn start_quick_look_load(&self, turn: u64) {
+        let (entry, max_img_px, fallback_px, spanish) = {
+            let slot = self.quick_look_win.borrow();
+            let Some(state) = slot.as_ref() else { return };
+            if state.turn != turn {
+                return;
             }
-            state.row = row;
-            state.entry = entry.clone();
-            state.turn = state.turn.wrapping_add(1).max(1);
-            let win = &state.window;
-            win.set_item_name(entry.name.as_str().into());
-            win.set_counter_text(format!("{} / {total}", row + 1).into());
-            win.set_footer_info(Default::default());
-            win.set_can_prev(row > 0);
-            win.set_can_next(row + 1 < total);
-            win.set_zoom(1.0);
-            win.set_preview_mode(0);
-            win.set_code_lines(model(Vec::new()));
-            win.set_list_rows(model(Vec::new()));
-            win.set_summary_text(Default::default());
-            win.set_folder_size_text(Default::default());
-            let dpr = win.window().scale_factor().max(1.0);
+            let dpr = state.window.window().scale_factor().max(1.0);
             let max_img = (1400.0 * dpr).round().clamp(800.0, 2048.0) as u32;
             let fallback_px = (96.0 * dpr).round().clamp(64.0, 256.0) as u32;
-            (state.turn, max_img, fallback_px, self.spanish)
+            (state.entry.clone(), max_img, fallback_px, self.spanish)
         };
         if let Some(id) = entry.path.strip_prefix(":game:") {
             if let Some(game) = self.games.borrow().iter().find(|g| g.id == id).cloned() {
@@ -5562,9 +5750,10 @@ impl Explorer {
                 fallback_px,
                 spanish,
             );
+            let (aspect, is_pdf) = quicklook::content_aspect_hint(std::path::Path::new(&path), &content);
             system::finish_thread();
             let _ = slint::invoke_from_event_loop(move || {
-                current(|explorer| explorer.quick_look_content_ready(turn, content));
+                current(|explorer| explorer.quick_look_content_ready(turn, content, aspect, is_pdf));
             });
         });
     }
@@ -5598,9 +5787,24 @@ impl Explorer {
         win.set_preview_mode(6);
     }
 
-    fn quick_look_content_ready(&self, turn: u64, content: PreviewContent) {
+    fn quick_look_content_ready(
+        &self,
+        turn: u64,
+        content: PreviewContent,
+        aspect: Option<f32>,
+        is_pdf: bool,
+    ) {
+        let is_current = self
+            .quick_look_win
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| s.turn == turn);
+        if !is_current {
+            return;
+        }
+        self.apply_quick_look_content_size(aspect, is_pdf);
         let mut launch_folder_size: Option<(String, Arc<AtomicBool>)> = None;
-        let mut launch_shell_handler: Option<(isize, (i32, i32, i32, i32), String)> = None;
+        let mut launch_shell_handler: Option<String> = None;
         {
             let mut slot = self.quick_look_win.borrow_mut();
             let Some(state) = slot.as_mut() else { return };
@@ -5667,9 +5871,7 @@ impl Explorer {
                     win.set_preview_mode(4);
                 }
                 PreviewContent::ShellHandler => {
-                    let hwnd = window_hwnd(win.window());
-                    let rect = self.quick_look_preview_rect(win);
-                    launch_shell_handler = Some((hwnd, rect, state.entry.path.clone()));
+                    launch_shell_handler = Some(state.entry.path.clone());
                 }
                 PreviewContent::Fallback {
                     icon,
@@ -5708,19 +5910,15 @@ impl Explorer {
                 }
             });
         }
-        if let Some((hwnd, rect, path)) = launch_shell_handler {
-            if hwnd == 0 {
-                let p = path.clone();
-                slint::Timer::single_shot(Duration::from_millis(30), move || {
-                    current(|explorer| explorer.start_quick_look_shell_host(turn, p));
-                });
-            } else {
-                self.start_quick_look_shell_host_with(turn, hwnd, rect, path);
-            }
+        if let Some(path) = launch_shell_handler {
+            slint::Timer::single_shot(Duration::from_millis(35), move || {
+                current(|explorer| explorer.start_quick_look_shell_host(turn, path));
+            });
         }
     }
 
     fn start_quick_look_shell_host(&self, turn: u64, path: String) {
+        self.stop_details_preview_host();
         let target = {
             let slot = self.quick_look_win.borrow();
             let Some(state) = slot.as_ref() else { return };
@@ -5728,24 +5926,29 @@ impl Explorer {
                 return;
             }
             let hwnd = window_hwnd(state.window.window());
-            let rect = self.quick_look_preview_rect(&state.window);
-            (hwnd, rect)
+            if hwnd == 0 {
+                return;
+            }
+            let rect = self.quick_look_preview_rect(state);
+            let bg = state.window.global::<Look>().get_pane();
+            (hwnd, rect, [bg.red(), bg.green(), bg.blue()])
         };
-        self.start_quick_look_shell_host_with(turn, target.0, target.1, path);
-    }
-
-    fn start_quick_look_shell_host_with(
-        &self,
-        turn: u64,
-        hwnd: isize,
-        rect: (i32, i32, i32, i32),
-        path: String,
-    ) {
-        let started = system::PreviewHost::start(hwnd, rect, &path, move |ok| {
-            let _ = slint::invoke_from_event_loop(move || {
-                current(|explorer| explorer.quick_look_shell_ready(turn, ok));
-            });
-        });
+        let started = system::PreviewHost::start(
+            target.0,
+            target.1,
+            target.2,
+            &path,
+            move |ok| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    current(|explorer| explorer.quick_look_shell_ready(turn, ok));
+                });
+            },
+            move |host_hwnd| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    system::destroy_child_window(host_hwnd);
+                });
+            },
+        );
         if let Some(host) = started {
             if let Some(state) = self.quick_look_win.borrow_mut().as_mut() {
                 if state.turn == turn {
@@ -5778,6 +5981,11 @@ impl Explorer {
             state.host_timeout.stop();
             if ok {
                 state.window.set_preview_mode(5);
+                if let Some(host) = state.host.as_ref() {
+                    let rect = self.quick_look_preview_rect(state);
+                    host.resize(rect);
+                    host.set_visible(true);
+                }
                 return;
             }
             if let Some(host) = state.host.take() {
@@ -5806,9 +6014,28 @@ impl Explorer {
             );
             system::finish_thread();
             let _ = slint::invoke_from_event_loop(move || {
-                current(|explorer| explorer.quick_look_content_ready(turn, fb));
+                current(|explorer| explorer.quick_look_content_ready(turn, fb, None, false));
             });
         });
+    }
+
+    fn stop_details_preview_host(&self) {
+        {
+            let mut state = self.details_preview.borrow_mut();
+            state.turn = state.turn.wrapping_add(1).max(1);
+            state.settle_timer.stop();
+            state.host_timeout.stop();
+            if let Some(host) = state.host.take() {
+                host.stop();
+            }
+            state.pending_path = None;
+            state.loaded_path = None;
+        }
+        if let Some(window) = self.window.upgrade() {
+            if window.get_fact_preview_mode() == 5 {
+                window.set_fact_preview_mode(0);
+            }
+        }
     }
 
     fn clear_details_preview(&self) {
@@ -5838,7 +6065,11 @@ impl Explorer {
     }
 
     fn details_panel_eligible(&self, window: &AppWindow) -> bool {
-        window.get_details() && !window.get_painting() && !window.get_at_home() && self.mode() < 5
+        window.get_details()
+            && !window.get_painting()
+            && !window.get_at_home()
+            && self.mode() < 5
+            && self.quick_look_win.borrow().is_none()
     }
 
     fn schedule_details_preview(&self, entry: Option<&Entry>) {
@@ -6050,17 +6281,30 @@ impl Explorer {
             });
         }
         if let Some(path) = launch_shell_handler {
+            if self.quick_look_win.borrow().is_some() {
+                return;
+            }
             window.set_fact_preview_mode(5);
             let owner = self.owner();
             let rect = self.details_host_physical_rect(&window);
             if owner != 0 && rect.2 >= 20 && rect.3 >= 20 {
-                if let Some(host) = system::PreviewHost::start(owner, rect, &path, move |ok| {
-                    let _ = slint::invoke_from_event_loop(move || {
-                        current(|explorer| explorer.details_preview_shell_ready(turn, ok));
-                    });
-                }) {
-                    let visible = self.details_host_should_be_visible(&window);
-                    host.set_visible(visible);
+                let bg = window.global::<Look>().get_window();
+                if let Some(host) = system::PreviewHost::start(
+                    owner,
+                    rect,
+                    [bg.red(), bg.green(), bg.blue()],
+                    &path,
+                    move |ok| {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            current(|explorer| explorer.details_preview_shell_ready(turn, ok));
+                        });
+                    },
+                    move |host_hwnd| {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            system::destroy_child_window(host_hwnd);
+                        });
+                    },
+                ) {
                     let mut state = self.details_preview.borrow_mut();
                     if state.turn == turn {
                         state.host = Some(host);
@@ -9222,6 +9466,58 @@ fn clamp_window_position(
     (dx.clamp(l, max_x), dy.clamp(t, max_y))
 }
 
+fn quick_look_target_size(
+    aspect: Option<f32>,
+    is_pdf: bool,
+    work_area: (i32, i32, i32, i32),
+    dpr: f32,
+    look_scale: f32,
+) -> (i32, i32) {
+    let work_w = (work_area.2 - work_area.0).max(480);
+    let work_h = (work_area.3 - work_area.1).max(360);
+    let max_w = ((work_w as f32) * 0.88).round() as i32;
+    let max_h = ((work_h as f32) * 0.88).round() as i32;
+    let min_w = (460.0 * look_scale * dpr).round() as i32;
+    let min_h = (360.0 * look_scale * dpr).round() as i32;
+    let chrome_w = (30.0 * dpr).round();
+    let pdf_bar = if is_pdf { (52.0 * dpr).round() } else { 0.0 };
+    let chrome_h = ((36.0 + 10.0 + 32.0 * look_scale + 22.0) * dpr).round() + pdf_bar;
+    let max_pw = (max_w as f32 - chrome_w).max(240.0);
+    let max_ph = (max_h as f32 - chrome_h).max(200.0);
+    let (raw_w, raw_h) = match aspect {
+        Some(a) if a > 1.08 => {
+            let mut pw = (940.0 * look_scale.min(1.25) * dpr).min(max_pw);
+            let mut ph = pw / a;
+            if ph > max_ph {
+                ph = max_ph;
+                pw = (ph * a).min(max_pw);
+            }
+            ((pw + chrome_w).round() as i32, (ph + chrome_h).round() as i32)
+        }
+        Some(a) if a < 0.92 => {
+            let mut ph = (780.0 * look_scale.min(1.25) * dpr).min(max_ph);
+            let mut pw = ph * a;
+            if pw > max_pw {
+                pw = max_pw;
+                ph = (pw / a).min(max_ph);
+            }
+            ((pw + chrome_w).round() as i32, (ph + chrome_h).round() as i32)
+        }
+        Some(_) => {
+            let side = (680.0 * look_scale.min(1.25) * dpr).min(max_pw).min(max_ph);
+            ((side + chrome_w).round() as i32, (side + chrome_h).round() as i32)
+        }
+        None => (
+            (820.0 * look_scale * dpr).round() as i32,
+            (620.0 * look_scale * dpr).round() as i32,
+        ),
+    };
+    (
+        raw_w.clamp(min_w.min(max_w), max_w),
+        raw_h.clamp(min_h.min(max_h), max_h),
+    )
+}
+
 fn cascaded_window_position(
     base: (i32, i32),
     size: (i32, i32),
@@ -10650,5 +10946,21 @@ mod tests {
             assert_eq!((pic.width, pic.height), (target, target));
             assert_eq!((win_w, win_h), (expected_win, expected_win));
         }
+    }
+
+    #[test]
+    fn quick_look_sizes_to_landscape_portrait_and_monitor_bounds() {
+        let mon1 = (0, 0, 1920, 1032);
+        let (lw, lh) = quick_look_target_size(Some(842.0 / 595.0), true, mon1, 1.0, 1.0);
+        let (pw, ph) = quick_look_target_size(Some(595.0 / 842.0), true, mon1, 1.0, 1.0);
+        assert!(lw > lh, "landscape PDF should open wider than tall: {lw}x{lh}");
+        assert!(ph > pw, "portrait PDF should open taller than wide: {pw}x{ph}");
+        assert!(lw <= 1690 && lh <= 909);
+        assert!(pw <= 1690 && ph <= 909);
+
+        let mon2 = (1920, -531, 3360, 2029);
+        let (m2w, m2h) = quick_look_target_size(Some(842.0 / 595.0), true, mon2, 1.25, 1.0);
+        assert!(m2w <= ((1440.0_f32 * 0.88).round() as i32) + 1);
+        assert!(m2h <= ((2560.0_f32 * 0.88).round() as i32) + 1);
     }
 }

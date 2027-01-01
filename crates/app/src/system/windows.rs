@@ -6,13 +6,13 @@ use std::os::windows::fs::MetadataExt;
 use windows::core::{w, BOOL, Interface, HSTRING, PCWSTR, PWSTR};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, SIZE, SYSTEMTIME, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, COLORREF, FILETIME, HANDLE, HWND, LPARAM, LRESULT, RECT, SIZE, SYSTEMTIME, WPARAM};
 use windows::Win32::Globalization::{GetUserDefaultUILanguage, MultiByteToWideChar, CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
-    GetDIBits, GetDeviceCaps, GetMonitorInfoW, GetObjectW, MonitorFromWindow, ReleaseDC,
-    SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP, HDC, HMONITOR,
-    LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC, DeleteObject,
+    EnumDisplayMonitors, FillRect, GetDC, GetDIBits, GetDeviceCaps, GetMonitorInfoW, GetObjectW,
+    MonitorFromWindow, ReleaseDC, SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
+    DIB_RGB_COLORS, HBITMAP, HDC, HMONITOR, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetLogicalDrives,
@@ -63,13 +63,14 @@ use windows::Win32::UI::Shell::{
     TBPF_NORMAL, TBPF_PAUSED,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx, GetIconInfo,
-    GetMessageW, GetWindowRect, MoveWindow, PeekMessageW, PostThreadMessageW, PrivateExtractIconsW,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx,
+    GetClientRect, GetIconInfo, GetMessageW, GetWindowLongPtrW, GetWindowRect, IsWindow,
+    MoveWindow, PeekMessageW, PostThreadMessageW, PrivateExtractIconsW, RegisterClassW,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, DI_NORMAL, GWLP_HWNDPARENT, HICON, HWND_TOP, ICONINFO, MSG, PM_NOREMOVE,
-    PM_REMOVE, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE,
-    WM_APP, WM_NULL, WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE,
+    TranslateMessage, DI_NORMAL, GWLP_HWNDPARENT, GWLP_USERDATA, HICON, HWND_TOP, ICONINFO, MSG,
+    PM_NOREMOVE, PM_REMOVE, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WINDOW_EX_STYLE, WM_APP, WM_ERASEBKGND, WM_NULL, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
 };
 
 const REMOVABLE: u32 = 2;
@@ -689,33 +690,122 @@ pub fn preview_handler_clsid(path: &str) -> Option<String> {
     None
 }
 
+struct PreviewGateState {
+    busy: bool,
+    active_id: u64,
+    active_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    active_tid: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+}
+
+struct PreviewGate {
+    state: std::sync::Mutex<PreviewGateState>,
+    done: std::sync::Condvar,
+}
+
+static PREVIEW_GATE: std::sync::OnceLock<PreviewGate> = std::sync::OnceLock::new();
+
+fn preview_gate() -> &'static PreviewGate {
+    PREVIEW_GATE.get_or_init(|| PreviewGate {
+        state: std::sync::Mutex::new(PreviewGateState {
+            busy: false,
+            active_id: 0,
+            active_cancel: None,
+            active_tid: None,
+        }),
+        done: std::sync::Condvar::new(),
+    })
+}
+
+fn pack_size(w: i32, h: i32) -> u64 {
+    ((w.max(1) as u32 as u64) << 32) | (h.max(1) as u32 as u64)
+}
+
+fn unpack_size(packed: u64) -> (i32, i32) {
+    let w = ((packed >> 32) as u32).max(1) as i32;
+    let h = (packed as u32).max(1) as i32;
+    (w, h)
+}
+
+fn live_host_size(host_hwnd: isize, latest: &std::sync::atomic::AtomicU64) -> (i32, i32) {
+    let mut rc = RECT::default();
+    if host_hwnd != 0
+        && unsafe { IsWindow(Some(HWND(host_hwnd as *mut _))) }.as_bool()
+        && unsafe { GetClientRect(HWND(host_hwnd as *mut _), &mut rc) }.is_ok()
+    {
+        let cw = rc.right - rc.left;
+        let ch = rc.bottom - rc.top;
+        if cw > 0 && ch > 0 {
+            return (cw, ch);
+        }
+    }
+    unpack_size(latest.load(std::sync::atomic::Ordering::Acquire))
+}
+
 pub struct PreviewHost {
+    id: u64,
     host_hwnd: isize,
     thread_id: std::sync::Arc<std::sync::atomic::AtomicU32>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    latest_size: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 const PREVIEW_RESIZE_MSG: u32 = WM_APP + 11;
 const PREVIEW_QUIT_MSG: u32 = WM_APP + 12;
 
+static PREVIEW_HOST_CLASS: OnceLock<()> = OnceLock::new();
+
+unsafe extern "system" fn preview_host_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        let hdc = HDC(wparam.0 as *mut _);
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc).is_ok() {
+            let color = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u32;
+            let brush = CreateSolidBrush(COLORREF(color));
+            let _ = FillRect(hdc, &rc, brush);
+            let _ = DeleteObject(brush.into());
+            return LRESULT(1);
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn ensure_preview_host_class() {
+    PREVIEW_HOST_CLASS.get_or_init(|| unsafe {
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(preview_host_wndproc),
+            lpszClassName: w!("LynkoPreviewHost"),
+            ..zeroed()
+        };
+        let _ = RegisterClassW(&wc);
+    });
+}
+
 impl PreviewHost {
     pub fn start(
         parent_hwnd: isize,
         rect: (i32, i32, i32, i32),
+        bg_rgb: [u8; 3],
         path: &str,
         on_result: impl FnOnce(bool) + Send + 'static,
+        on_cleanup: impl FnOnce(isize) + Send + 'static,
     ) -> Option<Self> {
         if parent_hwnd == 0 {
             return None;
         }
         let clsid_str = preview_handler_clsid(path)?;
+        ensure_preview_host_class();
         let (x, y, w, h) = rect;
         let host = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
-                w!("Static"),
+                w!("LynkoPreviewHost"),
                 w!(""),
-                WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+                WS_CHILD | WS_CLIPCHILDREN,
                 x,
                 y,
                 w.max(1),
@@ -727,11 +817,41 @@ impl PreviewHost {
             )
             .ok()?
         };
+        let colorref = (bg_rgb[0] as u32) | ((bg_rgb[1] as u32) << 8) | ((bg_rgb[2] as u32) << 16);
+        unsafe {
+            SetWindowLongPtrW(host, GWLP_USERDATA, colorref as isize);
+        }
         let host_raw = host.0 as isize;
         let thread_id = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let latest_size = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(pack_size(w, h)));
+
+        let id = {
+            let gate = preview_gate();
+            if let Ok(mut guard) = gate.state.lock() {
+                if let Some(prev_cancel) = guard.active_cancel.take() {
+                    prev_cancel.store(true, std::sync::atomic::Ordering::Release);
+                }
+                if let Some(prev_tid) = guard.active_tid.take() {
+                    let tid = prev_tid.load(std::sync::atomic::Ordering::Acquire);
+                    if tid != 0 {
+                        unsafe {
+                            let _ = PostThreadMessageW(tid, PREVIEW_QUIT_MSG, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                }
+                guard.active_id = guard.active_id.wrapping_add(1).max(1);
+                guard.active_cancel = Some(std::sync::Arc::clone(&cancelled));
+                guard.active_tid = Some(std::sync::Arc::clone(&thread_id));
+                guard.active_id
+            } else {
+                1
+            }
+        };
+
         let tid_clone = std::sync::Arc::clone(&thread_id);
         let cancel_clone = std::sync::Arc::clone(&cancelled);
+        let size_clone = std::sync::Arc::clone(&latest_size);
         let file_path = path.to_string();
         std::thread::spawn(move || {
             let tid = unsafe { GetCurrentThreadId() };
@@ -740,10 +860,38 @@ impl PreviewHost {
                 let mut msg = MSG::default();
                 let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
             }
-            if cancel_clone.load(std::sync::atomic::Ordering::Acquire) {
+
+            let gate = preview_gate();
+            let mut acquired = false;
+            if let Ok(mut guard) = gate.state.lock() {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+                while guard.busy && !cancel_clone.load(std::sync::atomic::Ordering::Acquire) {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        guard.busy = false;
+                        break;
+                    }
+                    let wait = deadline.saturating_duration_since(now);
+                    match gate.done.wait_timeout(guard, wait) {
+                        Ok((g, _)) => guard = g,
+                        Err(e) => {
+                            guard = e.into_inner().0;
+                            break;
+                        }
+                    }
+                }
+                if !cancel_clone.load(std::sync::atomic::Ordering::Acquire) && guard.active_id == id {
+                    guard.busy = true;
+                    acquired = true;
+                }
+            }
+
+            if !acquired || cancel_clone.load(std::sync::atomic::Ordering::Acquire) {
                 on_result(false);
+                on_cleanup(host_raw);
                 return;
             }
+
             let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
             let handler: Option<IPreviewHandler> = (|| unsafe {
                 let clsid_h = HSTRING::from(&clsid_str);
@@ -751,16 +899,21 @@ impl PreviewHost {
                 let ph: IPreviewHandler = CoCreateInstance(&clsid, None, CLSCTX_LOCAL_SERVER)
                     .or_else(|_| CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER))
                     .ok()?;
+                if cancel_clone.load(std::sync::atomic::Ordering::Acquire) {
+                    let _ = ph.Unload();
+                    return None;
+                }
                 let initialized = init_preview_handler(&ph, &file_path);
                 if !initialized || cancel_clone.load(std::sync::atomic::Ordering::Acquire) {
                     let _ = ph.Unload();
                     return None;
                 }
+                let (cw, ch) = live_host_size(host_raw, &size_clone);
                 let rc = RECT {
                     left: 0,
                     top: 0,
-                    right: w.max(1),
-                    bottom: h.max(1),
+                    right: cw.max(1),
+                    bottom: ch.max(1),
                 };
                 if ph.SetWindow(HWND(host_raw as *mut _), &rc).is_err() {
                     let _ = ph.Unload();
@@ -774,75 +927,96 @@ impl PreviewHost {
                     let _ = ph.Unload();
                     return None;
                 }
+                let (nw, nh) = live_host_size(host_raw, &size_clone);
+                let rc2 = RECT {
+                    left: 0,
+                    top: 0,
+                    right: nw.max(1),
+                    bottom: nh.max(1),
+                };
+                let _ = ph.SetRect(&rc2);
                 Some(ph)
             })();
-            let Some(handler) = handler else {
-                on_result(false);
-                if com_ok {
-                    unsafe { CoUninitialize() };
+
+            if let Some(handler) = handler {
+                if !cancel_clone.load(std::sync::atomic::Ordering::Acquire) {
+                    on_result(true);
+                    let mut msg = MSG::default();
+                    unsafe {
+                        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                            if msg.message == PREVIEW_QUIT_MSG
+                                || cancel_clone.load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                break;
+                            }
+                            if msg.message == PREVIEW_RESIZE_MSG {
+                                let (nw, nh) = live_host_size(host_raw, &size_clone);
+                                let rc = RECT {
+                                    left: 0,
+                                    top: 0,
+                                    right: nw.max(1),
+                                    bottom: nh.max(1),
+                                };
+                                let _ = handler.SetRect(&rc);
+                                continue;
+                            }
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                } else {
+                    on_result(false);
                 }
-                return;
-            };
-            if cancel_clone.load(std::sync::atomic::Ordering::Acquire) {
                 unsafe {
                     let _ = handler.Unload();
                     drop(handler);
-                    if com_ok {
-                        CoUninitialize();
-                    }
                 }
+            } else {
                 on_result(false);
-                return;
             }
-            on_result(true);
-            let mut msg = MSG::default();
-            unsafe {
-                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                    if msg.message == PREVIEW_QUIT_MSG
-                        || cancel_clone.load(std::sync::atomic::Ordering::Acquire)
-                    {
-                        break;
-                    }
-                    if msg.message == PREVIEW_RESIZE_MSG {
-                        let nw = (msg.wParam.0 as i32).max(1);
-                        let nh = (msg.lParam.0 as i32).max(1);
-                        let rc = RECT {
-                            left: 0,
-                            top: 0,
-                            right: nw,
-                            bottom: nh,
-                        };
-                        let _ = handler.SetRect(&rc);
-                        continue;
-                    }
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-                let _ = handler.Unload();
-                drop(handler);
-                if com_ok {
-                    CoUninitialize();
-                }
+
+            if com_ok {
+                unsafe { CoUninitialize() };
             }
+
+            if let Ok(mut guard) = gate.state.lock() {
+                if guard.active_id == id {
+                    guard.active_cancel = None;
+                    guard.active_tid = None;
+                }
+                guard.busy = false;
+                gate.done.notify_all();
+            }
+            on_cleanup(host_raw);
         });
+
         Some(Self {
+            id,
             host_hwnd: host_raw,
             thread_id,
             cancelled,
+            latest_size,
         })
     }
 
     pub fn resize(&self, rect: (i32, i32, i32, i32)) {
         let (x, y, w, h) = rect;
+        let w = w.max(1);
+        let h = h.max(1);
+        self.latest_size
+            .store(pack_size(w, h), std::sync::atomic::Ordering::Release);
         unsafe {
-            let _ = MoveWindow(HWND(self.host_hwnd as *mut _), x, y, w.max(1), h.max(1), true);
+            let hwnd = HWND(self.host_hwnd as *mut _);
+            if IsWindow(Some(hwnd)).as_bool() {
+                let _ = MoveWindow(hwnd, x, y, w, h, true);
+            }
             let tid = self.thread_id.load(std::sync::atomic::Ordering::Acquire);
             if tid != 0 {
                 let _ = PostThreadMessageW(
                     tid,
                     PREVIEW_RESIZE_MSG,
-                    WPARAM(w.max(1) as usize),
-                    LPARAM(h.max(1) as isize),
+                    WPARAM(w as usize),
+                    LPARAM(h as isize),
                 );
             }
         }
@@ -851,6 +1025,9 @@ impl PreviewHost {
     pub fn set_visible(&self, visible: bool) {
         unsafe {
             let hwnd = HWND(self.host_hwnd as *mut _);
+            if !IsWindow(Some(hwnd)).as_bool() {
+                return;
+            }
             if visible {
                 let _ = SetWindowPos(
                     hwnd,
@@ -871,14 +1048,58 @@ impl PreviewHost {
         self.cancelled.store(true, std::sync::atomic::Ordering::Release);
         unsafe {
             let hwnd = HWND(self.host_hwnd as *mut _);
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            if IsWindow(Some(hwnd)).as_bool() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
             let tid = self.thread_id.load(std::sync::atomic::Ordering::Acquire);
             if tid != 0 {
                 let _ = PostThreadMessageW(tid, PREVIEW_QUIT_MSG, WPARAM(0), LPARAM(0));
             }
-            let _ = DestroyWindow(hwnd);
+        }
+        let gate = preview_gate();
+        if let Ok(mut guard) = gate.state.lock() {
+            if guard.active_id == self.id {
+                guard.active_cancel = None;
+                guard.active_tid = None;
+            }
+            gate.done.notify_all();
         }
     }
+}
+
+pub fn destroy_child_window(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let h = HWND(hwnd as *mut _);
+        if IsWindow(Some(h)).as_bool() {
+            let _ = ShowWindow(h, SW_HIDE);
+            let _ = DestroyWindow(h);
+        }
+    }
+}
+
+pub fn window_client_size(hwnd: isize) -> Option<(i32, i32)> {
+    if hwnd == 0 {
+        return None;
+    }
+    let mut rc = RECT::default();
+    unsafe { GetClientRect(HWND(hwnd as *mut _), &mut rc) }.ok()?;
+    Some((rc.right - rc.left, rc.bottom - rc.top))
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetDpiForWindow(hwnd: HWND) -> u32;
+}
+
+pub fn window_dpi(hwnd: isize) -> u32 {
+    if hwnd == 0 {
+        return 96;
+    }
+    let dpi = unsafe { GetDpiForWindow(HWND(hwnd as *mut _)) };
+    if dpi == 0 { 96 } else { dpi }
 }
 
 unsafe fn init_preview_handler(handler: &IPreviewHandler, path: &str) -> bool {

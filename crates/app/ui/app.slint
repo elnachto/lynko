@@ -723,7 +723,7 @@ export component AppWindow inherits Window {
             if (event.text == Key.Home && root.count > 0) { root.move-to(0, event.modifiers.shift); return accept; }
             if (event.text == Key.End && root.count > 0) { root.move-to(root.count - 1, event.modifiers.shift); return accept; }
             if (event.text == Key.Return && root.selected >= 0) { root.open(root.selected); return accept; }
-            if ((event.text == " " || event.text == Key.Space) && root.menu == 0 && (root.selected >= 0 || root.marked > 0) && !root.at-home && !root.show-space && root.mode != 6) { root.quick-look(); return accept; }
+            if ((event.text == " " || event.text == Key.Space) && root.menu == 0 && (root.selected >= 0 || root.marked > 0) && !root.at-home && !root.show-space && root.mode != 6) { if (!event.repeat) { root.quick-look(); } return accept; }
             if (event.text == Key.Escape) {
                 if (root.mode == 6 && root.saves-restore-path != "") { root.saves-cancel-restore(); }
                 else if (root.mode == 6 && root.saves-mod-confirm) { root.saves-cancel-mod(); }
@@ -3448,14 +3448,18 @@ export component QuickLookWindow inherits Window {
     callback navigate(int);
     callback open-current;
     callback dismiss;
+    callback preview-box-sync(float, float, float, float);
 
     title: root.item-name;
     no-frame: true;
     default-font-family: "Figtree";
     default-font-size: Look.body;
     background: Look.window;
-    width: 780px * Look.scale;
-    height: 580px * Look.scale;
+    min-width: 460px * Look.scale;
+    min-height: 360px * Look.scale;
+    preferred-width: 820px * Look.scale;
+    preferred-height: 620px * Look.scale;
+    resize-border-width: 5px;
 
     public function focus-keys() {
         ql-keys.focus();
@@ -3466,8 +3470,14 @@ export component QuickLookWindow inherits Window {
         height: 100%;
         init => { self.focus(); }
         key-pressed(event) => {
-            if (event.text == Key.Escape || event.text == " " || event.text == Key.Space) { root.dismiss(); return accept; }
-            if (event.text == Key.Return) { root.open-current(); return accept; }
+            if (event.text == Key.Escape || event.text == " " || event.text == Key.Space) {
+                if (!event.repeat) { root.dismiss(); }
+                return accept;
+            }
+            if (event.text == Key.Return) {
+                if (!event.repeat) { root.open-current(); }
+                return accept;
+            }
             if (event.text == Key.LeftArrow || event.text == Key.UpArrow) { root.navigate(-1); return accept; }
             if (event.text == Key.RightArrow || event.text == Key.DownArrow) { root.navigate(1); return accept; }
             return reject;
@@ -3511,13 +3521,22 @@ export component QuickLookWindow inherits Window {
                         padding-left: 14px;
                         padding-right: 14px;
                         padding-bottom: 10px;
-                        Rectangle {
+                        ql-stage := Rectangle {
                             vertical-stretch: 1;
                             border-radius: 12px;
                             border-width: 1px;
                             border-color: Look.line;
                             background: Look.pane;
                             clip: true;
+                            property <float> bx: self.absolute-position.x / 1px;
+                            property <float> by: self.absolute-position.y / 1px;
+                            property <float> bw: self.width / 1px;
+                            property <float> bh: self.height / 1px;
+                            init => { root.preview-box-sync(self.bx, self.by, self.bw, self.bh); }
+                            changed bx => { root.preview-box-sync(self.bx, self.by, self.bw, self.bh); }
+                            changed by => { root.preview-box-sync(self.bx, self.by, self.bw, self.bh); }
+                            changed bw => { root.preview-box-sync(self.bx, self.by, self.bw, self.bh); }
+                            changed bh => { root.preview-box-sync(self.bx, self.by, self.bw, self.bh); }
 
                             if root.preview-mode == 0: VerticalLayout {
                                 alignment: center;

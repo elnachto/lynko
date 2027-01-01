@@ -76,6 +76,107 @@ pub fn is_media_extension(ext: &str) -> bool {
     matches!(ext, "mp4" | "mkv" | "mov" | "avi" | "webm" | "wmv" | "m4v")
 }
 
+fn parse_pdf_box_aspect(data: &[u8]) -> Option<f32> {
+    let find_box = |needle: &[u8]| -> Option<(usize, f32)> {
+        let mut pos = 0usize;
+        while pos + needle.len() < data.len() {
+            let found = data[pos..]
+                .windows(needle.len())
+                .position(|w| w == needle)?;
+            let idx = pos + found + needle.len();
+            pos = idx;
+            let mut i = idx;
+            while i < data.len() && data[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= data.len() || data[i] != b'[' {
+                continue;
+            }
+            i += 1;
+            let end = data[i..data.len().min(i + 96)].iter().position(|&b| b == b']')?;
+            let inside = std::str::from_utf8(&data[i..i + end]).ok()?;
+            let nums: Vec<f32> = inside
+                .split_whitespace()
+                .filter_map(|t| t.parse::<f32>().ok())
+                .collect();
+            if nums.len() >= 4 {
+                let w = (nums[2] - nums[0]).abs();
+                let h = (nums[3] - nums[1]).abs();
+                if w > 10.0 && h > 10.0 {
+                    return Some((idx, w / h));
+                }
+            }
+        }
+        None
+    };
+    let (idx, mut aspect) = find_box(b"/CropBox").or_else(|| find_box(b"/MediaBox"))?;
+    let start = idx.saturating_sub(256);
+    let end = (idx + 256).min(data.len());
+    let ctx = &data[start..end];
+    if let Some(rot_pos) = ctx.windows(7).position(|w| w == b"/Rotate") {
+        let after = &ctx[rot_pos + 7..];
+        let trimmed = std::str::from_utf8(after).ok().unwrap_or("").trim_start();
+        if let Some(tok) = trimmed.split(|c: char| !c.is_ascii_digit() && c != '-').next() {
+            if let Ok(deg) = tok.parse::<i32>() {
+                if (deg.rem_euclid(360)) == 90 || (deg.rem_euclid(360)) == 270 {
+                    aspect = 1.0 / aspect;
+                }
+            }
+        }
+    }
+    Some(aspect.clamp(0.35, 3.0))
+}
+
+pub fn pdf_page_aspect(path: &Path) -> Option<f32> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let head_len = (len as usize).min(131_072);
+    let mut buf = vec![0u8; head_len];
+    let n = file.read(&mut buf).ok()?;
+    buf.truncate(n);
+    if !buf.starts_with(b"%PDF-") {
+        return None;
+    }
+    if let Some(aspect) = parse_pdf_box_aspect(&buf) {
+        return Some(aspect);
+    }
+    if len > 131_072 {
+        let tail_start = len.saturating_sub(65_536);
+        if file.seek(SeekFrom::Start(tail_start)).is_ok() {
+            let mut tail = vec![0u8; (len - tail_start) as usize];
+            if let Ok(tn) = file.read(&mut tail) {
+                tail.truncate(tn);
+                return parse_pdf_box_aspect(&tail);
+            }
+        }
+    }
+    None
+}
+
+pub fn content_aspect_hint(path: &Path, content: &PreviewContent) -> (Option<f32>, bool) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match content {
+        PreviewContent::Image { picture, .. } if picture.width > 0 && picture.height > 0 => {
+            (Some((picture.width as f32 / picture.height as f32).clamp(0.35, 3.0)), false)
+        }
+        PreviewContent::ShellHandler => {
+            if ext == "pdf" {
+                (pdf_page_aspect(path).or(Some(0.75)), true)
+            } else if is_media_extension(&ext) {
+                (Some(16.0 / 9.0), false)
+            } else {
+                (None, false)
+            }
+        }
+        _ => (None, false),
+    }
+}
+
 pub fn syntax_lang(path: &Path) -> Option<SyntaxLang> {
     let ext = path
         .extension()
@@ -560,6 +661,16 @@ mod tests {
 
         let folder_res = load_preview(&dir.to_string_lossy(), true, 0, 0, "Folder", 1200, 96, false);
         assert!(matches!(folder_res, PreviewContent::Folder { .. }));
+
+        let land_pdf = b"%PDF-1.4\n3 0 obj << /Type /Page /MediaBox [0 0 842 595] >> endobj\n";
+        let port_pdf = b"%PDF-1.4\n3 0 obj << /Type /Page /MediaBox [0 0 595 842] >> endobj\n";
+        let rot_pdf = b"%PDF-1.4\n3 0 obj << /Type /Page /MediaBox [0 0 595 842] /Rotate 90 >> endobj\n";
+        let land_a = parse_pdf_box_aspect(land_pdf).unwrap_or(0.0);
+        let port_a = parse_pdf_box_aspect(port_pdf).unwrap_or(0.0);
+        let rot_a = parse_pdf_box_aspect(rot_pdf).unwrap_or(0.0);
+        assert!((land_a - (842.0 / 595.0)).abs() < 0.01);
+        assert!((port_a - (595.0 / 842.0)).abs() < 0.01);
+        assert!((rot_a - (842.0 / 595.0)).abs() < 0.01);
 
         let _ = fs::remove_dir_all(&dir);
     }

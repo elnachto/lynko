@@ -157,8 +157,10 @@ impl PreviewHost {
     pub fn start(
         _parent_hwnd: isize,
         _rect: (i32, i32, i32, i32),
+        _bg_rgb: [u8; 3],
         _path: &str,
         _on_result: impl FnOnce(bool) + Send + 'static,
+        _on_cleanup: impl FnOnce(isize) + Send + 'static,
     ) -> Option<Self> {
         None
     }
@@ -168,6 +170,16 @@ impl PreviewHost {
     pub fn set_visible(&self, _visible: bool) {}
 
     pub fn stop(self) {}
+}
+
+pub fn destroy_child_window(_hwnd: isize) {}
+
+pub fn window_client_size(_hwnd: isize) -> Option<(i32, i32)> {
+    None
+}
+
+pub fn window_dpi(_hwnd: isize) -> u32 {
+    96
 }
 
 pub fn kind(_extension: &str) -> Option<String> {
