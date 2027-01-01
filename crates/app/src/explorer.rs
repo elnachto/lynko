@@ -15,7 +15,7 @@ use crate::settings::{self, Settings, WindowPos};
 use crate::system::{self, Drive, Picture, TaskbarState};
 use crate::theme::{self, Themes, Tone};
 use crate::work::{self, Change, Job, Outcome};
-use crate::{AppEntry, AppWindow, CompressOptionsWindow, CompressProgressWindow, DriveInfo, ExtractConflictWindow, ExtractPasswordWindow, Fact, GameCard, Item, Line, Look, Nav, Place, Say, Shape, ShellEntry, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
+use crate::{AppEntry, AppWindow, CompressOptionsWindow, CompressProgressWindow, DriveInfo, ExtractConflictWindow, ExtractPasswordWindow, ExtractRatioWindow, Fact, GameCard, Item, Line, Look, Nav, Place, Say, Shape, ShellEntry, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
 use slint::platform::{Key as Pressed, WindowEvent};
 use slint::{Color, ComponentHandle, Image, Model, ModelNotify, ModelRc, ModelTracker, VecModel};
 use std::cell::{Cell, RefCell};
@@ -293,6 +293,10 @@ enum ExtractDialogState {
     Password {
         window: ExtractPasswordWindow,
         reply: Option<std::sync::mpsc::Sender<Option<String>>>,
+    },
+    Ratio {
+        window: ExtractRatioWindow,
+        reply: Option<std::sync::mpsc::Sender<bool>>,
     },
 }
 
@@ -1717,6 +1721,18 @@ impl Explorer {
                     }
                     rx.recv().unwrap_or(None)
                 },
+                move |archive_name, expanded, compressed| {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let name = archive_name.to_string();
+                    if slint::invoke_from_event_loop(move || {
+                        current(|explorer| explorer.show_extract_ratio(id, name, expanded, compressed, tx));
+                    })
+                    .is_err()
+                    {
+                        return false;
+                    }
+                    rx.recv().unwrap_or(false)
+                },
             );
             let _ = slint::invoke_from_event_loop(move || {
                 current(|explorer| explorer.extract_done(id, dest, outcome));
@@ -1881,6 +1897,67 @@ impl Explorer {
         }
     }
 
+    fn show_extract_ratio(
+        &self,
+        job_id: u64,
+        archive_name: String,
+        expanded: u64,
+        compressed: u64,
+        tx: std::sync::mpsc::Sender<bool>,
+    ) {
+        let Some(main_window) = self.window.upgrade() else {
+            let _ = tx.send(false);
+            return;
+        };
+        self.close_extract_dialog();
+        let Ok(dialog) = ExtractRatioWindow::new() else {
+            let _ = tx.send(false);
+            return;
+        };
+        sync_child_look(&main_window, &dialog.global::<Look>(), &dialog.global::<Say>());
+        let exp_s = folder::size(expanded, self.spanish);
+        let cmp_s = folder::size(compressed, self.spanish);
+        let prompt = if self.spanish {
+            format!("Este archivo se expande mucho al extraerse ({exp_s} de {cmp_s}). ¿Continuar?")
+        } else {
+            format!("This archive expands a lot when extracted ({exp_s} from {cmp_s}). Continue?")
+        };
+        dialog.set_archive_name(archive_name.into());
+        dialog.set_prompt_text(prompt.into());
+        dialog.on_decide(|proceed| {
+            current(|explorer| explorer.answer_extract_ratio(proceed));
+        });
+        dialog.window().on_close_requested(|| {
+            current(|explorer| explorer.answer_extract_ratio(false));
+            slint::CloseRequestResponse::HideWindow
+        });
+        if dialog.show().is_err() {
+            let _ = tx.send(false);
+            return;
+        }
+        let owner = self
+            .compress_jobs
+            .borrow()
+            .get(&job_id)
+            .map(|j| window_hwnd(j.window.window()))
+            .filter(|&h| h != 0)
+            .unwrap_or_else(|| self.owner());
+        system::set_window_owner(window_hwnd(dialog.window()), owner);
+        *self.extract_dialog.borrow_mut() = Some(ExtractDialogState::Ratio {
+            window: dialog,
+            reply: Some(tx),
+        });
+    }
+
+    fn answer_extract_ratio(&self, proceed: bool) {
+        if let Some(ExtractDialogState::Ratio { window, mut reply }) = self.extract_dialog.borrow_mut().take() {
+            let _ = window.hide();
+            if let Some(tx) = reply.take() {
+                let _ = tx.send(proceed);
+            }
+        }
+    }
+
     fn close_extract_dialog(&self) {
         match self.extract_dialog.borrow_mut().take() {
             Some(ExtractDialogState::Conflict { window, mut reply }) => {
@@ -1893,6 +1970,12 @@ impl Explorer {
                 let _ = window.hide();
                 if let Some(tx) = reply.take() {
                     let _ = tx.send(None);
+                }
+            }
+            Some(ExtractDialogState::Ratio { window, mut reply }) => {
+                let _ = window.hide();
+                if let Some(tx) = reply.take() {
+                    let _ = tx.send(false);
                 }
             }
             None => {}
@@ -5274,6 +5357,9 @@ impl Explorer {
             Some(ExtractDialogState::Password { window: dialog, .. }) => {
                 sync_child_look(&window, &dialog.global::<Look>(), &dialog.global::<Say>());
             }
+            Some(ExtractDialogState::Ratio { window: dialog, .. }) => {
+                sync_child_look(&window, &dialog.global::<Look>(), &dialog.global::<Say>());
+            }
             None => {}
         }
     }
@@ -6021,6 +6107,9 @@ impl Explorer {
                 sync_child_look(&window, &dialog.global::<Look>(), &dialog.global::<Say>());
             }
             Some(ExtractDialogState::Password { window: dialog, .. }) => {
+                sync_child_look(&window, &dialog.global::<Look>(), &dialog.global::<Say>());
+            }
+            Some(ExtractDialogState::Ratio { window: dialog, .. }) => {
                 sync_child_look(&window, &dialog.global::<Look>(), &dialog.global::<Say>());
             }
             None => {}

@@ -285,17 +285,48 @@ fn ensure_safe_dir(stage_root: &Path, parts: &[String], verified: &mut HashSet<P
     Ok(current)
 }
 
-fn check_bomb(written: u64, archive_size: u64) -> Result<(), String> {
-    if written > MAX_EXTRACT_BYTES {
-        return Err("Archive exceeds the 50 GB safety limit (possible zip bomb)".to_string());
+struct RatioGuard<'a> {
+    archive_name: &'a str,
+    ask: &'a (dyn Fn(&str, u64, u64) -> bool + Sync),
+    decision: Mutex<Option<bool>>,
+}
+
+impl<'a> RatioGuard<'a> {
+    fn new(archive_name: &'a str, ask: &'a (dyn Fn(&str, u64, u64) -> bool + Sync)) -> Self {
+        Self {
+            archive_name,
+            ask,
+            decision: Mutex::new(None),
+        }
     }
-    if written > BOMB_MIN_BYTES
-        && archive_size > 0
-        && written > archive_size.saturating_mul(BOMB_MAX_RATIO)
-    {
-        return Err("Archive compression ratio exceeds 100:1 safety limit (possible zip bomb)".to_string());
+
+    fn check(&self, expanded: u64, archive_size: u64) -> Result<(), ExtractErr> {
+        if expanded > MAX_EXTRACT_BYTES {
+            return Err(ExtractErr::Message(
+                "Archive exceeds the 50 GB safety limit (possible zip bomb)".to_string(),
+            ));
+        }
+        if expanded > BOMB_MIN_BYTES
+            && archive_size > 0
+            && expanded > archive_size.saturating_mul(BOMB_MAX_RATIO)
+        {
+            let Ok(mut slot) = self.decision.lock() else {
+                return Err(ExtractErr::Cancelled);
+            };
+            let allowed = match *slot {
+                Some(prev) => prev,
+                None => {
+                    let ans = (self.ask)(self.archive_name, expanded, archive_size);
+                    *slot = Some(ans);
+                    ans
+                }
+            };
+            if !allowed {
+                return Err(ExtractErr::Cancelled);
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn check_disk_space(dest: &str, needed: u64) -> Result<(), String> {
@@ -533,6 +564,7 @@ pub fn extract_archives(
     progress: impl Fn(ExtractProgress) + Send + Sync,
     ask_conflict: impl Fn(&str, bool) -> (ConflictChoice, bool) + Send + Sync,
     ask_password: impl Fn(&str, bool) -> Option<String> + Send + Sync,
+    ask_ratio: impl Fn(&str, u64, u64) -> bool + Send + Sync,
 ) -> ExtractOutcome {
     let mut outcome = ExtractOutcome::default();
     if archives.is_empty() {
@@ -581,6 +613,7 @@ pub fn extract_archives(
         };
         let mut skipped = Vec::new();
         let mut renamed = Vec::new();
+        let ratio = RatioGuard::new(&archive_name, &ask_ratio);
         let res = match format {
             ArchiveFormat::Zip => extract_zip(
                 path,
@@ -590,6 +623,7 @@ pub fn extract_archives(
                 &control,
                 &progress,
                 &ask_password,
+                &ratio,
                 &mut skipped,
                 &mut renamed,
             ),
@@ -600,6 +634,7 @@ pub fn extract_archives(
                 dest,
                 &control,
                 &progress,
+                &ratio,
                 &mut skipped,
                 &mut renamed,
             ),
@@ -611,6 +646,7 @@ pub fn extract_archives(
                 dest,
                 &control,
                 &progress,
+                &ratio,
                 &mut skipped,
                 &mut renamed,
             ),
@@ -622,6 +658,7 @@ pub fn extract_archives(
                 dest,
                 &control,
                 &progress,
+                &ratio,
                 &mut skipped,
                 &mut renamed,
             ),
@@ -1015,6 +1052,7 @@ fn extract_zip_entry(
     archive_size: u64,
     password: Option<&str>,
     control: &JobControl,
+    ratio: &RatioGuard<'_>,
     done: &AtomicU64,
     written_total: &AtomicU64,
     on_tick: &(impl Fn(&str) + Sync),
@@ -1060,6 +1098,7 @@ fn extract_zip_entry(
                 &mut file_bytes,
                 archive_size,
                 control,
+                ratio,
                 done,
                 written_total,
                 &entry.raw_name,
@@ -1073,6 +1112,7 @@ fn extract_zip_entry(
                 &mut file_bytes,
                 archive_size,
                 control,
+                ratio,
                 done,
                 written_total,
                 &entry.raw_name,
@@ -1095,6 +1135,7 @@ fn extract_zip_entry(
                 &mut file_bytes,
                 archive_size,
                 control,
+                ratio,
                 done,
                 written_total,
                 &entry.raw_name,
@@ -1111,6 +1152,7 @@ fn extract_zip_entry(
                 &mut file_bytes,
                 archive_size,
                 control,
+                ratio,
                 done,
                 written_total,
                 &entry.raw_name,
@@ -1144,6 +1186,7 @@ fn stream_copy_checked<R: Read>(
     file_bytes: &mut u64,
     archive_size: u64,
     control: &JobControl,
+    ratio: &RatioGuard<'_>,
     done: &AtomicU64,
     written_total: &AtomicU64,
     current_name: &str,
@@ -1159,9 +1202,7 @@ fn stream_copy_checked<R: Read>(
             break;
         }
         let total = written_total.fetch_add(n as u64, Ordering::Relaxed).saturating_add(n as u64);
-        if let Err(msg) = check_bomb(total, archive_size) {
-            return Err(ExtractErr::Message(msg));
-        }
+        ratio.check(total, archive_size)?;
         hasher.update(&buf[..n]);
         writer.write_all(&buf[..n])?;
         *file_bytes = file_bytes.saturating_add(n as u64);
@@ -1179,6 +1220,7 @@ fn extract_zip(
     control: &Arc<JobControl>,
     progress: &(impl Fn(ExtractProgress) + Sync),
     ask_password: &(impl Fn(&str, bool) -> Option<String> + Sync),
+    ratio: &RatioGuard<'_>,
     skipped: &mut Vec<String>,
     renamed: &mut Vec<String>,
 ) -> Result<(u64, usize), ExtractErr> {
@@ -1272,8 +1314,10 @@ fn extract_zip(
             )));
         }
         declared_total = declared_total.saturating_add(uncompressed);
-        if let Err(msg) = check_bomb(declared_total, archive_size) {
-            return Err(ExtractErr::Message(msg));
+        if declared_total > MAX_EXTRACT_BYTES {
+            return Err(ExtractErr::Message(
+                "Archive exceeds the 50 GB safety limit (possible zip bomb)".to_string(),
+            ));
         }
         let mtime_utc = extra_mtime.unwrap_or_else(|| dos_to_unix_utc(mod_time, mod_date));
         entries.push(ZipEntry {
@@ -1295,6 +1339,7 @@ fn extract_zip(
     if let Err(msg) = check_disk_space(dest, declared_total) {
         return Err(ExtractErr::Message(msg));
     }
+    ratio.check(declared_total, archive_size)?;
 
     let mut password: Option<String> = None;
     if any_encrypted {
@@ -1376,6 +1421,7 @@ fn extract_zip(
                 archive_size,
                 password.as_deref(),
                 control,
+                ratio,
                 &done,
                 &written_total,
                 &on_tick,
@@ -1433,6 +1479,7 @@ fn extract_zip(
                             archive_size,
                             pw_ref,
                             control,
+                            ratio,
                             done_ref,
                             written_ref,
                             on_tick_ref,
@@ -1498,6 +1545,7 @@ fn extract_7z(
     dest: &str,
     control: &Arc<JobControl>,
     progress: &(impl Fn(ExtractProgress) + Sync),
+    ratio: &RatioGuard<'_>,
     skipped: &mut Vec<String>,
     renamed: &mut Vec<String>,
 ) -> Result<(u64, usize), ExtractErr> {
@@ -1523,13 +1571,16 @@ fn extract_7z(
             files_total += 1;
         }
         declared_total = declared_total.saturating_add(entry.size);
-        if let Err(msg) = check_bomb(declared_total, archive_size) {
-            return Err(ExtractErr::Message(msg));
+        if declared_total > MAX_EXTRACT_BYTES {
+            return Err(ExtractErr::Message(
+                "Archive exceeds the 50 GB safety limit (possible zip bomb)".to_string(),
+            ));
         }
     }
     if let Err(msg) = check_disk_space(dest, declared_total) {
         return Err(ExtractErr::Message(msg));
     }
+    ratio.check(declared_total, archive_size)?;
 
     reader.set_thread_count(worker_count().min(4) as u32);
 
@@ -1653,8 +1704,8 @@ fn extract_7z(
                     }
                 };
                 let total = written_total.fetch_add(n as u64, Ordering::Relaxed).saturating_add(n as u64);
-                if let Err(msg) = check_bomb(total, archive_size) {
-                    fatal = Some(ExtractErr::Message(msg));
+                if let Err(err) = ratio.check(total, archive_size) {
+                    fatal = Some(err);
                     return Ok(false);
                 }
                 if let Err(err) = out_file.write_all(&buf[..n]) {
@@ -1777,6 +1828,7 @@ fn extract_tar(
     dest: &str,
     control: &Arc<JobControl>,
     progress: &(impl Fn(ExtractProgress) + Sync),
+    ratio: &RatioGuard<'_>,
     skipped: &mut Vec<String>,
     renamed: &mut Vec<String>,
 ) -> Result<(u64, usize), ExtractErr> {
@@ -1963,9 +2015,7 @@ fn extract_tar(
                 return Err(ExtractErr::Message("Unexpected end of TAR entry".to_string()));
             }
             written_total = written_total.saturating_add(n as u64);
-            if let Err(msg) = check_bomb(written_total, archive_size) {
-                return Err(ExtractErr::Message(msg));
-            }
+            ratio.check(written_total, archive_size)?;
             out_file.write_all(&buf[..n])?;
             remaining -= n as u64;
             report(&raw_name, entry_count, files_done, written_total, false);
@@ -2159,6 +2209,7 @@ mod tests {
                 |_| {},
                 |_, _| (ConflictChoice::KeepBoth, false),
                 |_, _| None,
+                |_, _, _| false,
             );
             assert!(res.error.is_none(), "{:?}: {:?}", fmt, res.error);
             assert!(res.written_bytes > 0);
@@ -2188,6 +2239,7 @@ mod tests {
             |_| {},
             |_, _| (ConflictChoice::Replace, true),
             |_, _| None,
+            |_, _, _| false,
         );
         assert!(res.error.is_none(), "{:?}", res.error);
         assert!(here_dir.join("many").join("one.txt").is_file());
@@ -2221,6 +2273,7 @@ mod tests {
             |_| {},
             |_, _| (ConflictChoice::Replace, true),
             |_, _| None,
+            |_, _, _| false,
         );
         assert!(res.error.is_none(), "{:?}", res.error);
         assert_eq!(res.skipped.len(), 3);
@@ -2234,6 +2287,7 @@ mod tests {
         let _ = fs::write(&bomb, build_raw_zip(&[(b"huge.bin", &zeros, 1 << 11, true, None)]));
         let bomb_out = dir.join("bomb_out");
         let _ = fs::create_dir_all(&bomb_out);
+        let ratio_asked = AtomicUsize::new(0);
         let bomb_res = extract_archives(
             &[bomb.to_string_lossy().into_owned()],
             &bomb_out.to_string_lossy(),
@@ -2242,9 +2296,57 @@ mod tests {
             |_| {},
             |_, _| (ConflictChoice::Replace, true),
             |_, _| None,
+            |_, expanded, compressed| {
+                ratio_asked.fetch_add(1, Ordering::Relaxed);
+                assert!(expanded >= 110 * 1024 * 1024);
+                assert!(compressed > 0 && expanded > compressed * BOMB_MAX_RATIO);
+                false
+            },
         );
-        assert!(bomb_res.error.as_deref().unwrap_or("").contains("zip bomb"), "{:?}", bomb_res.error);
+        assert_eq!(ratio_asked.load(Ordering::Relaxed), 1);
+        assert!(bomb_res.cancelled);
+        assert!(bomb_res.error.is_none());
         assert_eq!(fs::read_dir(&bomb_out).map(|d| d.count()).unwrap_or(1), 0);
+
+        let log_line = b"2026-12-31T20:15:00Z INFO worker=4 status=200 path=/api/v1/health latency_ms=1\r\n";
+        let mut big_log = Vec::with_capacity(115 * 1024 * 1024);
+        while big_log.len() < 112 * 1024 * 1024 {
+            big_log.extend_from_slice(log_line);
+        }
+        let log_zip = dir.join("server_logs.zip");
+        let _ = fs::write(&log_zip, build_raw_zip(&[(b"server.log", &big_log, 1 << 11, true, None)]));
+        let log_out = dir.join("log_out");
+        let _ = fs::create_dir_all(&log_out);
+        let log_asked = AtomicUsize::new(0);
+        let log_res = extract_archives(
+            &[log_zip.to_string_lossy().into_owned()],
+            &log_out.to_string_lossy(),
+            ExtractMode::Subfolder,
+            JobControl::new(),
+            |_| {},
+            |_, _| (ConflictChoice::Replace, true),
+            |_, _| None,
+            |_, _, _| {
+                log_asked.fetch_add(1, Ordering::Relaxed);
+                true
+            },
+        );
+        assert_eq!(log_asked.load(Ordering::Relaxed), 1);
+        assert!(log_res.error.is_none(), "{:?}", log_res.error);
+        assert!(!log_res.cancelled);
+        assert_eq!(
+            fs::metadata(log_out.join("server_logs").join("server.log")).map(|m| m.len()).unwrap_or(0),
+            big_log.len() as u64
+        );
+
+        let hard_called = AtomicUsize::new(0);
+        let hard_ask = |_: &str, _: u64, _: u64| {
+            hard_called.fetch_add(1, Ordering::Relaxed);
+            true
+        };
+        let hard_guard = RatioGuard::new("too_big.zip", &hard_ask);
+        assert!(hard_guard.check(MAX_EXTRACT_BYTES + 1, 1024).is_err());
+        assert_eq!(hard_called.load(Ordering::Relaxed), 0);
 
         let pw_zip = dir.join("secret.zip");
         let _ = fs::write(
@@ -2271,6 +2373,7 @@ mod tests {
                     Some("lynko123".to_string())
                 }
             },
+            |_, _, _| false,
         );
         assert!(pw_res.error.is_none(), "{:?}", pw_res.error);
         assert_eq!(fs::read_to_string(pw_out.join("secret").join("secret.txt")).unwrap_or_default(), "top secret payload");
@@ -2309,6 +2412,7 @@ mod tests {
                 |_| {},
                 |_, _| (ConflictChoice::Replace, true),
                 |_, _| None,
+                |_, _, _| false,
             )
         });
         std::thread::sleep(Duration::from_millis(80));
@@ -2336,6 +2440,7 @@ mod tests {
                 |_| {},
                 |_, _| (ConflictChoice::Replace, true),
                 |_, _| None,
+                |_, _, _| false,
             )
         });
         std::thread::sleep(Duration::from_millis(80));

@@ -3233,3 +3233,91 @@ export component ExtractPasswordWindow inherits Window {
         }
     }
 }
+
+export component ExtractRatioWindow inherits Window {
+    in property <string> archive-name;
+    in property <string> prompt-text;
+    callback decide(bool);
+
+    title: Say.t("Large archive expansion", "Gran expansión de archivo");
+    no-frame: true;
+    default-font-family: "Figtree";
+    default-font-size: Look.body;
+    background: Look.window;
+    width: 468px * Look.scale;
+    height: 214px * Look.scale;
+
+    FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) { root.decide(false); return accept; }
+            if (event.text == Key.Return) { root.decide(true); return accept; }
+            return reject;
+        }
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Look.window;
+            border-width: 1px;
+            border-color: Look.line;
+            VerticalLayout {
+                Rectangle {
+                    height: 36px;
+                    WindowMoveArea {
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 52px;
+                            spacing: 8px;
+                            alignment: start;
+                            VerticalLayout { alignment: center; Glyph { side: 16px; stroke: Look.paused; commands: Shape.info; } }
+                            Text { text: Say.t("Large archive expansion", "Gran expansión de archivo"); color: Look.ink; font-weight: 600; vertical-alignment: center; }
+                        }
+                    }
+                    Caption { x: parent.width - 46px; y: 0px; height: 34px; shape: Shape.close; danger: true; label: Say.t("Cancel", "Cancelar"); clicked => { root.decide(false); } }
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        padding-bottom: 14px;
+                        Rectangle {
+                            vertical-stretch: 1;
+                            border-radius: 12px;
+                            border-width: 1px;
+                            border-color: Look.line;
+                            background: Look.pane;
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 10px;
+                                Text {
+                                    text: root.archive-name;
+                                    color: Look.ink;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                    accessible-role: AccessibleRole.text;
+                                    accessible-label: root.archive-name;
+                                }
+                                Text {
+                                    text: root.prompt-text;
+                                    color: Look.muted;
+                                    wrap: word-wrap;
+                                    vertical-stretch: 1;
+                                    accessible-role: AccessibleRole.text;
+                                    accessible-label: root.prompt-text;
+                                }
+                                HorizontalLayout {
+                                    alignment: end;
+                                    spacing: 8px;
+                                    Plain { text: Say.t("Cancel", "Cancelar"); clicked => { root.decide(false); } }
+                                    Plain { text: Say.t("Continue", "Continuar"); strong: true; clicked => { root.decide(true); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
