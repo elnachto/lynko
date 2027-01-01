@@ -96,17 +96,16 @@ impl GameSaveStore {
         self.games.get(game_id).cloned().unwrap_or_default()
     }
 
-    pub fn confirm(&mut self, game_id: &str, path: &str) {
+    pub fn confirm_local(&mut self, game_id: &str, path: &str) {
         let norm = norm_path(path);
         let entry = self.games.entry(game_id.to_string()).or_default();
         entry.removed.retain(|p| norm_path(p) != norm);
         if !entry.confirmed.iter().any(|p| norm_path(p) == norm) {
             entry.confirmed.push(clean_path(path));
         }
-        self.save();
     }
 
-    pub fn remove(&mut self, game_id: &str, path: &str) {
+    pub fn remove_local(&mut self, game_id: &str, path: &str) {
         let norm = norm_path(path);
         let entry = self.games.entry(game_id.to_string()).or_default();
         let was_manual = entry.manual.iter().any(|p| norm_path(p) == norm);
@@ -115,10 +114,9 @@ impl GameSaveStore {
         if !was_manual && !entry.removed.iter().any(|p| norm_path(p) == norm) {
             entry.removed.push(clean_path(path));
         }
-        self.save();
     }
 
-    pub fn add_manual(&mut self, game_id: &str, path: &str) {
+    pub fn add_manual_local(&mut self, game_id: &str, path: &str) {
         let clean = clean_path(path);
         let norm = norm_path(&clean);
         if norm.is_empty() {
@@ -129,7 +127,11 @@ impl GameSaveStore {
         if !entry.manual.iter().any(|p| norm_path(p) == norm) {
             entry.manual.push(clean);
         }
-        self.save();
+    }
+
+    pub fn save_async(&self) {
+        let snapshot = self.clone();
+        std::thread::spawn(move || snapshot.save());
     }
 }
 
@@ -485,10 +487,10 @@ pub fn discover_saves_with_roots(
             let Ok(entries) = fs::read_dir(root) else { continue };
             let game_only_root = *label == "Saved Games" || *label == "My Games";
             for entry in entries.flatten() {
-                let p = entry.path();
-                if !p.is_dir() {
+                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
                     continue;
                 }
+                let p = entry.path();
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let norm = normalize_name(&name);
                 if is_ignored_dir_name(&norm) {
@@ -508,10 +510,10 @@ pub fn discover_saves_with_roots(
                 if company_keys.iter().any(|c| key_matches_folder(&norm, c, false)) {
                     if let Ok(children) = fs::read_dir(&p) {
                         for child in children.flatten() {
-                            let cp = child.path();
-                            if !cp.is_dir() {
+                            if !child.file_type().is_ok_and(|t| t.is_dir()) {
                                 continue;
                             }
+                            let cp = child.path();
                             let cnorm = normalize_name(&child.file_name().to_string_lossy());
                             if cnorm.len() < 3 {
                                 continue;
@@ -586,6 +588,14 @@ fn refine_save_subfolder(dir: &Path) -> PathBuf {
         return ue;
     }
     dir.to_path_buf()
+}
+
+pub fn folder_modified_unix(path: &str) -> i64 {
+    fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 pub fn discover_saves(game: &GameEntry, store: &GameSaveStore) -> Vec<SaveFolder> {

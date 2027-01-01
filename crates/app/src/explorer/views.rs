@@ -1,4 +1,4 @@
-use super::{current, model, paint, virtual_place, Explorer, BY_RELEVANCE, DELETED, FOUND, GAMES, SEARCH, SPACE, STEP};
+use super::{current, model, paint, virtual_place, Explorer, BY_RELEVANCE, DELETED, FOUND, GAMES, GAME_SAVES, SEARCH, SPACE, STEP};
 use crate::blocks;
 use crate::engine::{self, Answer, Ask, Engine, Row};
 use crate::folder::{self, Entry, State};
@@ -111,6 +111,19 @@ impl Explorer {
         if path == GAMES {
             return Some(self.say("Games", "Juegos"));
         }
+        if let Some(id) = path.strip_prefix(GAME_SAVES) {
+            let name = self
+                .games
+                .borrow()
+                .iter()
+                .find(|g| g.id == id)
+                .map(|g| g.name.clone());
+            let label = self.say("Saved games", "Partidas guardadas");
+            return Some(match name {
+                Some(n) => format!("{n} - {label}"),
+                None => label,
+            });
+        }
         if path == DELETED {
             return Some(self.say("Deleted", "Borrados"));
         }
@@ -142,6 +155,9 @@ impl Explorer {
         if path == GAMES || path == DELETED || path == SPACE || path.starts_with(SEARCH) {
             return Some(String::new());
         }
+        if path.starts_with(GAME_SAVES) {
+            return Some(GAMES.to_string());
+        }
         if path.starts_with(FOUND) {
             return Some(SPACE.to_string());
         }
@@ -154,7 +170,11 @@ impl Explorer {
 
     pub(super) fn mode(&self) -> i32 {
         let location = self.location();
-        if location == DELETED {
+        if location == GAMES {
+            5
+        } else if location.starts_with(GAME_SAVES) {
+            6
+        } else if location == DELETED {
             1
         } else if location.starts_with(SEARCH) {
             4
@@ -172,10 +192,19 @@ impl Explorer {
         let mode = self.mode();
         window.set_mode(mode);
         let (sort, descending) = self.sorting();
-        let view = self.settings.borrow().view.clamp(0, 4);
-        window.set_view(if mode == 0 { view } else { 4 });
+        let (view, games_grouped) = {
+            let settings = self.settings.borrow();
+            let v = match mode {
+                0 => settings.view.clamp(0, 4),
+                5 => settings.games_view.clamp(0, 4),
+                _ => 4,
+            };
+            (v, settings.games_group_launcher)
+        };
+        window.set_view(view);
         window.set_sort(sort);
         window.set_descending(descending);
+        window.set_games_grouped(games_grouped);
         self.show_permit();
         if mode != 3 {
             window.set_blocks(model(Vec::new()));
@@ -186,11 +215,17 @@ impl Explorer {
     }
 
     pub(super) fn sorting(&self) -> (i32, bool) {
-        if self.mode() != 0 {
-            return self.other_sort.get();
+        match self.mode() {
+            0 => {
+                let settings = self.settings.borrow();
+                (settings.sort.clamp(0, 3), settings.descending)
+            }
+            5 => {
+                let settings = self.settings.borrow();
+                (settings.games_sort.clamp(0, 4), settings.games_descending)
+            }
+            _ => self.other_sort.get(),
         }
-        let settings = self.settings.borrow();
-        (settings.sort.clamp(0, 3), settings.descending)
     }
 
     pub(super) fn sort_by(&self, sort: Option<i32>, descending: Option<bool>) {
@@ -202,15 +237,24 @@ impl Explorer {
         if (sort, descending) == (old_sort, old_descending) {
             return;
         }
-        if self.mode() == 0 {
-            {
-                let mut settings = self.settings.borrow_mut();
-                settings.sort = sort;
-                settings.descending = descending;
+        match self.mode() {
+            0 => {
+                {
+                    let mut settings = self.settings.borrow_mut();
+                    settings.sort = sort.clamp(0, 3);
+                    settings.descending = descending;
+                }
+                self.save_soon();
             }
-            self.save_soon();
-        } else {
-            self.other_sort.set((sort, descending));
+            5 => {
+                {
+                    let mut settings = self.settings.borrow_mut();
+                    settings.games_sort = sort.clamp(0, 4);
+                    settings.games_descending = descending;
+                }
+                self.save_soon();
+            }
+            _ => self.other_sort.set((sort, descending)),
         }
         self.show_mode();
         self.arrange_with(false, true);
@@ -355,10 +399,6 @@ impl Explorer {
 
     pub(super) fn filtered(&self) {
         let Some(window) = self.window.upgrade() else { return };
-        if self.location() == GAMES {
-            self.show_games();
-            return;
-        }
         let text = window.get_filter().trim().to_string();
         match self.mode() {
             1 => self.load(0.0, 0.0, false),
@@ -679,6 +719,20 @@ impl Explorer {
     }
 
     pub(super) fn open_entry(&self, entry: &Entry) {
+        if self.mode() == 5 {
+            if let Some(id) = entry.path.strip_prefix(":game:") {
+                self.game_action(id, "folder");
+            }
+            return;
+        }
+        if self.mode() == 6 {
+            if let Some(dir) = entry.path.strip_prefix(":save-dir:") {
+                self.go(dir, STEP, 0.0);
+            } else if let Some(bkp) = entry.path.strip_prefix(":save-bkp:") {
+                self.go(bkp, STEP, 0.0);
+            }
+            return;
+        }
         if self.mode() == 3 && entry.folder {
             return self.go(&format!("{SPACE}:{}", entry.path), STEP, 0.0);
         }
@@ -759,7 +813,22 @@ impl Explorer {
         let size: u64 = entries.iter().map(|entry| entry.size).sum();
         let size = folder::size(size, self.spanish);
         let total = self.total.get();
-        if self.mode() > 2 && !matches!(*self.permit.borrow(), Permit::Given(_)) {
+        let mode = self.mode();
+        if mode == 5 {
+            return Some(if count == 1 {
+                self.say("1 game", "1 juego")
+            } else {
+                self.say(&format!("{count} games"), &format!("{count} juegos"))
+            });
+        }
+        if mode == 6 {
+            return Some(if count == 1 {
+                self.say("1 item", "1 elemento")
+            } else {
+                self.say(&format!("{count} items"), &format!("{count} elementos"))
+            });
+        }
+        if (mode == 3 || mode == 4) && !matches!(*self.permit.borrow(), Permit::Given(_)) {
             return Some(String::new());
         }
         if self.mode() == 4 {

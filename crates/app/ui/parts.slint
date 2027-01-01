@@ -288,15 +288,18 @@ export component Segment inherits Rectangle {
     for text[i] in root.texts: Rectangle {
         x: 4px + i * root.part;
         width: root.part;
+        clip: true;
         accessible-role: button;
         accessible-label: text;
         accessible-checked: i == root.current;
         accessible-action-default => { root.picked(i); }
         HorizontalLayout {
+            padding-left: 6px;
+            padding-right: 6px;
             alignment: center;
             spacing: 6px;
             if root.shapes.length > i: VerticalLayout { alignment: center; Glyph { side: 15px; commands: root.shapes[i]; } }
-            Text { text: text; color: Look.ink; font-size: Look.small; font-weight: 600; vertical-alignment: center; }
+            Text { text: text; color: Look.ink; font-size: Look.small; font-weight: 600; vertical-alignment: center; overflow: elide; }
         }
         TouchArea { clicked => { root.picked(i); } }
         Reach { chosen => { root.picked(i); } }

@@ -13,12 +13,12 @@ use crate::layout::{self, Group};
 use crate::names::{Name, Names};
 use crate::pictures::{self, Key, Pictures};
 use crate::quicklook::{self, PreviewContent};
-use crate::saves::{self, BackupKind, BackupOutcome, GameSaveStore, SaveConfidence, SaveFolder};
+use crate::saves::{self, BackupKind, BackupOutcome, BackupRecord, GameSaveStore, SaveConfidence, SaveFolder};
 use crate::settings::{self, Settings, WindowPos};
 use crate::system::{self, Drive, Picture, TaskbarState};
 use crate::theme::{self, Themes, Tone};
 use crate::work::{self, Change, Job, Outcome};
-use crate::{AppEntry, AppWindow, BackupItem, BatchRenameRow, BatchRenameWindow, CodeLine, CodeSpan, CompressOptionsWindow, CompressProgressWindow, DriveInfo, ExtractConflictWindow, ExtractPasswordWindow, ExtractRatioWindow, Fact, GameCard, GameSavesWindow, Item, Line, Look, Nav, Place, PreviewRow, QuickLookWindow, SaveEntry, Say, ShellEntry, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
+use crate::{AppEntry, AppWindow, BatchRenameRow, BatchRenameWindow, CodeLine, CodeSpan, CompressOptionsWindow, CompressProgressWindow, DriveInfo, ExtractConflictWindow, ExtractPasswordWindow, ExtractRatioWindow, Fact, GameMenuState, Item, Line, Look, Nav, PanelAction, Place, PreviewRow, QuickLookWindow, SaveMenuState, Say, ShellEntry, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
 use slint::platform::{Key as Pressed, WindowEvent};
 use slint::{Color, ComponentHandle, Image, Model, ModelNotify, ModelRc, ModelTracker, VecModel};
 use std::cell::{Cell, RefCell};
@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 const HOME: &str = "";
 const COMPUTER: &str = ":computer";
 const GAMES: &str = ":games";
+const GAME_SAVES: &str = ":games-saves:";
 const DELETED: &str = ":deleted";
 const SPACE: &str = ":space";
 const FOUND: &str = ":found:";
@@ -303,13 +304,18 @@ enum ExtractDialogState {
     },
 }
 
-struct GameSavesState {
-    window: GameSavesWindow,
-    game: GameEntry,
+#[derive(Default)]
+struct GameSavesPage {
+    game_id: String,
+    loading: bool,
+    turn: u64,
+    saves: Vec<(SaveFolder, i64, Option<u64>)>,
+    backups: Vec<BackupRecord>,
     mod_targets: Vec<String>,
     mod_calc_stop: Arc<AtomicBool>,
     mod_include_whole: bool,
     restore_path: Option<String>,
+    open_mod_confirm_after_load: bool,
 }
 
 struct QuickLookState {
@@ -356,14 +362,13 @@ struct Explorer {
     games_watcher: RefCell<Option<GamesWatcher>>,
     games_size_stop: RefCell<Arc<AtomicBool>>,
     games_turn: Cell<u64>,
-    game_sort: Cell<i32>,
     game_launcher: RefCell<String>,
     game_icons: RefCell<HashMap<(String, u32), Option<Image>>>,
     game_icons_pending: RefCell<HashSet<(String, u32)>>,
     save_store: RefCell<GameSaveStore>,
     game_saves: RefCell<BTreeMap<String, Vec<SaveFolder>>>,
     game_saves_turn: Cell<u64>,
-    game_saves_win: RefCell<Option<GameSavesState>>,
+    game_saves_page: RefCell<GameSavesPage>,
     quick_look_win: RefCell<Option<QuickLookState>>,
     batch_rename_win: RefCell<Option<BatchRenameState>>,
     space_opened: Cell<bool>,
@@ -1162,7 +1167,7 @@ impl Explorer {
         if path == COMPUTER {
             return self.icon("computer", pixels);
         }
-        if path == GAMES {
+        if path == GAMES || path.starts_with(GAME_SAVES) {
             return self.icon("games", pixels);
         }
         if path == DELETED {
@@ -1351,7 +1356,11 @@ impl Explorer {
     }
 
     fn icon_pixels(&self) -> u32 {
-        let view = if self.mode() == 0 { self.settings.borrow().view.clamp(0, 4) } else { 4 };
+        let view = match self.mode() {
+            0 => self.settings.borrow().view.clamp(0, 4),
+            5 => self.settings.borrow().games_view.clamp(0, 4),
+            _ => 4,
+        };
         match view {
             0 => self.slot_pixels(128.0, false),
             1 => self.slot_pixels(88.0, false),
@@ -1360,7 +1369,132 @@ impl Explorer {
         }
     }
 
+    fn game_icon_for(&self, game: &GameEntry, pixels: u32) -> Image {
+        let key = (game.id.clone(), pixels);
+        if let Some(cached) = self.game_icons.borrow().get(&key) {
+            return cached.clone().unwrap_or_else(|| self.icon("games", pixels));
+        }
+        if (game.icon_path.is_some() || game.exe_path.is_some())
+            && self.game_icons_pending.borrow_mut().insert(key)
+        {
+            let id = game.id.clone();
+            let art = game.icon_path.clone();
+            let exe = game.exe_path.clone();
+            std::thread::spawn(move || {
+                system::prepare_thread();
+                let pic = system::game_art(art.as_deref(), exe.as_deref(), pixels);
+                system::finish_thread();
+                let _ = slint::invoke_from_event_loop(move || {
+                    current(|explorer| explorer.game_icons_ready(pixels, vec![(id, pic)]));
+                });
+            });
+        }
+        self.icon("games", pixels)
+    }
+
+    fn save_confidence_label(&self, confidence: SaveConfidence) -> String {
+        match confidence {
+            SaveConfidence::Certain => self.say("Certain", "Cierta"),
+            SaveConfidence::Probable => self.say("Probable", "Probable"),
+            SaveConfidence::Confirmed => self.say("Confirmed", "Confirmada"),
+            SaveConfidence::Manual => self.say("Manual", "Manual"),
+        }
+    }
+
     fn item(&self, entry: &Entry, marked: bool) -> Item {
+        let mode = self.mode();
+        if mode == 5 {
+            let px = self.icon_pixels();
+            if let Some(id) = entry.path.strip_prefix(":game:") {
+                if let Some(game) = self.games.borrow().iter().find(|g| g.id == id).cloned() {
+                    let size_text = match game.size {
+                        Some(bytes) => folder::size(bytes, self.spanish),
+                        None if game.available => self.say("Calculating...", "Calculando..."),
+                        None => String::new(),
+                    };
+                    let played_text = game
+                        .last_played
+                        .filter(|&t| t > 0)
+                        .map(|t| folder::date(t, self.spanish))
+                        .unwrap_or_default();
+                    return Item {
+                        marked,
+                        faded: !game.available,
+                        name: game.name.as_str().into(),
+                        icon: self.game_icon_for(&game, px),
+                        modified: played_text.into(),
+                        kind: game.launcher.as_str().into(),
+                        size: size_text.into(),
+                        extra: game.install_path.as_str().into(),
+                        gone: false,
+                        hidden: !game.available,
+                        shortcut: false,
+                    };
+                }
+            }
+        }
+        if mode == 6 {
+            let px = self.icon_pixels();
+            let page = self.game_saves_page.borrow();
+            if let Some(path) = entry.path.strip_prefix(":save-dir:") {
+                if let Some((sf, mtime, sz)) = page.saves.iter().find(|(s, ..)| s.path == path) {
+                    let conf = self.save_confidence_label(sf.confidence);
+                    let detail = if sf.method.is_empty() {
+                        conf
+                    } else {
+                        format!("{conf} · {}", sf.method)
+                    };
+                    let size_text = sz.map(|b| folder::size(b, self.spanish)).unwrap_or_default();
+                    let date_text = if *mtime > 0 {
+                        folder::date(*mtime, self.spanish)
+                    } else {
+                        String::new()
+                    };
+                    return Item {
+                        marked,
+                        faded: false,
+                        name: entry.name.as_str().into(),
+                        icon: self.icon("folder", px),
+                        modified: date_text.into(),
+                        kind: detail.into(),
+                        size: size_text.into(),
+                        extra: sf.path.as_str().into(),
+                        gone: false,
+                        hidden: false,
+                        shortcut: false,
+                    };
+                }
+            }
+            if let Some(path) = entry.path.strip_prefix(":save-bkp:") {
+                if let Some(rec) = page.backups.iter().find(|b| b.dir.to_string_lossy() == path) {
+                    let kind_label = match rec.manifest.kind {
+                        BackupKind::Saves => self.say("Saves", "Partidas"),
+                        BackupKind::Mods => self.say("Mods", "Mods"),
+                    };
+                    let files = if rec.manifest.total_files == 1 {
+                        self.say("1 file", "1 archivo")
+                    } else {
+                        self.say(
+                            &format!("{} files", rec.manifest.total_files),
+                            &format!("{} archivos", rec.manifest.total_files),
+                        )
+                    };
+                    return Item {
+                        marked,
+                        faded: false,
+                        name: entry.name.as_str().into(),
+                        icon: self.icon("archive", px),
+                        modified: saves::format_backup_date(rec.manifest.created_unix).into(),
+                        kind: format!("{kind_label} · {files}").into(),
+                        size: folder::size(rec.manifest.total_bytes, self.spanish).into(),
+                        extra: path.into(),
+                        gone: false,
+                        hidden: false,
+                        shortcut: false,
+                    };
+                }
+            }
+        }
         let extensions = self.settings.borrow().file_extensions;
         Item {
             marked,
@@ -1368,7 +1502,7 @@ impl Explorer {
             name: folder::shown_name(&entry.name, entry.folder, extensions).into(),
             icon: self.file_icon(entry, self.icon_pixels()),
             modified: folder::date(entry.modified, self.spanish).into(),
-            kind: match self.mode() {
+            kind: match mode {
                 0 | 3 => self.kind(entry),
                 _ => folder::outer(&entry.path).unwrap_or_default(),
             }
@@ -1381,6 +1515,7 @@ impl Explorer {
             } else {
                 folder::size(entry.size, self.spanish).into()
             },
+            extra: Default::default(),
         }
     }
 
@@ -2927,7 +3062,8 @@ impl Explorer {
     }
 
     fn menu_targets(&self) -> Option<(Vec<String>, String)> {
-        if self.mode() == 1 {
+        let mode = self.mode();
+        if mode == 1 || mode == 5 || mode == 6 {
             return None;
         }
         let paths: Vec<String> = self
@@ -3115,7 +3251,8 @@ impl Explorer {
     }
 
     fn start_preload(&self, gen: u64) {
-        if gen != self.preload_gen.get() || self.mode() == 1 || system::is_elevated() {
+        let mode = self.mode();
+        if gen != self.preload_gen.get() || mode == 1 || mode == 5 || mode == 6 || system::is_elevated() {
             return;
         }
         if self.window.upgrade().is_none_or(|window| window.get_menu() != 0)
@@ -3191,6 +3328,66 @@ impl Explorer {
         self.shell_showing_placeholders.set(false);
         self.shell_more_loading.set(false);
         let Some(window) = self.window.upgrade() else { return };
+        if self.mode() == 5 {
+            if let Some(entry) = self.selected() {
+                if let Some(id) = entry.path.strip_prefix(":game:") {
+                    if let Some(game) = self.games.borrow().iter().find(|g| g.id == id).cloned() {
+                        let has_saves = self
+                            .game_saves
+                            .borrow()
+                            .get(&game.id)
+                            .is_some_and(|list| !list.is_empty());
+                        window.set_menu_game_state(GameMenuState {
+                            id: game.id.as_str().into(),
+                            available: game.available,
+                            can_play: game.launch_target.is_some(),
+                            has_mods: game.mods_path.is_some(),
+                            has_saves,
+                            minecraft: game.minecraft,
+                            has_worlds: game.worlds_path.is_some(),
+                            has_resource_packs: game.resource_packs_path.is_some(),
+                            has_shaders: game.shader_packs_path.is_some(),
+                        });
+                        window.invoke_show_custom_menu(6, x, y, by_key);
+                    }
+                }
+            }
+            return;
+        }
+        if self.mode() == 6 {
+            if let Some(entry) = self.selected() {
+                let page = self.game_saves_page.borrow();
+                if let Some(path) = entry.path.strip_prefix(":save-dir:") {
+                    let probable = page
+                        .saves
+                        .iter()
+                        .find(|(s, ..)| s.path == path)
+                        .is_some_and(|(s, ..)| s.confidence == SaveConfidence::Probable);
+                    window.set_menu_save_state(SaveMenuState {
+                        kind: 1,
+                        path: path.into(),
+                        date: Default::default(),
+                        probable,
+                    });
+                    window.invoke_show_custom_menu(7, x, y, by_key);
+                } else if let Some(path) = entry.path.strip_prefix(":save-bkp:") {
+                    let date = page
+                        .backups
+                        .iter()
+                        .find(|b| b.dir.to_string_lossy() == path)
+                        .map(|b| saves::format_backup_date(b.manifest.created_unix))
+                        .unwrap_or_default();
+                    window.set_menu_save_state(SaveMenuState {
+                        kind: 2,
+                        path: path.into(),
+                        date: date.into(),
+                        probable: false,
+                    });
+                    window.invoke_show_custom_menu(7, x, y, by_key);
+                }
+            }
+            return;
+        }
         window.set_shell_items(model(Vec::new()));
         window.set_more_items(model(Vec::new()));
         window.set_more_loading(false);
@@ -4094,13 +4291,18 @@ impl Explorer {
         let previous = self.games.borrow().clone();
         std::thread::spawn(move || {
             let found = games::discover(&previous);
+            let watcher = GamesWatcher::start(&found.watch_dirs, || {
+                let _ = slint::invoke_from_event_loop(|| {
+                    current(|explorer| explorer.refresh_games());
+                });
+            });
             let _ = slint::invoke_from_event_loop(move || {
-                current(|explorer| explorer.games_ready(turn, found));
+                current(|explorer| explorer.games_ready(turn, found, watcher));
             });
         });
     }
 
-    fn games_ready(&self, turn: u64, found: games::DiscoveryResult) {
+    fn games_ready(&self, turn: u64, found: games::DiscoveryResult, watcher: GamesWatcher) {
         if turn != self.games_turn.get() {
             return;
         }
@@ -4112,17 +4314,12 @@ impl Explorer {
             let snapshot = GameCache { games: found.games };
             std::thread::spawn(move || snapshot.save());
         }
-        let watcher = GamesWatcher::start(&found.watch_dirs, || {
-            let _ = slint::invoke_from_event_loop(|| {
-                current(|explorer| explorer.refresh_games());
-            });
-        });
         *self.games_watcher.borrow_mut() = Some(watcher);
         if was_empty != now_empty || changed {
             self.show_frame();
         }
-        if self.location() == GAMES {
-            self.show_games();
+        if self.mode() == 5 {
+            self.load_games_view(false);
         }
         self.start_game_sizes(turn);
         self.refresh_game_saves();
@@ -4146,11 +4343,8 @@ impl Explorer {
             return;
         }
         *self.game_saves.borrow_mut() = found;
-        if self.location() == GAMES {
-            self.show_games();
-        }
-        if self.game_saves_win.borrow().is_some() {
-            self.refresh_game_saves_window();
+        if self.mode() == 5 {
+            self.show_facts();
         }
     }
 
@@ -4197,8 +4391,27 @@ impl Explorer {
             }
         }
         if updated {
-            if self.location() == GAMES {
-                self.show_games();
+            if self.mode() == 5 {
+                let target_path = format!(":game:{id}");
+                let mut changed_idx = None;
+                {
+                    let mut entries = self.items.entries.borrow_mut();
+                    if let Some((idx, entry)) = entries.iter_mut().enumerate().find(|(_, e)| e.path == target_path) {
+                        entry.size = bytes;
+                        changed_idx = Some(idx);
+                    }
+                }
+                if self.sorting().0 == 2 {
+                    self.arrange(false);
+                } else if let Some(idx) = changed_idx {
+                    let row = self.items.order.borrow().iter().position(|&i| i == idx);
+                    if let Some(r) = row {
+                        self.items.notify.row_changed(r);
+                        if self.cursor() == Some(r) {
+                            self.show_facts();
+                        }
+                    }
+                }
             }
             let snapshot = GameCache {
                 games: self.games.borrow().clone(),
@@ -4209,6 +4422,7 @@ impl Explorer {
 
     fn stop_games_work(&self) {
         self.games_size_stop.borrow().store(true, Ordering::Relaxed);
+        self.game_saves_page.borrow().mod_calc_stop.store(true, Ordering::Relaxed);
         self.games_watcher.borrow_mut().take();
     }
 
@@ -4222,14 +4436,6 @@ impl Explorer {
         list
     }
 
-    fn set_game_sort(&self, sort: i32) {
-        let next = sort.clamp(0, 2);
-        if self.game_sort.get() != next {
-            self.game_sort.set(next);
-            self.show_games();
-        }
-    }
-
     fn set_game_launcher(&self, index: i32) {
         let list = self.game_launcher_list();
         let chosen = if index <= 0 {
@@ -4239,133 +4445,230 @@ impl Explorer {
         };
         if *self.game_launcher.borrow() != chosen {
             *self.game_launcher.borrow_mut() = chosen;
-            self.show_games();
+            if let Some(window) = self.window.upgrade() {
+                window.set_game_launcher(index.max(0));
+            }
+            if self.mode() == 5 {
+                self.arrange_with(false, true);
+            }
         }
     }
 
-    fn show_games(&self) {
+    fn set_games_grouped(&self, on: bool) {
+        if self.settings.borrow().games_group_launcher == on {
+            return;
+        }
+        self.settings.borrow_mut().games_group_launcher = on;
+        self.save_soon();
+        if let Some(window) = self.window.upgrade() {
+            window.set_games_grouped(on);
+        }
+        if self.mode() == 5 {
+            self.arrange_with(false, true);
+        }
+    }
+
+    fn load_games_view(&self, fresh: bool) {
         let Some(window) = self.window.upgrade() else { return };
         let launchers = self.game_launcher_list();
         let active_launcher = self.game_launcher.borrow().clone();
         let launcher_idx = if active_launcher.is_empty() {
             0
         } else {
-            launchers
-                .iter()
-                .position(|l| l == &active_launcher)
-                .unwrap_or(0)
+            launchers.iter().position(|l| l == &active_launcher).unwrap_or(0)
         };
         if launcher_idx == 0 && !active_launcher.is_empty() {
             self.game_launcher.borrow_mut().clear();
         }
-        let filter = window.get_filter().to_string();
-        let sort = self.game_sort.get();
-        let filtered = filter_and_sort_games(
-            &self.games.borrow(),
-            if launcher_idx == 0 { "" } else { &launchers[launcher_idx] },
-            &filter,
-            sort,
-        );
-        let icon_px = self.slot_pixels(64.0, true);
-        let mut missing: Vec<(String, Option<String>, Option<String>)> = Vec::new();
-        let mut cards = Vec::with_capacity(filtered.len());
-        {
-            let icons = self.game_icons.borrow();
-            let mut pending = self.game_icons_pending.borrow_mut();
-            for g in &filtered {
-                let key = (g.id.clone(), icon_px);
-                let (has_icon, icon) = match icons.get(&key) {
-                    Some(Some(img)) => (true, img.clone()),
-                    Some(None) => (false, Image::default()),
-                    None => {
-                        if (g.icon_path.is_some() || g.exe_path.is_some()) && pending.insert(key) {
-                            missing.push((g.id.clone(), g.icon_path.clone(), g.exe_path.clone()));
-                        }
-                        (false, Image::default())
-                    }
-                };
-                let detail = if !g.available {
-                    self.say("Drive disconnected", "Disco desconectado")
-                } else {
-                    match (&g.mc_version, &g.mc_loader) {
-                        (Some(v), Some(l)) => format!("{v} · {l}"),
-                        (Some(v), None) => v.clone(),
-                        (None, Some(l)) => l.clone(),
-                        (None, None) => String::new(),
-                    }
-                };
-                let size_text = match g.size {
-                    Some(bytes) => folder::size(bytes, self.spanish),
-                    None if g.available => self.say("Calculating...", "Calculando..."),
-                    None => String::new(),
-                };
-                cards.push(GameCard {
-                    id: g.id.as_str().into(),
-                    name: g.name.as_str().into(),
-                    launcher: g.launcher.as_str().into(),
-                    detail: detail.into(),
-                    size: size_text.into(),
-                    icon,
-                    has_icon,
-                    available: g.available,
-                    can_play: g.launch_target.is_some(),
-                    has_mods: g.mods_path.is_some(),
-                    has_saves: self
-                        .game_saves
-                        .borrow()
-                        .get(&g.id)
-                        .is_some_and(|list| !list.is_empty()),
-                    minecraft: g.minecraft,
-                    has_worlds: g.worlds_path.is_some(),
-                    has_resource_packs: g.resource_packs_path.is_some(),
-                    has_shaders: g.shader_packs_path.is_some(),
-                });
-            }
-        }
-        let count = cards.len();
         window.set_game_launchers(model(launchers.into_iter().map(Into::into).collect()));
         window.set_game_launcher(launcher_idx as i32);
-        window.set_game_sort(sort);
-        window.set_game_cards(model(cards));
-        let status = if count == 1 {
-            self.say("1 game", "1 juego")
-        } else {
-            self.say(&format!("{count} games"), &format!("{count} juegos"))
-        };
-        window.set_status(status.into());
-        if !missing.is_empty() {
-            std::thread::spawn(move || {
-                system::prepare_thread();
-                let mut loaded = Vec::with_capacity(missing.len());
-                for (id, art, exe) in missing {
-                    let pic = system::game_art(art.as_deref(), exe.as_deref(), icon_px);
-                    loaded.push((id, pic));
+        let entries: Vec<Entry> = self
+            .games
+            .borrow()
+            .iter()
+            .map(|g| Entry {
+                state: State::Here,
+                name: g.name.clone(),
+                path: format!(":game:{}", g.id),
+                folder: true,
+                hidden: false,
+                online: false,
+                size: g.size.unwrap_or(0),
+                modified: g.last_played.unwrap_or(0),
+            })
+            .collect();
+        *self.items.entries.borrow_mut() = entries;
+        self.arrange(fresh);
+        let wanted = self.wanted.take();
+        if !wanted.is_empty() {
+            self.mark_paths(&wanted);
+        }
+    }
+
+    fn arrange_games(&self, filter: &str) -> (Vec<usize>, Vec<Group>) {
+        let active_launcher = self.game_launcher.borrow().clone();
+        let (sort, descending) = self.sorting();
+        let grouped = self.settings.borrow().games_group_launcher || sort == 1;
+        let games = self.games.borrow();
+        let entries = self.items.entries.borrow();
+        let by_id: HashMap<&str, &GameEntry> = games.iter().map(|g| (g.id.as_str(), g)).collect();
+        let words: Vec<String> = filter
+            .trim()
+            .to_lowercase()
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        let mut indices: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| {
+                let id = entry.path.strip_prefix(":game:")?;
+                let g = by_id.get(id)?;
+                if !active_launcher.is_empty() && g.launcher != active_launcher {
+                    return None;
                 }
-                system::finish_thread();
-                let _ = slint::invoke_from_event_loop(move || {
-                    current(|explorer| explorer.game_icons_ready(icon_px, loaded));
-                });
+                if !words.is_empty() {
+                    let hay = format!(
+                        "{} {} {} {} {}",
+                        g.name,
+                        g.launcher,
+                        g.install_path,
+                        g.mc_version.as_deref().unwrap_or(""),
+                        g.mc_loader.as_deref().unwrap_or("")
+                    )
+                    .to_lowercase();
+                    if !words.iter().all(|w| hay.contains(w.as_str())) {
+                        return None;
+                    }
+                }
+                Some(idx)
+            })
+            .collect();
+
+        let cmp_game = |a: &GameEntry, b: &GameEntry| -> std::cmp::Ordering {
+            let ord = match sort {
+                0 => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                1 => a
+                    .launcher
+                    .to_lowercase()
+                    .cmp(&b.launcher.to_lowercase())
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                2 => a
+                    .size
+                    .unwrap_or(0)
+                    .cmp(&b.size.unwrap_or(0))
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                3 => a
+                    .last_played
+                    .unwrap_or(0)
+                    .cmp(&b.last_played.unwrap_or(0))
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                4 => a
+                    .install_path
+                    .to_lowercase()
+                    .cmp(&b.install_path.to_lowercase())
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            };
+            if descending { ord.reverse() } else { ord }
+        };
+
+        let game_of = |idx: usize| -> Option<&GameEntry> {
+            entries
+                .get(idx)
+                .and_then(|e| e.path.strip_prefix(":game:"))
+                .and_then(|id| by_id.get(id).copied())
+        };
+
+        if grouped && !indices.is_empty() {
+            indices.sort_by(|&ia, &ib| match (game_of(ia), game_of(ib)) {
+                (Some(a), Some(b)) => {
+                    let l_ord = a.launcher.to_lowercase().cmp(&b.launcher.to_lowercase());
+                    let l_ord = if sort == 1 && descending { l_ord.reverse() } else { l_ord };
+                    l_ord.then_with(|| cmp_game(a, b))
+                }
+                _ => std::cmp::Ordering::Equal,
             });
+            let mut groups = Vec::new();
+            let mut start = 0usize;
+            while start < indices.len() {
+                let title = game_of(indices[start])
+                    .map(|g| g.launcher.clone())
+                    .unwrap_or_default();
+                let mut end = start + 1;
+                while end < indices.len()
+                    && game_of(indices[end]).is_some_and(|g| g.launcher == title)
+                {
+                    end += 1;
+                }
+                groups.push(Group {
+                    title,
+                    start,
+                    count: end - start,
+                });
+                start = end;
+            }
+            if groups.len() == 1 {
+                groups[0].title.clear();
+            }
+            (indices, groups)
+        } else {
+            indices.sort_by(|&ia, &ib| match (game_of(ia), game_of(ib)) {
+                (Some(a), Some(b)) => cmp_game(a, b),
+                _ => std::cmp::Ordering::Equal,
+            });
+            let count = indices.len();
+            (
+                indices,
+                vec![Group {
+                    title: String::new(),
+                    start: 0,
+                    count,
+                }],
+            )
         }
     }
 
     fn game_icons_ready(&self, px: u32, loaded: Vec<(String, Option<Picture>)>) {
-        let mut any = false;
+        let mut changed_ids: HashSet<String> = HashSet::new();
         {
             let mut icons = self.game_icons.borrow_mut();
             let mut pending = self.game_icons_pending.borrow_mut();
             for (id, pic) in loaded {
-                let key = (id, px);
+                let key = (id.clone(), px);
                 pending.remove(&key);
                 let img = pic.map(to_image);
                 if img.is_some() {
-                    any = true;
+                    changed_ids.insert(id);
                 }
                 icons.insert(key, img);
             }
         }
-        if any && self.location() == GAMES {
-            self.show_games();
+        if changed_ids.is_empty() || self.mode() != 5 {
+            return;
+        }
+        let rows: Vec<usize> = {
+            let order = self.items.order.borrow();
+            let entries = self.items.entries.borrow();
+            (0..order.len())
+                .filter(|&row| {
+                    entries
+                        .get(order[row])
+                        .and_then(|e| e.path.strip_prefix(":game:"))
+                        .is_some_and(|id| changed_ids.contains(id))
+                })
+                .collect()
+        };
+        let selected = self.cursor();
+        let mut refresh_facts = false;
+        for row in rows {
+            self.items.notify.row_changed(row);
+            if selected == Some(row) {
+                refresh_facts = true;
+            }
+        }
+        if refresh_facts || px == self.fact_icon_pixels() {
+            self.show_facts();
         }
     }
 
@@ -4405,8 +4708,11 @@ impl Explorer {
             }
             "play" => {
                 if game.available {
-                    if let Some(launch) = &game.launch_target {
-                        system::launch_target(launch, &game.launch_args);
+                    if let Some(launch) = game.launch_target.clone() {
+                        let args = game.launch_args.clone();
+                        std::thread::spawn(move || {
+                            system::launch_target(&launch, &args);
+                        });
                     }
                 }
             }
@@ -4423,7 +4729,7 @@ impl Explorer {
             }
             "saves" => {
                 if game.available {
-                    self.open_game_saves(game, false);
+                    self.open_game_saves_page(&game.id, false);
                 }
             }
             "backup-saves" => {
@@ -4435,7 +4741,7 @@ impl Explorer {
                         .map(|list| list.iter().map(|s| s.path.clone()).collect())
                         .unwrap_or_default();
                     if folders.is_empty() {
-                        self.open_game_saves(game, false);
+                        self.open_game_saves_page(&game.id, false);
                     } else {
                         self.start_backup_job(game, BackupKind::Saves, folders);
                     }
@@ -4443,7 +4749,7 @@ impl Explorer {
             }
             "backup-mods" => {
                 if game.available {
-                    self.open_game_saves(game, true);
+                    self.open_game_saves_page(&game.id, true);
                 }
             }
             _ => {}
@@ -4476,255 +4782,343 @@ impl Explorer {
         let marked = self.items.marked_entries();
         let location = self.location();
         if let Some(game) = self.game_for_selection(&marked, &location) {
-            self.open_game_saves(game, true);
+            self.open_game_saves_page(&game.id, true);
         }
     }
 
-    fn open_game_saves(&self, game: GameEntry, start_mod_confirm: bool) {
-        self.close_game_saves();
-        let Some(main) = self.window.upgrade() else { return };
-        let Ok(dialog) = GameSavesWindow::new() else { return };
-        sync_child_look(&main, &dialog.global::<Look>(), &dialog.global::<Say>());
-        let mod_targets = saves::detect_mod_backup_targets(&game);
-        dialog.set_game_name(game.name.as_str().into());
-        dialog.set_mod_has_detected(!mod_targets.is_empty());
-        dialog.set_mod_include_whole(false);
-        dialog.set_mod_confirm_open(false);
-        dialog.set_mod_calculating(false);
-        dialog.set_restore_confirm_path(Default::default());
-        dialog.set_restore_confirm_label(Default::default());
-        dialog.on_open_folder(|path| {
-            current(|explorer| {
-                explorer.go(&path, STEP, 0.0);
-                if let Some(w) = explorer.window.upgrade() {
-                    let hwnd = window_hwnd(w.window());
-                    if hwnd != 0 {
-                        system::bring_to_front(hwnd);
-                    }
-                }
+    fn open_game_saves_page(&self, game_id: &str, open_mod_confirm: bool) {
+        let dest = format!("{GAME_SAVES}{game_id}");
+        {
+            let mut page = self.game_saves_page.borrow_mut();
+            page.open_mod_confirm_after_load = open_mod_confirm;
+        }
+        if self.location() == dest {
+            if open_mod_confirm {
+                self.saves_prepare_mod();
+            } else {
+                self.load_game_saves_view(game_id, false);
+            }
+        } else {
+            self.go(&dest, STEP, 0.0);
+        }
+    }
+
+    fn load_game_saves_view(&self, game_id: &str, fresh: bool) {
+        let Some(window) = self.window.upgrade() else { return };
+        let Some(game) = self.games.borrow().iter().find(|g| g.id == game_id).cloned() else {
+            self.items.entries.borrow_mut().clear();
+            self.arrange(true);
+            window.set_message(self.say("Game not found", "No se encontró el juego").into());
+            return;
+        };
+        let (turn, cached_saves) = {
+            let mut page = self.game_saves_page.borrow_mut();
+            page.mod_calc_stop.store(true, Ordering::Relaxed);
+            page.game_id = game_id.to_string();
+            page.loading = true;
+            page.turn = page.turn.wrapping_add(1).max(1);
+            page.mod_include_whole = false;
+            page.restore_path = None;
+            let cached = self.game_saves.borrow().get(game_id).cloned().unwrap_or_default();
+            if fresh {
+                page.saves = cached.iter().cloned().map(|s| (s, 0, None)).collect();
+                page.backups.clear();
+                page.mod_targets.clear();
+            }
+            (page.turn, cached)
+        };
+        window.set_saves_can_backup(!cached_saves.is_empty());
+        window.set_saves_mod_confirm(false);
+        window.set_saves_mod_calculating(false);
+        window.set_saves_mod_whole(false);
+        window.set_saves_restore_path(Default::default());
+        window.set_saves_restore_text(Default::default());
+        self.rebuild_game_saves_entries(fresh);
+        if cached_saves.is_empty() && self.game_saves_page.borrow().backups.is_empty() {
+            window.set_message(
+                self.say(
+                    "Searching save folders and backups...",
+                    "Buscando partidas y respaldos...",
+                )
+                .into(),
+            );
+        }
+        let store = self.save_store.borrow().clone();
+        let game_id_owned = game.id.clone();
+        std::thread::spawn(move || {
+            let found_saves = saves::discover_saves(&game, &store);
+            let mut detailed_saves: Vec<(SaveFolder, i64, Option<u64>)> = Vec::with_capacity(found_saves.len());
+            let stop = AtomicBool::new(false);
+            for sf in found_saves {
+                let mtime = saves::folder_modified_unix(&sf.path);
+                let sz = games::measure_folder_size(std::path::Path::new(&sf.path), &stop);
+                detailed_saves.push((sf, mtime, sz));
+            }
+            let backups = saves::list_backups(&game_id_owned, None);
+            let mod_targets = saves::detect_mod_backup_targets(&game);
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| {
+                    explorer.game_saves_page_ready(turn, &game_id_owned, detailed_saves, backups, mod_targets);
+                });
             });
         });
-        dialog.on_confirm_save(|path| { current(|explorer| explorer.game_saves_confirm(&path)); });
-        dialog.on_remove_save(|path| { current(|explorer| explorer.game_saves_remove(&path)); });
-        dialog.on_add_save_folder(|| { current(|explorer| explorer.game_saves_add()); });
-        dialog.on_backup_saves(|| { current(|explorer| explorer.game_saves_backup_saves()); });
-        dialog.on_prepare_mod_backup(|| { current(|explorer| explorer.game_saves_prepare_mod()); });
-        dialog.on_toggle_mod_whole(|whole| { current(|explorer| explorer.game_saves_toggle_mod_whole(whole)); });
-        dialog.on_start_mod_backup(|| { current(|explorer| explorer.game_saves_start_mod()); });
-        dialog.on_cancel_mod_backup(|| { current(|explorer| explorer.game_saves_cancel_mod()); });
-        dialog.on_ask_restore(|path, date| { current(|explorer| explorer.game_saves_ask_restore(&path, &date)); });
-        dialog.on_confirm_restore(|| { current(|explorer| explorer.game_saves_confirm_restore()); });
-        dialog.on_cancel_restore(|| { current(|explorer| explorer.game_saves_cancel_restore()); });
-        dialog.on_dismiss(|| { current(|explorer| explorer.close_game_saves()); });
-        dialog.window().on_close_requested(|| {
-            current(|explorer| explorer.close_game_saves());
-            slint::CloseRequestResponse::HideWindow
-        });
-        if dialog.show().is_err() {
-            return;
-        }
-        let child_hwnd = window_hwnd(dialog.window());
-        system::set_window_owner(child_hwnd, self.owner());
-        self.place_child_window(child_hwnd, "game_saves", 0);
-        system::bring_to_front(child_hwnd);
-        *self.game_saves_win.borrow_mut() = Some(GameSavesState {
-            window: dialog,
-            game,
-            mod_targets,
-            mod_calc_stop: Arc::new(AtomicBool::new(false)),
-            mod_include_whole: false,
-            restore_path: None,
-        });
-        self.refresh_game_saves_window();
-        if start_mod_confirm {
-            self.game_saves_prepare_mod();
-        }
     }
 
-    fn refresh_game_saves_window(&self) {
-        let Some(state) = self.game_saves_win.borrow().as_ref().map(|s| {
-            (s.window.as_weak(), s.game.clone(), s.mod_targets.clone())
-        }) else {
-            return;
-        };
-        let Some(dialog) = state.0.upgrade() else { return };
-        let game = state.1;
-        let mod_targets = state.2;
-        let list = self
-            .game_saves
-            .borrow()
-            .get(&game.id)
-            .cloned()
-            .unwrap_or_else(|| saves::discover_saves(&game, &self.save_store.borrow()));
-        let entries: Vec<SaveEntry> = list
-            .iter()
-            .map(|s| {
-                let conf = match s.confidence {
-                    SaveConfidence::Certain => self.say("Certain", "Cierta"),
-                    SaveConfidence::Probable => self.say("Probable", "Probable"),
-                    SaveConfidence::Confirmed => self.say("Confirmed", "Confirmada"),
-                    SaveConfidence::Manual => self.say("Manual", "Manual"),
-                };
-                SaveEntry {
-                    path: s.path.as_str().into(),
-                    confidence: conf.into(),
-                    method: s.method.as_str().into(),
-                    probable: s.confidence == SaveConfidence::Probable,
-                }
-            })
-            .collect();
-        dialog.set_save_folders(model(entries));
-
-        let mod_summary = if mod_targets.is_empty() {
-            self.say(
-                "No mod or loader folders detected in this game yet.",
-                "No se detectaron carpetas de mods ni cargadores en este juego.",
-            )
+    fn game_saves_page_ready(
+        &self,
+        turn: u64,
+        game_id: &str,
+        saves_list: Vec<(SaveFolder, i64, Option<u64>)>,
+        backups: Vec<BackupRecord>,
+        mod_targets: Vec<String>,
+    ) {
+        let plain: Vec<SaveFolder> = saves_list.iter().map(|(s, ..)| s.clone()).collect();
+        if plain.is_empty() {
+            self.game_saves.borrow_mut().remove(game_id);
         } else {
-            let names: Vec<String> = mod_targets
-                .iter()
-                .map(|p| {
-                    p.strip_prefix(&game.install_path)
-                        .map(|r| r.trim_start_matches(['\\', '/']).to_string())
-                        .filter(|r| !r.is_empty())
-                        .unwrap_or_else(|| p.clone())
-                })
-                .collect();
-            self.say(
-                &format!("Mod folders: {}", names.join(", ")),
-                &format!("Carpetas de mods: {}", names.join(", ")),
-            )
-        };
-        dialog.set_mod_summary(mod_summary.into());
-
-        let records = saves::list_backups(&game.id, None);
-        let items: Vec<BackupItem> = records
-            .into_iter()
-            .map(|rec| {
-                let kind = match rec.manifest.kind {
-                    BackupKind::Saves => self.say("Saves", "Partidas"),
-                    BackupKind::Mods => self.say("Mods", "Mods"),
-                };
-                let files = if rec.manifest.total_files == 1 {
-                    self.say("1 file", "1 archivo")
-                } else {
-                    self.say(
-                        &format!("{} files", rec.manifest.total_files),
-                        &format!("{} archivos", rec.manifest.total_files),
-                    )
-                };
-                BackupItem {
-                    path: rec.dir.to_string_lossy().into_owned().into(),
-                    kind: kind.into(),
-                    date: saves::format_backup_date(rec.manifest.created_unix).into(),
-                    size: folder::size(rec.manifest.total_bytes, self.spanish).into(),
-                    files: files.into(),
-                }
-            })
-            .collect();
-        dialog.set_backups(model(items));
-    }
-
-    fn game_saves_confirm(&self, path: &str) {
-        let game_id = match self.game_saves_win.borrow().as_ref() {
-            Some(state) => state.game.id.clone(),
-            None => return,
-        };
-        self.save_store.borrow_mut().confirm(&game_id, path);
-        self.refresh_single_game_saves(&game_id);
-    }
-
-    fn game_saves_remove(&self, path: &str) {
-        let game_id = match self.game_saves_win.borrow().as_ref() {
-            Some(state) => state.game.id.clone(),
-            None => return,
-        };
-        self.save_store.borrow_mut().remove(&game_id, path);
-        self.refresh_single_game_saves(&game_id);
-    }
-
-    fn game_saves_add(&self) {
-        let (game_id, initial, owner) = match self.game_saves_win.borrow().as_ref() {
-            Some(state) => {
-                let hwnd = window_hwnd(state.window.window());
-                (
-                    state.game.id.clone(),
-                    state.game.install_path.clone(),
-                    if hwnd != 0 { hwnd } else { self.owner() },
-                )
+            self.game_saves.borrow_mut().insert(game_id.to_string(), plain);
+        }
+        let open_mod = {
+            let mut page = self.game_saves_page.borrow_mut();
+            if page.turn != turn || page.game_id != game_id {
+                return;
             }
-            None => return,
+            page.loading = false;
+            page.saves = saves_list;
+            page.backups = backups;
+            page.mod_targets = mod_targets;
+            let flag = page.open_mod_confirm_after_load;
+            page.open_mod_confirm_after_load = false;
+            flag
         };
-        system::pick_folder(&initial, owner, move |picked| {
+        if let Some(window) = self.window.upgrade() {
+            let page = self.game_saves_page.borrow();
+            window.set_saves_can_backup(!page.saves.is_empty());
+            window.set_saves_mod_has_detected(!page.mod_targets.is_empty());
+        }
+        if self.mode() == 6 {
+            self.rebuild_game_saves_entries(false);
+            if open_mod {
+                self.saves_prepare_mod();
+            }
+        }
+    }
+
+    fn rebuild_game_saves_entries(&self, fresh: bool) {
+        let mut entries = Vec::new();
+        {
+            let page = self.game_saves_page.borrow();
+            for (sf, mtime, sz) in &page.saves {
+                entries.push(Entry {
+                    state: State::Here,
+                    name: folder::last_name(&sf.path),
+                    path: format!(":save-dir:{}", sf.path),
+                    folder: true,
+                    hidden: false,
+                    online: false,
+                    size: sz.unwrap_or(0),
+                    modified: *mtime,
+                });
+            }
+            for rec in &page.backups {
+                let kind = match rec.manifest.kind {
+                    BackupKind::Saves => self.say("Saves backup", "Respaldo de partidas"),
+                    BackupKind::Mods => self.say("Mods backup", "Respaldo de mods"),
+                };
+                let date = saves::format_backup_date(rec.manifest.created_unix);
+                entries.push(Entry {
+                    state: State::Here,
+                    name: format!("{kind} - {date}"),
+                    path: format!(":save-bkp:{}", rec.dir.to_string_lossy()),
+                    folder: true,
+                    hidden: false,
+                    online: false,
+                    size: rec.manifest.total_bytes,
+                    modified: rec.manifest.created_unix,
+                });
+            }
+        }
+        *self.items.entries.borrow_mut() = entries;
+        self.arrange(fresh);
+        if let Some(window) = self.window.upgrade() {
+            if self.items.order.borrow().is_empty() && !self.game_saves_page.borrow().loading {
+                window.set_message(
+                    self.say(
+                        "No save folders or backups found yet. Use \"Add folder...\" to set one by hand.",
+                        "No se encontraron carpetas de partidas ni respaldos. Usa \"Añadir carpeta...\" para elegir una.",
+                    )
+                    .into(),
+                );
+            }
+        }
+    }
+
+    fn arrange_game_saves(&self, filter: &str) -> (Vec<usize>, Vec<Group>) {
+        let words: Vec<String> = filter
+            .trim()
+            .to_lowercase()
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        let entries = self.items.entries.borrow();
+        let mut save_indices = Vec::new();
+        let mut backup_indices = Vec::new();
+        for (idx, entry) in entries.iter().enumerate() {
+            if !words.is_empty() {
+                let hay = format!("{} {}", entry.name, entry.path).to_lowercase();
+                if !words.iter().all(|w| hay.contains(w.as_str())) {
+                    continue;
+                }
+            }
+            if entry.path.starts_with(":save-dir:") {
+                save_indices.push(idx);
+            } else {
+                backup_indices.push(idx);
+            }
+        }
+        let mut order = Vec::with_capacity(save_indices.len() + backup_indices.len());
+        let mut groups = Vec::new();
+        if !save_indices.is_empty() {
+            let start = order.len();
+            let count = save_indices.len();
+            order.extend(save_indices);
+            groups.push(Group {
+                title: self.say("Save folders", "Carpetas de partidas"),
+                start,
+                count,
+            });
+        }
+        if !backup_indices.is_empty() {
+            let start = order.len();
+            let count = backup_indices.len();
+            order.extend(backup_indices);
+            groups.push(Group {
+                title: self.say("Backups", "Respaldos"),
+                start,
+                count,
+            });
+        }
+        if groups.is_empty() {
+            groups.push(Group {
+                title: String::new(),
+                start: 0,
+                count: 0,
+            });
+        }
+        (order, groups)
+    }
+
+    fn active_saves_game(&self) -> Option<GameEntry> {
+        let id = self.game_saves_page.borrow().game_id.clone();
+        self.games.borrow().iter().find(|g| g.id == id).cloned()
+    }
+
+    fn save_item_action(&self, action: &str, path: &str) {
+        let game_id = self.game_saves_page.borrow().game_id.clone();
+        match action {
+            "open" => self.go(path, STEP, 0.0),
+            "confirm" => {
+                {
+                    let mut store = self.save_store.borrow_mut();
+                    store.confirm_local(&game_id, path);
+                    store.save_async();
+                }
+                self.load_game_saves_view(&game_id, false);
+            }
+            "remove" => {
+                {
+                    let mut store = self.save_store.borrow_mut();
+                    store.remove_local(&game_id, path);
+                    store.save_async();
+                }
+                self.load_game_saves_view(&game_id, false);
+            }
+            "copy-path" => {
+                if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                    let _ = clipboard.set_text(path.to_string());
+                }
+            }
+            "properties" => {
+                self.refresh_on_focus.set(true);
+                system::properties(&[path.to_string()], self.owner());
+            }
+            "restore" => {
+                let date = self
+                    .game_saves_page
+                    .borrow()
+                    .backups
+                    .iter()
+                    .find(|b| b.dir.to_string_lossy() == path)
+                    .map(|b| saves::format_backup_date(b.manifest.created_unix))
+                    .unwrap_or_default();
+                self.saves_ask_restore(path, &date);
+            }
+            _ => {}
+        }
+    }
+
+    fn saves_add_folder(&self) {
+        let Some(game) = self.active_saves_game() else { return };
+        let game_id = game.id.clone();
+        system::pick_folder(&game.install_path, self.owner(), move |picked| {
             if let Some(folder) = picked {
                 let _ = slint::invoke_from_event_loop(move || {
                     current(|explorer| {
-                        explorer.save_store.borrow_mut().add_manual(&game_id, &folder);
-                        explorer.refresh_single_game_saves(&game_id);
+                        {
+                            let mut store = explorer.save_store.borrow_mut();
+                            store.add_manual_local(&game_id, &folder);
+                            store.save_async();
+                        }
+                        if explorer.mode() == 6 && explorer.game_saves_page.borrow().game_id == game_id {
+                            explorer.load_game_saves_view(&game_id, false);
+                        }
                     });
                 });
             }
         });
     }
 
-    fn refresh_single_game_saves(&self, game_id: &str) {
-        let game = self.games.borrow().iter().find(|g| g.id == game_id).cloned();
-        let Some(game) = game else { return };
-        let list = saves::discover_saves(&game, &self.save_store.borrow());
-        if list.is_empty() {
-            self.game_saves.borrow_mut().remove(game_id);
-        } else {
-            self.game_saves.borrow_mut().insert(game_id.to_string(), list);
-        }
-        if self.location() == GAMES {
-            self.show_games();
-        }
-        self.refresh_game_saves_window();
-    }
-
-    fn game_saves_backup_saves(&self) {
-        let game = match self.game_saves_win.borrow().as_ref() {
-            Some(state) => state.game.clone(),
-            None => return,
-        };
+    fn saves_backup(&self) {
+        let Some(game) = self.active_saves_game() else { return };
         let folders: Vec<String> = self
-            .game_saves
+            .game_saves_page
             .borrow()
-            .get(&game.id)
-            .map(|list| list.iter().map(|s| s.path.clone()).collect())
-            .unwrap_or_default();
+            .saves
+            .iter()
+            .map(|(s, ..)| s.path.clone())
+            .collect();
         if !folders.is_empty() {
             self.start_backup_job(game, BackupKind::Saves, folders);
         }
     }
 
-    fn game_saves_prepare_mod(&self) {
+    fn saves_prepare_mod(&self) {
+        let Some(window) = self.window.upgrade() else { return };
+        let Some(game) = self.active_saves_game() else { return };
         let (targets, stop) = {
-            let mut slot = self.game_saves_win.borrow_mut();
-            let Some(state) = slot.as_mut() else { return };
-            state.mod_calc_stop.store(true, Ordering::Relaxed);
+            let mut page = self.game_saves_page.borrow_mut();
+            page.mod_calc_stop.store(true, Ordering::Relaxed);
             let stop = Arc::new(AtomicBool::new(false));
-            state.mod_calc_stop = Arc::clone(&stop);
-            state.window.set_mod_confirm_open(true);
-            state.window.set_mod_calculating(true);
-            let targets = if state.mod_include_whole {
-                vec![state.game.install_path.clone()]
+            page.mod_calc_stop = Arc::clone(&stop);
+            window.set_saves_mod_confirm(true);
+            window.set_saves_mod_calculating(true);
+            window.set_saves_mod_has_detected(!page.mod_targets.is_empty());
+            let targets = if page.mod_include_whole {
+                vec![game.install_path.clone()]
             } else {
-                state.mod_targets.clone()
+                page.mod_targets.clone()
             };
             (targets, stop)
         };
         if targets.is_empty() {
-            if let Some(state) = self.game_saves_win.borrow().as_ref() {
-                state.window.set_mod_calculating(false);
-                state.window.set_mod_size_text(
-                    self.say(
-                        "No mod folders were detected. Check the option below if you want to back up the whole game folder.",
-                        "No se detectaron carpetas de mods. Marca la opción de abajo si quieres respaldar toda la carpeta del juego.",
-                    )
-                    .into(),
-                );
-            }
+            window.set_saves_mod_calculating(false);
+            window.set_saves_mod_text(
+                self.say(
+                    "No mod folders were detected. Check the option below to back up the whole game folder.",
+                    "No se detectaron carpetas de mods. Marca la opción de abajo para respaldar toda la carpeta del juego.",
+                )
+                .into(),
+            );
             return;
         }
         let count = targets.len();
@@ -4735,101 +5129,106 @@ impl Explorer {
             }
             let _ = slint::invoke_from_event_loop(move || {
                 current(|explorer| {
-                    if let Some(state) = explorer.game_saves_win.borrow().as_ref() {
-                        state.window.set_mod_calculating(false);
-                        let sz = folder::size(bytes, explorer.spanish);
-                        let text = if state.mod_include_whole {
-                            explorer.say(
-                                &format!("Whole game folder: {sz} ({files} files)."),
-                                &format!("Carpeta completa del juego: {sz} ({files} archivos)."),
-                            )
-                        } else if count == 1 {
-                            explorer.say(
-                                &format!("1 mod folder: {sz} ({files} files)."),
-                                &format!("1 carpeta de mods: {sz} ({files} archivos)."),
-                            )
-                        } else {
-                            explorer.say(
-                                &format!("{count} mod folders: {sz} ({files} files)."),
-                                &format!("{count} carpetas de mods: {sz} ({files} archivos)."),
-                            )
-                        };
-                        state.window.set_mod_size_text(text.into());
+                    let Some(window) = explorer.window.upgrade() else { return };
+                    if explorer.mode() != 6 || !window.get_saves_mod_confirm() {
+                        return;
                     }
+                    window.set_saves_mod_calculating(false);
+                    let sz = folder::size(bytes, explorer.spanish);
+                    let whole = explorer.game_saves_page.borrow().mod_include_whole;
+                    let text = if whole {
+                        explorer.say(
+                            &format!("Whole game folder: {sz} ({files} files)."),
+                            &format!("Carpeta completa del juego: {sz} ({files} archivos)."),
+                        )
+                    } else if count == 1 {
+                        explorer.say(
+                            &format!("1 mod folder: {sz} ({files} files)."),
+                            &format!("1 carpeta de mods: {sz} ({files} archivos)."),
+                        )
+                    } else {
+                        explorer.say(
+                            &format!("{count} mod folders: {sz} ({files} files)."),
+                            &format!("{count} carpetas de mods: {sz} ({files} archivos)."),
+                        )
+                    };
+                    window.set_saves_mod_text(text.into());
                 });
             });
         });
     }
 
-    fn game_saves_toggle_mod_whole(&self, whole: bool) {
-        if let Some(state) = self.game_saves_win.borrow_mut().as_mut() {
-            state.mod_include_whole = whole;
-        }
-        self.game_saves_prepare_mod();
+    fn saves_toggle_mod_whole(&self, whole: bool) {
+        self.game_saves_page.borrow_mut().mod_include_whole = whole;
+        self.saves_prepare_mod();
     }
 
-    fn game_saves_start_mod(&self) {
-        let (game, targets) = {
-            let mut slot = self.game_saves_win.borrow_mut();
-            let Some(state) = slot.as_mut() else { return };
-            state.mod_calc_stop.store(true, Ordering::Relaxed);
-            state.window.set_mod_confirm_open(false);
-            let targets = if state.mod_include_whole {
-                vec![state.game.install_path.clone()]
+    fn saves_start_mod(&self) {
+        let Some(game) = self.active_saves_game() else { return };
+        let targets = {
+            let page = self.game_saves_page.borrow();
+            page.mod_calc_stop.store(true, Ordering::Relaxed);
+            if page.mod_include_whole {
+                vec![game.install_path.clone()]
             } else {
-                state.mod_targets.clone()
-            };
-            (state.game.clone(), targets)
+                page.mod_targets.clone()
+            }
         };
+        if let Some(window) = self.window.upgrade() {
+            window.set_saves_mod_confirm(false);
+            window.set_saves_mod_calculating(false);
+        }
         if !targets.is_empty() {
             self.start_backup_job(game, BackupKind::Mods, targets);
         }
     }
 
-    fn game_saves_cancel_mod(&self) {
-        if let Some(state) = self.game_saves_win.borrow_mut().as_mut() {
-            state.mod_calc_stop.store(true, Ordering::Relaxed);
-            state.window.set_mod_confirm_open(false);
-            state.window.set_mod_calculating(false);
+    fn saves_cancel_mod(&self) {
+        self.game_saves_page.borrow().mod_calc_stop.store(true, Ordering::Relaxed);
+        if let Some(window) = self.window.upgrade() {
+            window.set_saves_mod_confirm(false);
+            window.set_saves_mod_calculating(false);
         }
     }
 
-    fn game_saves_ask_restore(&self, path: &str, date: &str) {
-        if let Some(state) = self.game_saves_win.borrow_mut().as_mut() {
-            state.restore_path = Some(path.to_string());
-            state.window.set_restore_confirm_path(path.into());
+    fn saves_ask_restore(&self, path: &str, date: &str) {
+        self.game_saves_page.borrow_mut().restore_path = Some(path.to_string());
+        if let Some(window) = self.window.upgrade() {
+            window.set_saves_restore_path(path.into());
             let label = self.say(
                 &format!("Restore backup from {date}? Current files will be moved to the Recycle Bin first so this can be undone."),
                 &format!("¿Restaurar el respaldo del {date}? Los archivos actuales se moverán primero a la Papelera para poder deshacerlo."),
             );
-            state.window.set_restore_confirm_label(label.into());
+            window.set_saves_restore_text(label.into());
         }
     }
 
-    fn game_saves_cancel_restore(&self) {
-        if let Some(state) = self.game_saves_win.borrow_mut().as_mut() {
-            state.restore_path = None;
-            state.window.set_restore_confirm_path(Default::default());
-            state.window.set_restore_confirm_label(Default::default());
+    fn saves_cancel_restore(&self) {
+        self.game_saves_page.borrow_mut().restore_path = None;
+        if let Some(window) = self.window.upgrade() {
+            window.set_saves_restore_path(Default::default());
+            window.set_saves_restore_text(Default::default());
         }
     }
 
-    fn game_saves_confirm_restore(&self) {
-        let (game, backup_path) = {
-            let mut slot = self.game_saves_win.borrow_mut();
-            let Some(state) = slot.as_mut() else { return };
-            let Some(path) = state.restore_path.take() else { return };
-            state.window.set_restore_confirm_path(Default::default());
-            state.window.set_restore_confirm_label(Default::default());
-            (state.game.clone(), path)
-        };
-        self.start_restore_job(game, backup_path);
+    fn saves_confirm_restore(&self) {
+        let Some(game) = self.active_saves_game() else { return };
+        let Some(path) = self.game_saves_page.borrow_mut().restore_path.take() else { return };
+        if let Some(window) = self.window.upgrade() {
+            window.set_saves_restore_path(Default::default());
+            window.set_saves_restore_text(Default::default());
+        }
+        self.start_restore_job(game, path);
     }
 
-    fn close_game_saves(&self) {
-        if let Some(state) = self.game_saves_win.borrow_mut().take() {
-            state.mod_calc_stop.store(true, Ordering::Relaxed);
-            let _ = state.window.hide();
+    fn fact_action(&self, action: &str) {
+        let Some(entry) = self.selected() else { return };
+        if let Some(id) = entry.path.strip_prefix(":game:") {
+            self.game_action(id, action);
+        } else if let Some(path) = entry.path.strip_prefix(":save-dir:") {
+            self.save_item_action(action, path);
+        } else if let Some(path) = entry.path.strip_prefix(":save-bkp:") {
+            self.save_item_action(action, path);
         }
     }
 
@@ -5053,6 +5452,58 @@ impl Explorer {
             let fallback_px = (96.0 * dpr).round().clamp(64.0, 256.0) as u32;
             (state.turn, max_img, fallback_px, self.spanish)
         };
+        if let Some(id) = entry.path.strip_prefix(":game:") {
+            if let Some(game) = self.games.borrow().iter().find(|g| g.id == id).cloned() {
+                let art_px = (160.0 * self.window.upgrade().map_or(1.0, |w| w.window().scale_factor()))
+                    .round()
+                    .clamp(128.0, 320.0) as u32;
+                let kind_text = match (&game.mc_version, &game.mc_loader) {
+                    (Some(v), Some(l)) => format!("{} · {v} · {l}", game.launcher),
+                    (Some(v), None) => format!("{} · {v}", game.launcher),
+                    (None, Some(l)) => format!("{} · {l}", game.launcher),
+                    (None, None) => game.launcher.clone(),
+                };
+                let size_text = game.size.map(|b| folder::size(b, spanish)).unwrap_or_default();
+                let played_text = game
+                    .last_played
+                    .filter(|&t| t > 0)
+                    .map(|t| {
+                        let d = folder::date(t, spanish);
+                        if spanish { format!("Último jugado: {d}") } else { format!("Last played: {d}") }
+                    })
+                    .unwrap_or_default();
+                let saves_count = self.game_saves.borrow().get(&game.id).map_or(0, Vec::len);
+                let saves_note = if saves_count > 0 {
+                    if spanish {
+                        if saves_count == 1 {
+                            "\n1 carpeta de partidas detectada".to_string()
+                        } else {
+                            format!("\n{saves_count} carpetas de partidas detectadas")
+                        }
+                    } else if saves_count == 1 {
+                        "\n1 save folder detected".to_string()
+                    } else {
+                        format!("\n{saves_count} save folders detected")
+                    }
+                } else {
+                    String::new()
+                };
+                let summary = format!("{}{saves_note}", game.install_path);
+                let art_path = game.icon_path.clone();
+                let exe_path = game.exe_path.clone();
+                std::thread::spawn(move || {
+                    system::prepare_thread();
+                    let pic = system::game_art(art_path.as_deref(), exe_path.as_deref(), art_px);
+                    system::finish_thread();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        current(|explorer| {
+                            explorer.quick_look_game_ready(turn, pic, kind_text, size_text, played_text, summary);
+                        });
+                    });
+                });
+                return;
+            }
+        }
         let path = entry.path.clone();
         let is_dir = entry.folder;
         let size = entry.size;
@@ -5075,6 +5526,35 @@ impl Explorer {
                 current(|explorer| explorer.quick_look_content_ready(turn, content));
             });
         });
+    }
+
+    fn quick_look_game_ready(
+        &self,
+        turn: u64,
+        pic: Option<Picture>,
+        kind: String,
+        size: String,
+        modified: String,
+        summary: String,
+    ) {
+        let slot = self.quick_look_win.borrow();
+        let Some(state) = slot.as_ref() else { return };
+        if state.turn != turn {
+            return;
+        }
+        let win = &state.window;
+        if let Some(p) = pic {
+            win.set_fallback_icon(to_image(p));
+            win.set_has_fallback_icon(true);
+        } else {
+            win.set_fallback_icon(self.icon("games", 160));
+            win.set_has_fallback_icon(true);
+        }
+        win.set_fallback_kind(kind.into());
+        win.set_fallback_size(size.into());
+        win.set_fallback_modified(modified.into());
+        win.set_summary_text(summary.into());
+        win.set_preview_mode(6);
     }
 
     fn quick_look_content_ready(&self, turn: u64, content: PreviewContent) {
@@ -5502,8 +5982,11 @@ impl Explorer {
             outcome.bytes,
             outcome.files,
         );
-        if self.game_saves_win.borrow().is_some() {
-            self.refresh_game_saves_window();
+        if self.mode() == 6 {
+            let game_id = self.game_saves_page.borrow().game_id.clone();
+            if !game_id.is_empty() {
+                self.load_game_saves_view(&game_id, false);
+            }
         }
         let mut msg = if restoring {
             self.say("Backup restored", "Respaldo restaurado")
@@ -5686,6 +6169,31 @@ impl Explorer {
                 (3, true)
             });
         }
+        if self.mode() == 5 {
+            self.watch.take();
+            self.show_mode();
+            window.set_show_space(false);
+            window.set_at_home(false);
+            window.set_show_quick(false);
+            self.load_games_view(fresh);
+            if fresh {
+                window.invoke_enter(x, y);
+            }
+            return;
+        }
+        if self.mode() == 6 {
+            self.watch.take();
+            self.show_mode();
+            window.set_show_space(false);
+            window.set_at_home(false);
+            window.set_show_quick(false);
+            let game_id = location.strip_prefix(GAME_SAVES).unwrap_or("").to_string();
+            self.load_game_saves_view(&game_id, fresh);
+            if fresh {
+                window.invoke_enter(x, y);
+            }
+            return;
+        }
         if self.mode() != 0 {
             self.watch.take();
             if fresh {
@@ -5697,7 +6205,6 @@ impl Explorer {
             self.watch.take();
             self.show_mode();
             window.set_show_space(location == SPACE);
-            window.set_show_games(location == GAMES);
             window.set_at_home(true);
             window.set_show_quick(location == HOME);
             self.items.entries.borrow_mut().clear();
@@ -5708,8 +6215,6 @@ impl Explorer {
             }
             if location == SPACE {
                 self.show_overview();
-            } else if location == GAMES {
-                self.show_games();
             }
             return;
         }
@@ -6082,7 +6587,11 @@ impl Explorer {
         let filter = window.get_filter();
         let words = if mode == 1 || mode == 4 { "" } else { filter.as_str() };
         let entries = self.items.entries.borrow();
-        let (order, groups) = if relevant {
+        let (order, groups) = if mode == 5 {
+            self.arrange_games(filter.as_str())
+        } else if mode == 6 {
+            self.arrange_game_saves(filter.as_str())
+        } else if relevant {
             let order: Vec<usize> = (0..entries.len()).collect();
             let groups = vec![Group {
                 title: String::new(),
@@ -6144,6 +6653,8 @@ impl Explorer {
         let message = match (count, filter.is_empty()) {
             (0, true) if mode == 1 => self.say("Nothing deleted yet", "Todavía no hay nada borrado"),
             (0, true) if mode == 2 => self.say("Nothing to review here", "No hay nada que revisar aquí"),
+            (0, true) if mode == 5 => self.say("No games found", "No se encontraron juegos"),
+            (0, true) if mode == 6 => String::new(),
             (0, true) => self.say("This folder is empty", "Esta carpeta está vacía"),
             (0, false) => self.say("Nothing with that name", "Nada con ese nombre"),
             _ => String::new(),
@@ -6287,6 +6798,213 @@ impl Explorer {
             (count, true) => format!("{count} elementos"),
             (count, false) => format!("{count} items"),
         };
+        let mode = self.mode();
+        let mut actions: Vec<PanelAction> = Vec::new();
+        if mode == 5 {
+            let game_opt = entry
+                .as_ref()
+                .and_then(|e| e.path.strip_prefix(":game:"))
+                .and_then(|id| self.games.borrow().iter().find(|g| g.id == id).cloned());
+            match game_opt {
+                Some(game) => {
+                    add("Launcher", "Lanzador", game.launcher.clone());
+                    let size_val = match game.size {
+                        Some(b) => folder::size(b, self.spanish),
+                        None if game.available => self.say("Calculating...", "Calculando..."),
+                        None => String::new(),
+                    };
+                    add("Size", "Tamaño", size_val);
+                    if let Some(ts) = game.last_played.filter(|&t| t > 0) {
+                        add("Last played", "Último jugado", folder::date(ts, self.spanish));
+                    }
+                    match (&game.mc_version, &game.mc_loader) {
+                        (Some(v), Some(l)) => add("Version", "Versión", format!("{v} · {l}")),
+                        (Some(v), None) => add("Version", "Versión", v.clone()),
+                        (None, Some(l)) => add("Loader", "Cargador", l.clone()),
+                        (None, None) => {}
+                    }
+                    add("Location", "Ubicación", game.install_path.clone());
+                    if !game.available {
+                        add("Status", "Estado", self.say("Drive disconnected", "Disco desconectado"));
+                    }
+                    let saves_text = match self.game_saves.borrow().get(&game.id) {
+                        Some(list) if !list.is_empty() => list
+                            .iter()
+                            .map(|s| format!("{} ({})", folder::last_name(&s.path), self.save_confidence_label(s.confidence)))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        _ => self.say("None detected", "Ninguna detectada"),
+                    };
+                    add("Saved games", "Partidas guardadas", saves_text);
+                    if game.available {
+                        if game.launch_target.is_some() {
+                            actions.push(PanelAction {
+                                id: "play".into(),
+                                label: self.say("Play", "Jugar").into(),
+                                primary: true,
+                            });
+                        }
+                        actions.push(PanelAction {
+                            id: "folder".into(),
+                            label: self.say("Open folder", "Abrir carpeta").into(),
+                            primary: false,
+                        });
+                        actions.push(PanelAction {
+                            id: "saves".into(),
+                            label: self.say("Saved games", "Partidas guardadas").into(),
+                            primary: false,
+                        });
+                        if game.mods_path.is_some() {
+                            actions.push(PanelAction {
+                                id: "mods".into(),
+                                label: self.say("Mods folder", "Carpeta de mods").into(),
+                                primary: false,
+                            });
+                        }
+                        if game.minecraft && game.worlds_path.is_some() {
+                            actions.push(PanelAction {
+                                id: "worlds".into(),
+                                label: self.say("Worlds", "Mundos").into(),
+                                primary: false,
+                            });
+                        }
+                        if game.minecraft && game.resource_packs_path.is_some() {
+                            actions.push(PanelAction {
+                                id: "resourcepacks".into(),
+                                label: self.say("Resource packs", "Paquetes de recursos").into(),
+                                primary: false,
+                            });
+                        }
+                        if game.minecraft && game.shader_packs_path.is_some() {
+                            actions.push(PanelAction {
+                                id: "shaders".into(),
+                                label: "Shaders".into(),
+                                primary: false,
+                            });
+                        }
+                    }
+                    let fact_px = self.fact_icon_pixels();
+                    window.set_fact_icon(self.game_icon_for(&game, fact_px));
+                    window.set_fact_name(game.name.as_str().into());
+                }
+                None => {
+                    let games_count = self.items.order.borrow().len();
+                    let label = if games_count == 1 {
+                        self.say("1 game", "1 juego")
+                    } else {
+                        self.say(&format!("{games_count} games"), &format!("{games_count} juegos"))
+                    };
+                    add("Content", "Contenido", label);
+                    window.set_fact_icon(self.icon("games", self.fact_icon_pixels()));
+                    window.set_fact_name(self.say("Games", "Juegos").into());
+                }
+            }
+            window.set_facts(model(facts));
+            window.set_fact_actions(model(actions));
+            window.set_marked(marked.len() as i32);
+            window.set_can_restore(false);
+            window.set_selected_pinned(false);
+            window.set_folder_selected(false);
+            window.set_fact_shortcut(false);
+            window.set_shortcut_selected(false);
+            window.set_can_open_with(false);
+            window.set_can_choose_app(false);
+            window.set_can_mod_backup(false);
+            window.set_can_extract(false);
+            window.set_extract_to_label(Default::default());
+            window.set_folder_tone(-1);
+            window.set_status(self.view_status(count).unwrap_or_default().into());
+            return;
+        }
+        if mode == 6 {
+            let page = self.game_saves_page.borrow();
+            match &entry {
+                Some(e) if e.path.starts_with(":save-dir:") => {
+                    let path = e.path.strip_prefix(":save-dir:").unwrap_or("");
+                    if let Some((sf, mtime, sz)) = page.saves.iter().find(|(s, ..)| s.path == path) {
+                        add("Confidence", "Confianza", self.save_confidence_label(sf.confidence));
+                        add("Source", "Origen", sf.method.clone());
+                        if let Some(b) = sz {
+                            add("Size", "Tamaño", folder::size(*b, self.spanish));
+                        }
+                        if *mtime > 0 {
+                            add("Modified", "Modificado", folder::date(*mtime, self.spanish));
+                        }
+                        add("Location", "Ubicación", sf.path.clone());
+                        actions.push(PanelAction {
+                            id: "open".into(),
+                            label: self.say("Open folder", "Abrir carpeta").into(),
+                            primary: true,
+                        });
+                        if sf.confidence == SaveConfidence::Probable {
+                            actions.push(PanelAction {
+                                id: "confirm".into(),
+                                label: self.say("Confirm save folder", "Confirmar carpeta").into(),
+                                primary: false,
+                            });
+                        }
+                        actions.push(PanelAction {
+                            id: "remove".into(),
+                            label: self.say("Remove from list", "Quitar de la lista").into(),
+                            primary: false,
+                        });
+                        window.set_fact_icon(self.icon("folder", self.fact_icon_pixels()));
+                        window.set_fact_name(e.name.as_str().into());
+                    }
+                }
+                Some(e) if e.path.starts_with(":save-bkp:") => {
+                    let path = e.path.strip_prefix(":save-bkp:").unwrap_or("");
+                    if let Some(rec) = page.backups.iter().find(|b| b.dir.to_string_lossy() == path) {
+                        let kind = match rec.manifest.kind {
+                            BackupKind::Saves => self.say("Saves", "Partidas"),
+                            BackupKind::Mods => self.say("Mods", "Mods"),
+                        };
+                        add("Type", "Tipo", kind);
+                        add("Date", "Fecha", saves::format_backup_date(rec.manifest.created_unix));
+                        add("Size", "Tamaño", folder::size(rec.manifest.total_bytes, self.spanish));
+                        add("Files", "Archivos", rec.manifest.total_files.to_string());
+                        actions.push(PanelAction {
+                            id: "restore".into(),
+                            label: self.say("Restore...", "Restaurar...").into(),
+                            primary: true,
+                        });
+                        actions.push(PanelAction {
+                            id: "open".into(),
+                            label: self.say("Open backup folder", "Abrir carpeta del respaldo").into(),
+                            primary: false,
+                        });
+                        window.set_fact_icon(self.icon("archive", self.fact_icon_pixels()));
+                        window.set_fact_name(e.name.as_str().into());
+                    }
+                }
+                _ => {
+                    let s_count = page.saves.len();
+                    let b_count = page.backups.len();
+                    add("Save folders", "Carpetas de partidas", s_count.to_string());
+                    add("Backups", "Respaldos", b_count.to_string());
+                    window.set_fact_icon(self.icon("games", self.fact_icon_pixels()));
+                    window.set_fact_name(self.say("Saved games", "Partidas guardadas").into());
+                }
+            }
+            drop(page);
+            window.set_facts(model(facts));
+            window.set_fact_actions(model(actions));
+            window.set_marked(marked.len() as i32);
+            window.set_can_restore(false);
+            window.set_selected_pinned(false);
+            window.set_folder_selected(false);
+            window.set_fact_shortcut(false);
+            window.set_shortcut_selected(false);
+            window.set_can_open_with(false);
+            window.set_can_choose_app(false);
+            window.set_can_mod_backup(false);
+            window.set_can_extract(false);
+            window.set_extract_to_label(Default::default());
+            window.set_folder_tone(-1);
+            window.set_status(self.view_status(count).unwrap_or_default().into());
+            return;
+        }
+        window.set_fact_actions(model(Vec::new()));
         match &entry {
             Some(entry) => {
                 add("Type", "Tipo", self.kind(entry));
@@ -6501,8 +7219,6 @@ impl Explorer {
         self.show_frame();
         if self.location() == SPACE {
             self.show_overview();
-        } else if self.location() == GAMES {
-            self.show_games();
         }
         self.items.notify.reset();
         self.show_facts();
@@ -6526,9 +7242,6 @@ impl Explorer {
                 sync_child_look(&window, &dialog.global::<Look>(), &dialog.global::<Say>());
             }
             None => {}
-        }
-        if let Some(state) = self.game_saves_win.borrow().as_ref() {
-            sync_child_look(&window, &state.window.global::<Look>(), &state.window.global::<Say>());
         }
         if let Some(state) = self.quick_look_win.borrow().as_ref() {
             sync_child_look(&window, &state.window.global::<Look>(), &state.window.global::<Say>());
@@ -7455,9 +8168,6 @@ impl Explorer {
             }
             None => {}
         }
-        if let Some(state) = self.game_saves_win.borrow().as_ref() {
-            sync_child_look(&window, &state.window.global::<Look>(), &state.window.global::<Say>());
-        }
         if let Some(state) = self.quick_look_win.borrow().as_ref() {
             sync_child_look(&window, &state.window.global::<Look>(), &state.window.global::<Say>());
         }
@@ -7538,6 +8248,7 @@ impl Explorer {
     }
 }
 
+#[cfg(test)]
 fn filter_and_sort_games(
     games: &[GameEntry],
     launcher: &str,
@@ -7607,10 +8318,26 @@ fn path_relative_parts<'a>(path: &'a str, base: &str) -> Option<Vec<&'a str>> {
 }
 
 fn game_breadcrumb(location: &str, games: &[GameEntry], spanish: bool) -> Option<(Vec<String>, Vec<String>)> {
-    if location.is_empty() || virtual_place(location) {
+    if location.is_empty() {
         return None;
     }
     let games_label = if spanish { "Juegos" } else { "Games" }.to_string();
+    if let Some(id) = location.strip_prefix(GAME_SAVES) {
+        let saves_label = if spanish { "Partidas guardadas" } else { "Saved games" }.to_string();
+        if let Some(game) = games.iter().find(|g| g.id == id) {
+            return Some((
+                vec![GAMES.to_string(), game.install_path.clone(), location.to_string()],
+                vec![games_label, game.name.clone(), saves_label],
+            ));
+        }
+        return Some((
+            vec![GAMES.to_string(), location.to_string()],
+            vec![games_label, saves_label],
+        ));
+    }
+    if virtual_place(location) {
+        return None;
+    }
     for game in games {
         if let Some(rel) = path_relative_parts(location, &game.install_path) {
             let mut paths = vec![GAMES.to_string(), game.install_path.clone()];
@@ -8186,14 +8913,13 @@ pub fn run() -> Result<(), slint::PlatformError> {
         games_watcher: RefCell::default(),
         games_size_stop: RefCell::new(Arc::new(AtomicBool::new(false))),
         games_turn: Cell::new(0),
-        game_sort: Cell::new(0),
         game_launcher: RefCell::default(),
         game_icons: RefCell::default(),
         game_icons_pending: RefCell::default(),
         save_store: RefCell::new(GameSaveStore::load()),
         game_saves: RefCell::default(),
         game_saves_turn: Cell::new(0),
-        game_saves_win: RefCell::default(),
+        game_saves_page: RefCell::default(),
         quick_look_win: RefCell::default(),
         batch_rename_win: RefCell::default(),
         space_opened: Cell::new(false),
@@ -8301,7 +9027,6 @@ pub fn run() -> Result<(), slint::PlatformError> {
     explorer.stop_games_work();
     explorer.close_batch_rename();
     explorer.close_quick_look();
-    explorer.close_game_saves();
     explorer.close_extract_dialog();
     explorer.close_all_compress_jobs();
     explorer.close_compress_options();
@@ -8427,7 +9152,19 @@ fn connect(window: &AppWindow) {
             let paths: Vec<String> = e
                 .marked_list()
                 .into_iter()
-                .filter(|path| !virtual_place(path))
+                .filter_map(|path| {
+                    if let Some(id) = path.strip_prefix(":game:") {
+                        e.games.borrow().iter().find(|g| g.id == id && g.available).map(|g| g.install_path.clone())
+                    } else if let Some(p) = path.strip_prefix(":save-dir:") {
+                        Some(p.to_string())
+                    } else if let Some(p) = path.strip_prefix(":save-bkp:") {
+                        Some(p.to_string())
+                    } else if !virtual_place(&path) {
+                        Some(path)
+                    } else {
+                        None
+                    }
+                })
                 .collect();
             let paths = if paths.is_empty() {
                 let here = e.location();
@@ -8466,7 +9203,21 @@ fn connect(window: &AppWindow) {
     window.on_open_in_tab(|i| {
         with(|e| {
             if let Some(entry) = e.items.entry(i as usize).filter(|entry| entry.folder) {
-                e.new_tab(&entry.path);
+                if let Some(id) = entry.path.strip_prefix(":game:") {
+                    let target = e
+                        .games
+                        .borrow()
+                        .iter()
+                        .find(|g| g.id == id && g.available)
+                        .map(|g| g.install_path.clone());
+                    if let Some(path) = target {
+                        e.new_tab(&path);
+                    }
+                } else if let Some(path) = entry.path.strip_prefix(":save-dir:").or_else(|| entry.path.strip_prefix(":save-bkp:")) {
+                    e.new_tab(path);
+                } else {
+                    e.new_tab(&entry.path);
+                }
             }
         })
     });
@@ -8560,18 +9311,32 @@ fn connect(window: &AppWindow) {
     window.on_invoke_shell(|id| with(|e| if let Ok(cmd) = u32::try_from(id) { e.invoke_shell(cmd); }));
     window.on_toggle_pin(|pin_id| with(|e| e.toggle_pin(&pin_id)));
     window.on_more_options(|x, y| with(|e| e.more_options(x, y)));
-    window.on_set_game_sort(|sort| with(|e| e.set_game_sort(sort)));
     window.on_set_game_launcher(|idx| with(|e| e.set_game_launcher(idx)));
+    window.on_set_games_grouped(|on| with(|e| e.set_games_grouped(on)));
     window.on_game_action(|id, action| with(|e| e.game_action(&id, &action)));
+    window.on_fact_action(|action| with(|e| e.fact_action(&action)));
+    window.on_save_item_action(|action, path| with(|e| e.save_item_action(&action, &path)));
+    window.on_saves_add_folder(|| with(|e| e.saves_add_folder()));
+    window.on_saves_backup(|| with(|e| e.saves_backup()));
+    window.on_saves_prepare_mod(|| with(|e| e.saves_prepare_mod()));
+    window.on_saves_toggle_mod_whole(|whole| with(|e| e.saves_toggle_mod_whole(whole)));
+    window.on_saves_start_mod(|| with(|e| e.saves_start_mod()));
+    window.on_saves_cancel_mod(|| with(|e| e.saves_cancel_mod()));
+    window.on_saves_confirm_restore(|| with(|e| e.saves_confirm_restore()));
+    window.on_saves_cancel_restore(|| with(|e| e.saves_cancel_restore()));
     window.on_mod_backup_selected(|| with(|e| e.mod_backup_selected()));
     window.on_quick_look(|| with(|e| e.quick_look()));
     window.on_set_view(|i| {
         with(|e| {
-            if e.mode() != 0 {
+            let mode = e.mode();
+            if mode == 0 {
+                e.pictures.borrow_mut().forget_waiting();
+                e.change(|settings| settings.view = i);
+            } else if mode == 5 {
+                e.change(|settings| settings.games_view = i);
+            } else {
                 return;
             }
-            e.pictures.borrow_mut().forget_waiting();
-            e.change(|settings| settings.view = i);
             if let Some(window) = e.window.upgrade() {
                 window.invoke_enter(0.0, STEP);
             }
@@ -8582,7 +9347,12 @@ fn connect(window: &AppWindow) {
     window.on_set_file_extensions(|on| with(|e| e.set_file_extensions(on)));
     window.on_set_sort(|i| {
         with(|e| {
-            let newest_first = (i != e.sorting().0).then_some(i == 1 || i == 3);
+            let mode = e.mode();
+            let newest_first = (i != e.sorting().0).then_some(if mode == 5 {
+                i == 2 || i == 3
+            } else {
+                i == 1 || i == 3
+            });
             e.sort_by(Some(i), newest_first);
         })
     });
@@ -8623,7 +9393,20 @@ fn connect(window: &AppWindow) {
     window.on_copy_path(|| {
         with(|e| {
             let marked = e.items.marked_entries();
-            let paths: Vec<String> = marked.into_iter().map(|entry| entry.path).collect();
+            let paths: Vec<String> = marked
+                .into_iter()
+                .filter_map(|entry| {
+                    if let Some(id) = entry.path.strip_prefix(":game:") {
+                        e.games.borrow().iter().find(|g| g.id == id).map(|g| g.install_path.clone())
+                    } else if let Some(p) = entry.path.strip_prefix(":save-dir:").or_else(|| entry.path.strip_prefix(":save-bkp:")) {
+                        Some(p.to_string())
+                    } else if !virtual_place(&entry.path) {
+                        Some(entry.path)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             let path = if paths.is_empty() { e.location() } else { paths.join("\r\n") };
             if virtual_place(&path) {
                 return;
@@ -9243,6 +10026,10 @@ mod tests {
             .unwrap_or_else(|| panic!("expected breadcrumb"));
         assert_eq!(l1, vec!["Games", "Zeta", "Data", "Mods"]);
         assert_eq!(p1[0], GAMES);
+        let (p2, l2) = game_breadcrumb(":games-saves:s:1", &list, true)
+            .unwrap_or_else(|| panic!("expected saves breadcrumb"));
+        assert_eq!(l2, vec!["Juegos", "Zeta", "Partidas guardadas"]);
+        assert_eq!(p2, vec![GAMES, "D:\\Steam\\Zeta", ":games-saves:s:1"]);
         assert_eq!(p1[1], "D:\\Steam\\Zeta");
 
         let (p2, l2) = game_breadcrumb("C:\\Users\\Data\\Bedrock\\minecraftWorlds\\MyWorld", &list, true)

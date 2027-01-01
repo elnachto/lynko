@@ -9,14 +9,9 @@ import "fonts/Figtree-700.ttf";
 export { Look, Nav, Say, Shape }
 
 export struct Place { name: string, icon: image, shape: string, section: int, starts: bool, pinned: bool }
-export struct GameCard {
+export struct PanelAction { id: string, label: string, primary: bool }
+export struct GameMenuState {
     id: string,
-    name: string,
-    launcher: string,
-    detail: string,
-    size: string,
-    icon: image,
-    has-icon: bool,
     available: bool,
     can-play: bool,
     has-mods: bool,
@@ -26,13 +21,12 @@ export struct GameCard {
     has-resource-packs: bool,
     has-shaders: bool,
 }
-export struct SaveEntry { path: string, confidence: string, method: string, probable: bool }
-export struct BackupItem { path: string, kind: string, date: string, size: string, files: string }
+export struct SaveMenuState { kind: int, path: string, date: string, probable: bool }
 export struct CodeSpan { text: string, tone: int }
 export struct CodeLine { number: string, spans: [CodeSpan] }
 export struct PreviewRow { name: string, detail: string, is-dir: bool }
 export struct BatchRenameRow { current: string, proposed: string, changed: bool, conflict: string }
-export struct Item { name: string, icon: image, modified: string, kind: string, size: string, marked: bool, faded: bool, gone: bool, hidden: bool, shortcut: bool }
+export struct Item { name: string, icon: image, modified: string, kind: string, size: string, extra: string, marked: bool, faded: bool, gone: bool, hidden: bool, shortcut: bool }
 export struct DriveInfo { name: string, icon: image, format: string, free: string, used: float, system: bool }
 export { Block }
 export struct Saving { name: string, icon: image, size: string, empties: bool, active: bool }
@@ -65,12 +59,20 @@ export component AppWindow inherits Window {
     in property <bool> at-home;
     in property <bool> show-quick;
     in property <bool> show-space;
-    in property <bool> show-games;
-    in property <[GameCard]> game-cards;
     in property <[string]> game-launchers;
     in-out property <int> game-launcher: 0;
-    in-out property <int> game-sort: 0;
-    in-out property <int> menu-game: -1;
+    in property <bool> games-grouped;
+    in property <GameMenuState> menu-game-state;
+    in property <SaveMenuState> menu-save-state;
+    in property <[PanelAction]> fact-actions;
+    in property <bool> saves-can-backup;
+    in property <bool> saves-mod-confirm;
+    in property <bool> saves-mod-calculating;
+    in property <string> saves-mod-text;
+    in property <bool> saves-mod-has-detected;
+    in-out property <bool> saves-mod-whole;
+    in property <string> saves-restore-path;
+    in property <string> saves-restore-text;
     in property <int> mode;
     in property <int> permit;
     in property <[Block]> blocks;
@@ -246,9 +248,19 @@ export component AppWindow inherits Window {
     callback toggle-pin(string);
     callback more-options(float, float);
     in-out property <bool> can-mod-backup;
-    callback set-game-sort(int);
     callback set-game-launcher(int);
+    callback set-games-grouped(bool);
     callback game-action(string, string);
+    callback fact-action(string);
+    callback save-item-action(string, string);
+    callback saves-add-folder;
+    callback saves-backup;
+    callback saves-prepare-mod;
+    callback saves-toggle-mod-whole(bool);
+    callback saves-start-mod;
+    callback saves-cancel-mod;
+    callback saves-confirm-restore;
+    callback saves-cancel-restore;
     callback mod-backup-selected;
     callback quick-look;
 
@@ -409,6 +421,15 @@ export component AppWindow inherits Window {
         root.menu-x = x;
         root.menu-y = y;
         root.open-menu(3);
+        root.menu-by-key = by-key;
+    }
+
+    public function show-custom-menu(kind: int, x: length, y: length, by-key: bool) {
+        root.click-x = x;
+        root.click-y = y;
+        root.menu-x = x;
+        root.menu-y = y;
+        root.open-menu(kind);
         root.menu-by-key = by-key;
     }
 
@@ -686,9 +707,12 @@ export component AppWindow inherits Window {
             if (event.text == Key.Home && root.count > 0) { root.move-to(0, event.modifiers.shift); return accept; }
             if (event.text == Key.End && root.count > 0) { root.move-to(root.count - 1, event.modifiers.shift); return accept; }
             if (event.text == Key.Return && root.selected >= 0) { root.open(root.selected); return accept; }
-            if ((event.text == " " || event.text == Key.Space) && root.menu == 0 && (root.selected >= 0 || root.marked > 0) && !root.at-home && !root.show-games && !root.show-space) { root.quick-look(); return accept; }
+            if ((event.text == " " || event.text == Key.Space) && root.menu == 0 && (root.selected >= 0 || root.marked > 0) && !root.at-home && !root.show-space && root.mode != 6) { root.quick-look(); return accept; }
             if (event.text == Key.Escape) {
-                if (root.filter != "") { root.filter = ""; root.filtered(""); } else { root.choose(-1); }
+                if (root.mode == 6 && root.saves-restore-path != "") { root.saves-cancel-restore(); }
+                else if (root.mode == 6 && root.saves-mod-confirm) { root.saves-cancel-mod(); }
+                else if (root.filter != "") { root.filter = ""; root.filtered(""); }
+                else { root.choose(-1); }
                 return accept;
             }
             if (!root.at-home) { root.typed(event.text); return accept; }
@@ -812,7 +836,7 @@ export component AppWindow inherits Window {
                         border-width: filter-input.has-focus ? 2px : 0px;
                         border-color: Look.accent;
                         Glyph { x: 12px; side: 17px; commands: Shape.search; }
-                        if root.filter == "": Text { x: 40px; text: (root.show-games ? Say.t("Search games", "Buscar juegos") : root.mode == 1 ? Say.t("Search what was deleted", "Buscar en lo borrado") : root.mode == 4 || root.at-home ? Say.t("Search this PC", "Buscar en el equipo") : Say.t("Search", "Buscar")); color: Look.muted; }
+                        if root.filter == "": Text { x: 40px; text: (root.mode == 5 ? Say.t("Search games", "Buscar juegos") : root.mode == 6 ? Say.t("Filter saves and backups", "Filtrar partidas y respaldos") : root.mode == 1 ? Say.t("Search what was deleted", "Buscar en lo borrado") : root.mode == 4 || root.at-home ? Say.t("Search this PC", "Buscar en el equipo") : Say.t("Search", "Buscar")); color: Look.muted; }
                         filter-input := TextInput {
                             x: 40px;
                             width: parent.width - 76px;
@@ -822,7 +846,7 @@ export component AppWindow inherits Window {
                             color: Look.ink;
                             selection-background-color: Look.accent;
                             selection-foreground-color: Look.pane;
-                            accessible-label: (root.show-games ? Say.t("Search games", "Buscar juegos") : root.mode == 1 ? Say.t("Search what was deleted", "Buscar en lo borrado") : root.mode == 4 || root.at-home ? Say.t("Search this PC", "Buscar en el equipo") : Say.t("Search", "Buscar"));
+                            accessible-label: (root.mode == 5 ? Say.t("Search games", "Buscar juegos") : root.mode == 6 ? Say.t("Filter saves and backups", "Filtrar partidas y respaldos") : root.mode == 1 ? Say.t("Search what was deleted", "Buscar en lo borrado") : root.mode == 4 || root.at-home ? Say.t("Search this PC", "Buscar en el equipo") : Say.t("Search", "Buscar"));
                             edited => { root.filtered(self.text); }
                             accepted => { if (root.mode == 0 && self.text != "") { root.search-all(true); } else { keys.focus(); root.step(0, false); } }
                         }
@@ -845,15 +869,15 @@ export component AppWindow inherits Window {
                         Tool { x: 0px; visible: parent.restoring; shape: Shape.undo; text: Say.t("Restore", "Restaurar"); enabled: parent.restoring && root.can-restore; clicked => { root.restore(); } }
                     }
                     Rectangle { width: 9px; Rectangle { width: 1px; height: 20px; background: Look.line; } }
-                    Tool { shape: Shape.cut; label: Say.t("Cut (Ctrl+X)", "Cortar (Ctrl+X)"); enabled: root.marked > 0 && root.mode != 1; clicked => { root.cut(); } }
-                    Tool { shape: Shape.copy; label: Say.t("Copy (Ctrl+C)", "Copiar (Ctrl+C)"); enabled: root.marked > 0 && root.mode != 1; clicked => { root.copy(); } }
+                    Tool { shape: Shape.cut; label: Say.t("Cut (Ctrl+X)", "Cortar (Ctrl+X)"); enabled: root.marked > 0 && root.mode != 1 && root.mode != 5 && root.mode != 6; clicked => { root.cut(); } }
+                    Tool { shape: Shape.copy; label: Say.t("Copy (Ctrl+C)", "Copiar (Ctrl+C)"); enabled: root.marked > 0 && root.mode != 1 && root.mode != 5 && root.mode != 6; clicked => { root.copy(); } }
                     Tool { shape: Shape.paste; label: Say.t("Paste (Ctrl+V)", "Pegar (Ctrl+V)"); enabled: root.can-paste && root.plain-folder; clicked => { root.paste(); } }
-                    Tool { shape: Shape.rename; label: Say.t("Rename (F2)", "Cambiar nombre (F2)"); enabled: root.marked > 0 && root.mode != 1; clicked => { root.rename(); } }
-                    Tool { shape: Shape.trash; label: Say.t("Delete (Del)", "Eliminar (Supr)"); enabled: root.marked > 0 && root.mode != 1; clicked => { root.delete(false); } }
+                    Tool { shape: Shape.rename; label: Say.t("Rename (F2)", "Cambiar nombre (F2)"); enabled: root.marked > 0 && root.mode != 1 && root.mode != 5 && root.mode != 6; clicked => { root.rename(); } }
+                    Tool { shape: Shape.trash; label: Say.t("Delete (Del)", "Eliminar (Supr)"); enabled: root.marked > 0 && root.mode != 1 && root.mode != 5 && root.mode != 6; clicked => { root.delete(false); } }
                     Tool { shape: Shape.undo; label: root.undo-name + " (Ctrl+Z)"; enabled: root.can-undo; clicked => { root.undo(); } }
                     Rectangle { width: 9px; Rectangle { width: 1px; height: 20px; background: Look.line; } }
-                    sort-tool := Tool { shape: Shape.sort; text: Say.t("Sort", "Ordenar"); menu: true; enabled: !root.at-home; on: root.menu == 1 && !root.closing; clicked => { root.open-menu(1); } }
-                    view-tool := Tool { shape: Shape.grid; text: Say.t("View", "Ver"); menu: true; enabled: root.plain-folder; on: root.menu == 2 && !root.closing; clicked => { root.open-menu(2); } }
+                    sort-tool := Tool { shape: Shape.sort; text: Say.t("Sort", "Ordenar"); menu: true; enabled: !root.at-home && root.mode != 6; on: root.menu == 1 && !root.closing; clicked => { root.open-menu(1); } }
+                    view-tool := Tool { shape: Shape.grid; text: Say.t("View", "Ver"); menu: true; enabled: root.plain-folder || root.mode == 5; on: root.menu == 2 && !root.closing; clicked => { root.open-menu(2); } }
                     Rectangle { horizontal-stretch: 1; }
                     Tool { shape: Shape.keyboard; side: 20px; label: Say.t("Keyboard shortcuts (F1)", "Atajos de teclado (F1)"); on: root.help; clicked => { root.help = !root.help; } }
                     Tool { shape: Shape.palette; text: Say.t("Customize", "Personalizar"); on: root.painting; clicked => { root.toggle-side(true); } }
@@ -923,9 +947,14 @@ export component AppWindow inherits Window {
                 content := Rectangle {
                     out property <bool> dates: self.width > (root.mode == 1 ? 460px : root.placed ? 760px : 640px) * Look.scale;
                     out property <bool> kinds: self.width > (root.mode == 1 ? 760px : 460px) * Look.scale;
-                    out property <length> kind-part: (root.placed ? 270px : 160px) * Look.scale;
+                    out property <length> kind-part: (root.placed ? 270px : root.mode == 6 ? 250px : 160px) * Look.scale;
                     out property <length> tail: 118px * Look.scale + (kinds ? kind-part : 0px) + (dates ? 150px * Look.scale : 0px);
-                    out property <length> crown: root.at-home ? 0px : root.mode == 3 && root.blocks.length > 0 ? 260px : root.mode == 1 && root.permit < 2 ? Look.row + 22px : root.scoped ? 34px * Look.scale + 18px : 0px;
+                    out property <bool> g-played: self.width > 560px * Look.scale;
+                    out property <bool> g-loc: self.width > 740px * Look.scale;
+                    out property <length> g-loc-part: 200px * Look.scale;
+                    out property <length> g-tail: 210px * Look.scale + (g-played ? 136px * Look.scale : 0px) + (g-loc ? g-loc-part : 0px);
+                    out property <length> saves-crown-h: root.mode == 6 ? (Look.row + 18px + (root.saves-mod-confirm ? 114px * Look.scale : 0px) + (root.saves-restore-path != "" ? 86px * Look.scale : 0px)) : 0px;
+                    out property <length> crown: root.at-home ? 0px : root.mode == 3 && root.blocks.length > 0 ? 260px : root.mode == 1 && root.permit < 2 ? Look.row + 22px : root.mode == 5 && root.game-launchers.length > 1 ? 34px * Look.scale + 18px : root.mode == 6 ? saves-crown-h : root.scoped ? 34px * Look.scale + 18px : 0px;
                     out property <length> space: self.height - self.crown - (root.view == 4 ? 16px + Look.row : 16px);
                     horizontal-stretch: 1;
                     background: Look.pane;
@@ -965,12 +994,12 @@ export component AppWindow inherits Window {
                         pointer-event(event) => {
                             if (event.kind == PointerEventKind.down) {
                                 patience.running = false;
-                                self.again = event.button == PointerEventButton.left && keys.has-focus && !event.modifiers.control && !event.modifiers.shift && root.marked == 1 && root.mode != 1 && content.on-name(self.mouse-x, self.mouse-y) && content.hit(self.mouse-x, self.mouse-y) == root.selected ? root.selected : -1;
+                                self.again = event.button == PointerEventButton.left && keys.has-focus && !event.modifiers.control && !event.modifiers.shift && root.marked == 1 && root.mode != 1 && root.mode != 5 && root.mode != 6 && content.on-name(self.mouse-x, self.mouse-y) && content.hit(self.mouse-x, self.mouse-y) == root.selected ? root.selected : -1;
                                 keys.focus();
                                 if (event.button == PointerEventButton.left) {
                                     self.adding = event.modifiers.control || event.modifiers.shift;
                                     self.later = -1;
-                                    self.carrying = root.mode != 1 && content.hit(self.mouse-x, self.mouse-y) >= 0 && !event.modifiers.shift && (root.items[content.hit(self.mouse-x, self.mouse-y)].marked || (!event.modifiers.control && content.on-item(self.mouse-x, self.mouse-y, content.hit(self.mouse-x, self.mouse-y))));
+                                    self.carrying = root.mode != 1 && root.mode != 5 && root.mode != 6 && content.hit(self.mouse-x, self.mouse-y) >= 0 && !event.modifiers.shift && (root.items[content.hit(self.mouse-x, self.mouse-y)].marked || (!event.modifiers.control && content.on-item(self.mouse-x, self.mouse-y, content.hit(self.mouse-x, self.mouse-y))));
                                     self.armed = !root.at-home && !self.carrying && (content.hit(self.mouse-x, self.mouse-y) < 0 || !root.items[content.hit(self.mouse-x, self.mouse-y)].marked);
                                     root.lasso-x = clamp(self.mouse-x, 0px, content.width) - 8px;
                                     root.lasso-y = self.mouse-y - content.top - root.offset;
@@ -1096,330 +1125,117 @@ export component AppWindow inherits Window {
                         HorizontalLayout { alignment: center; Plain { strong: true; enabled: root.permit == 0; text: root.permit == 0 ? Say.t("Allow", "Permitir") : Say.t("Reading your drives...", "Leyendo tus discos..."); clicked => { root.ask-permit(); } } }
                     }
 
-                    if root.at-home && root.show-games: ScrollView {
-                        content-width: self.width;
-                        content-height: games-body.preferred-height;
-                        games-body := VerticalLayout {
-                            width: 100%;
-                            padding: 20px;
-                            spacing: 14px;
-                            alignment: start;
+                    if root.mode == 5 && !root.at-home && root.game-launchers.length > 1: Segment {
+                        x: 12px;
+                        y: 10px;
+                        width: min(max(220px * Look.scale, root.game-launchers.length * 108px * Look.scale), parent.width - 24px);
+                        height: 34px * Look.scale;
+                        texts: root.game-launchers;
+                        current: root.game-launcher;
+                        picked(i) => { root.set-game-launcher(i); }
+                    }
+
+                    if root.mode == 6 && !root.at-home: VerticalLayout {
+                        x: 12px;
+                        y: 10px;
+                        width: parent.width - 24px;
+                        spacing: 8px;
+                        alignment: start;
+                        Rectangle {
+                            height: Look.row + 4px;
+                            border-radius: 10px;
+                            background: Look.window;
                             HorizontalLayout {
-                                spacing: 12px;
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 8px;
+                                alignment: start;
+                                VerticalLayout { alignment: center; Plain { text: Say.t("Add folder...", "Añadir carpeta..."); clicked => { root.saves-add-folder(); } } }
+                                VerticalLayout { alignment: center; Plain { strong: true; enabled: root.saves-can-backup; text: Say.t("Back up saves", "Respaldar partidas"); clicked => { root.saves-backup(); } } }
+                                VerticalLayout { alignment: center; Plain { text: Say.t("Back up before modding", "Respaldo antes de modear"); clicked => { root.saves-prepare-mod(); } } }
+                            }
+                        }
+                        if root.saves-mod-confirm: Rectangle {
+                            border-radius: 10px;
+                            background: Look.window;
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 8px;
+                                Text {
+                                    text: root.saves-mod-calculating
+                                        ? Say.t("Calculating mod folder size...", "Calculando tamaño de los mods...")
+                                        : root.saves-mod-text;
+                                    color: Look.ink;
+                                    font-size: Look.small;
+                                    wrap: word-wrap;
+                                }
                                 HorizontalLayout {
                                     spacing: 10px;
-                                    alignment: start;
-                                    horizontal-stretch: 1;
-                                    VerticalLayout { alignment: center; Image { width: round(22 * Look.scale) * 1px; height: round(22 * Look.scale) * 1px; source: root.location-icon; image-fit: fill; } }
-                                    Text { text: Say.t("Games", "Juegos"); color: Look.ink; font-size: Look.title; font-weight: 700; vertical-alignment: center; }
-                                    Text {
-                                        text: root.game-cards.length == 1
-                                            ? Say.t("1 game", "1 juego")
-                                            : root.game-cards.length + " " + Say.t("games", "juegos");
-                                        color: Look.muted;
-                                        font-size: Look.small;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                                Segment {
-                                    width: min(330px * Look.scale, parent.width * 0.55);
-                                    height: 32px * Look.scale;
-                                    texts: [Say.t("Last played", "Último jugado"), Say.t("Name", "Nombre"), Say.t("Size", "Tamaño")];
-                                    current: root.game-sort;
-                                    picked(i) => { root.set-game-sort(i); }
-                                }
-                            }
-                            if root.game-launchers.length > 1: HorizontalLayout {
-                                spacing: 6px;
-                                alignment: start;
-                                for label[i] in root.game-launchers: Rectangle {
-                                    height: 28px * Look.scale;
-                                    width: pill-row.preferred-width;
-                                    border-radius: 8px;
-                                    background: i == root.game-launcher ? Look.selected : pill-touch.has-hover ? Look.hover : Look.window;
-                                    animate background { duration: Look.quick; }
-                                    accessible-role: button;
-                                    accessible-label: label;
-                                    accessible-checked: i == root.game-launcher;
-                                    accessible-action-default => { root.set-game-launcher(i); }
-                                    pill-row := HorizontalLayout {
-                                        padding-left: 11px;
-                                        padding-right: 11px;
-                                        alignment: center;
-                                        Text {
-                                            text: label;
-                                            color: Look.ink;
-                                            font-size: Look.small;
-                                            font-weight: i == root.game-launcher ? 700 : 500;
-                                            vertical-alignment: center;
-                                        }
-                                    }
-                                    pill-touch := TouchArea { clicked => { root.set-game-launcher(i); } }
-                                    Reach { radius: 8px; chosen => { root.set-game-launcher(i); } }
-                                }
-                            }
-                            if root.game-cards.length == 0: Rectangle {
-                                height: 120px;
-                                Text {
-                                    text: Say.t("No matching games", "No hay juegos que coincidan");
-                                    color: Look.muted;
-                                    font-size: Look.title;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                            }
-                            if root.game-cards.length > 0: games-area := Rectangle {
-                                property <int> across: max(1, floor(self.width / (304px * Look.scale)));
-                                property <length> part: self.width / across;
-                                property <length> card-h: 118px * Look.scale;
-                                height: ceil(root.game-cards.length / across) * (card-h + 12px);
-                                for card[i] in root.game-cards: Rectangle {
-                                    property <bool> hot: card-touch.has-hover || play-touch.has-hover || folder-touch.has-hover || mods-touch.has-hover || worlds-touch.has-hover || packs-touch.has-hover || shaders-touch.has-hover;
-                                    x: mod(i, games-area.across) * games-area.part;
-                                    y: floor(i / games-area.across) * (games-area.card-h + 12px);
-                                    width: games-area.part - 12px;
-                                    height: games-area.card-h;
-                                    border-radius: 12px;
-                                    border-width: 1px;
-                                    border-color: hot ? Look.accent.with-alpha(0.55) : Look.line;
-                                    background: hot ? Look.hover : Look.pane;
-                                    animate background { duration: Look.quick; }
-                                    clip: true;
-                                    accessible-role: button;
-                                    accessible-label: card.name + ", " + card.launcher + (card.size != "" ? ", " + card.size : "");
-                                    accessible-action-default => { if (card.available) { root.game-action(card.id, "folder"); } }
-                                    card-touch := TouchArea {
-                                        double-clicked => { if (card.available) { root.game-action(card.id, "folder"); } }
-                                        pointer-event(event) => {
-                                            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
-                                                root.menu-game = i;
-                                                root.menu-x = self.absolute-position.x + self.mouse-x;
-                                                root.menu-y = self.absolute-position.y + self.mouse-y;
-                                                root.open-menu(6);
-                                            }
-                                        }
-                                    }
-                                    Rectangle {
-                                        x: 12px;
-                                        y: 12px;
-                                        width: round(64 * Look.scale) * 1px;
-                                        height: round(64 * Look.scale) * 1px;
-                                        border-radius: 10px;
-                                        background: Look.window;
-                                        clip: true;
-                                        opacity: card.available ? 1 : 0.45;
-                                        if card.has-icon: Image {
-                                            width: 100%;
-                                            height: 100%;
-                                            source: card.icon;
-                                            image-fit: fill;
-                                        }
-                                        if !card.has-icon: Glyph {
-                                            side: 30px;
-                                            stroke: Look.muted;
-                                            commands: Shape.games;
-                                        }
-                                    }
-                                    VerticalLayout {
-                                        x: 24px + round(64 * Look.scale) * 1px;
-                                        y: 12px;
-                                        width: parent.width - self.x - 12px;
-                                        height: round(64 * Look.scale) * 1px;
-                                        spacing: 4px;
-                                        alignment: center;
-                                        Text {
-                                            text: card.name;
-                                            color: Look.ink;
-                                            opacity: card.available ? 1 : 0.55;
-                                            font-weight: 700;
-                                            overflow: elide;
-                                        }
-                                        HorizontalLayout {
-                                            spacing: 6px;
-                                            alignment: start;
+                                    alignment: space-between;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        VerticalLayout {
+                                            alignment: center;
                                             Rectangle {
-                                                height: 20px * Look.scale;
-                                                width: badge-row.preferred-width;
-                                                border-radius: 6px;
-                                                background: card.available ? Look.nav : Look.line;
-                                                badge-row := HorizontalLayout {
-                                                    padding-left: 7px;
-                                                    padding-right: 7px;
-                                                    alignment: center;
-                                                    Text {
-                                                        text: card.launcher;
-                                                        color: Look.ink;
-                                                        font-size: 11px * Look.scale;
-                                                        font-weight: 600;
-                                                        vertical-alignment: center;
+                                                width: 18px;
+                                                height: 18px;
+                                                border-radius: 4px;
+                                                border-width: 1px;
+                                                border-color: root.saves-mod-whole ? Look.accent : Look.line;
+                                                background: root.saves-mod-whole ? Look.accent : Look.pane;
+                                                if root.saves-mod-whole: Glyph { side: 12px; stroke: Look.pane; commands: Shape.check; }
+                                                TouchArea {
+                                                    clicked => {
+                                                        root.saves-mod-whole = !root.saves-mod-whole;
+                                                        root.saves-toggle-mod-whole(root.saves-mod-whole);
                                                     }
                                                 }
                                             }
-                                            if card.detail != "": Text {
-                                                text: card.detail;
-                                                color: card.available ? Look.muted : #d13b3b;
-                                                font-size: Look.small;
-                                                vertical-alignment: center;
-                                                overflow: elide;
-                                                horizontal-stretch: 1;
-                                            }
                                         }
                                         Text {
-                                            text: card.size;
+                                            text: Say.t("Include whole game folder", "Incluir toda la carpeta del juego");
                                             color: Look.muted;
                                             font-size: Look.small;
-                                            overflow: elide;
+                                            vertical-alignment: center;
                                         }
                                     }
                                     HorizontalLayout {
-                                        x: 12px;
-                                        y: parent.height - 32px * Look.scale;
-                                        width: parent.width - 24px;
-                                        height: 26px * Look.scale;
-                                        spacing: 5px;
-                                        alignment: start;
-                                        opacity: hot ? 1 : 0;
-                                        animate opacity { duration: Look.quick; }
-                                        Rectangle {
-                                            visible: card.available && card.can-play;
-                                            width: self.visible ? play-row.preferred-width : 0px;
-                                            height: 24px * Look.scale;
-                                            border-radius: 6px;
-                                            background: play-touch.has-hover ? Look.accent.darker(0.1) : Look.accent;
-                                            play-row := HorizontalLayout {
-                                                padding-left: 9px;
-                                                padding-right: 9px;
-                                                spacing: 4px;
-                                                alignment: center;
-                                                VerticalLayout { alignment: center; Glyph { side: 12px; stroke: Look.pane; commands: Shape.play; } }
-                                                Text { text: Say.t("Play", "Jugar"); color: Look.pane; font-size: 11px * Look.scale; font-weight: 600; vertical-alignment: center; }
-                                            }
-                                            play-touch := TouchArea {
-                                                enabled: card.available && card.can-play && hot;
-                                                clicked => { root.game-action(card.id, "play"); }
-                                            }
-                                        }
-                                        Rectangle {
-                                            visible: card.available;
-                                            width: self.visible ? folder-row.preferred-width : 0px;
-                                            height: 24px * Look.scale;
-                                            border-radius: 6px;
-                                            background: folder-touch.has-hover ? Look.selected : Look.nav;
-                                            folder-row := HorizontalLayout {
-                                                padding-left: 7px;
-                                                padding-right: 8px;
-                                                spacing: 4px;
-                                                alignment: center;
-                                                VerticalLayout { alignment: center; Glyph { side: 12px; commands: Shape.folder; } }
-                                                Text { text: Say.t("Folder", "Carpeta"); color: Look.ink; font-size: 11px * Look.scale; font-weight: 600; vertical-alignment: center; }
-                                            }
-                                            folder-touch := TouchArea {
-                                                enabled: card.available && hot;
-                                                clicked => { root.game-action(card.id, "folder"); }
-                                            }
-                                        }
-                                        Rectangle {
-                                            visible: card.available && card.has-mods;
-                                            width: self.visible ? mods-row.preferred-width : 0px;
-                                            height: 24px * Look.scale;
-                                            border-radius: 6px;
-                                            background: mods-touch.has-hover ? Look.selected : Look.nav;
-                                            mods-row := HorizontalLayout {
-                                                padding-left: 7px;
-                                                padding-right: 8px;
-                                                spacing: 4px;
-                                                alignment: center;
-                                                VerticalLayout { alignment: center; Glyph { side: 12px; commands: Shape.mods; } }
-                                                Text { text: "Mods"; color: Look.ink; font-size: 11px * Look.scale; font-weight: 600; vertical-alignment: center; }
-                                            }
-                                            mods-touch := TouchArea {
-                                                enabled: card.available && card.has-mods && hot;
-                                                clicked => { root.game-action(card.id, "mods"); }
-                                            }
-                                        }
-                                        Rectangle {
-                                            visible: card.available && card.has-saves;
-                                            width: self.visible ? saves-row.preferred-width : 0px;
-                                            height: 24px * Look.scale;
-                                            border-radius: 6px;
-                                            background: saves-touch.has-hover ? Look.selected : Look.nav;
-                                            saves-row := HorizontalLayout {
-                                                padding-left: 7px;
-                                                padding-right: 8px;
-                                                spacing: 4px;
-                                                alignment: center;
-                                                VerticalLayout { alignment: center; Glyph { side: 12px; commands: Shape.saves; } }
-                                                Text { text: Say.t("Saved games", "Partidas"); color: Look.ink; font-size: 11px * Look.scale; font-weight: 600; vertical-alignment: center; }
-                                            }
-                                            saves-touch := TouchArea {
-                                                enabled: card.available && card.has-saves && hot;
-                                                clicked => { root.game-action(card.id, "saves"); }
-                                            }
-                                        }
-                                        Rectangle {
-                                            visible: card.available && card.minecraft && card.has-worlds;
-                                            width: self.visible ? worlds-row.preferred-width : 0px;
-                                            height: 24px * Look.scale;
-                                            border-radius: 6px;
-                                            background: worlds-touch.has-hover ? Look.selected : Look.nav;
-                                            worlds-row := HorizontalLayout {
-                                                padding-left: 7px;
-                                                padding-right: 8px;
-                                                spacing: 4px;
-                                                alignment: center;
-                                                VerticalLayout { alignment: center; Glyph { side: 12px; commands: Shape.worlds; } }
-                                                Text { text: Say.t("Worlds", "Mundos"); color: Look.ink; font-size: 11px * Look.scale; font-weight: 600; vertical-alignment: center; }
-                                            }
-                                            worlds-touch := TouchArea {
-                                                enabled: card.available && card.minecraft && card.has-worlds && hot;
-                                                clicked => { root.game-action(card.id, "worlds"); }
-                                            }
-                                        }
-                                        Rectangle {
-                                            visible: card.available && card.minecraft && card.has-resource-packs;
-                                            width: self.visible ? packs-row.preferred-width : 0px;
-                                            height: 24px * Look.scale;
-                                            border-radius: 6px;
-                                            background: packs-touch.has-hover ? Look.selected : Look.nav;
-                                            packs-row := HorizontalLayout {
-                                                padding-left: 7px;
-                                                padding-right: 8px;
-                                                spacing: 4px;
-                                                alignment: center;
-                                                VerticalLayout { alignment: center; Glyph { side: 12px; commands: Shape.packs; } }
-                                                Text { text: Say.t("Packs", "Paquetes"); color: Look.ink; font-size: 11px * Look.scale; font-weight: 600; vertical-alignment: center; }
-                                            }
-                                            packs-touch := TouchArea {
-                                                enabled: card.available && card.minecraft && card.has-resource-packs && hot;
-                                                clicked => { root.game-action(card.id, "resourcepacks"); }
-                                            }
-                                        }
-                                        Rectangle {
-                                            visible: card.available && card.minecraft && card.has-shaders;
-                                            width: self.visible ? shaders-row.preferred-width : 0px;
-                                            height: 24px * Look.scale;
-                                            border-radius: 6px;
-                                            background: shaders-touch.has-hover ? Look.selected : Look.nav;
-                                            shaders-row := HorizontalLayout {
-                                                padding-left: 7px;
-                                                padding-right: 8px;
-                                                spacing: 4px;
-                                                alignment: center;
-                                                VerticalLayout { alignment: center; Glyph { side: 12px; commands: Shape.sun; } }
-                                                Text { text: "Shaders"; color: Look.ink; font-size: 11px * Look.scale; font-weight: 600; vertical-alignment: center; }
-                                            }
-                                            shaders-touch := TouchArea {
-                                                enabled: card.available && card.minecraft && card.has-shaders && hot;
-                                                clicked => { root.game-action(card.id, "shaders"); }
-                                            }
+                                        spacing: 8px;
+                                        Plain { text: Say.t("Cancel", "Cancelar"); clicked => { root.saves-cancel-mod(); } }
+                                        Plain {
+                                            text: Say.t("Start backup", "Iniciar respaldo");
+                                            strong: true;
+                                            enabled: !root.saves-mod-calculating && (root.saves-mod-has-detected || root.saves-mod-whole);
+                                            clicked => { root.saves-start-mod(); }
                                         }
                                     }
                                 }
                             }
                         }
+                        if root.saves-restore-path != "": Rectangle {
+                            border-radius: 10px;
+                            background: Look.window;
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 8px;
+                                Text {
+                                    text: root.saves-restore-text;
+                                    color: Look.ink;
+                                    font-size: Look.small;
+                                    wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    alignment: end;
+                                    spacing: 8px;
+                                    Plain { text: Say.t("Cancel", "Cancelar"); clicked => { root.saves-cancel-restore(); } }
+                                    Plain { text: Say.t("Restore", "Restaurar"); strong: true; clicked => { root.saves-confirm-restore(); } }
+                                }
+                            }
+                        }
                     }
 
-                    if root.at-home && !root.show-space && !root.show-games: ScrollView {
+                    if root.at-home && !root.show-space: ScrollView {
                         content-width: self.width;
                         content-height: home.preferred-height;
                         home := VerticalLayout {
@@ -1509,17 +1325,45 @@ export component AppWindow inherits Window {
                         padding-top: 8px + content.crown;
                         Rectangle {
                             height: Look.row;
-                            for title[i] in [Say.t("Name", "Nombre"), root.mode == 1 ? Say.t("Deleted", "Borrado") : Say.t("Modified", "Modificado"), root.placed ? Say.t("Location", "Ubicación") : Say.t("Type", "Tipo"), Say.t("Size", "Tamaño")]: Rectangle {
-                                x: i == 0 ? 0px : i == 1 ? content.wide - content.tail : i == 2 ? content.wide - 118px * Look.scale - content.kind-part : content.wide - 118px * Look.scale;
-                                visible: i == 0 || i == 3 || (i == 1 ? content.dates : content.kinds);
-                                width: i == 0 ? content.wide - content.tail - 12px : i == 1 ? 146px * Look.scale : i == 2 ? content.kind-part - 4px : 110px * Look.scale;
-                                border-radius: 7px;
-                                background: title-touch.has-hover ? Look.hover : transparent;
-                                accessible-role: button;
-                                accessible-label: title;
-                                accessible-action-default => { root.set-sort(i); }
-                                Text { x: 12px; text: title + (root.sort == i ? (root.descending ? " ↓" : " ↑") : ""); color: Look.muted; font-size: Look.small; font-weight: 600; }
-                                title-touch := TouchArea { clicked => { if (root.sort == i) { root.set-descending(!root.descending); } else { root.set-sort(i); } } }
+                            if root.mode != 5: Rectangle {
+                                width: 100%;
+                                height: 100%;
+                                for title[i] in [Say.t("Name", "Nombre"), root.mode == 1 ? Say.t("Deleted", "Borrado") : root.mode == 6 ? Say.t("Date", "Fecha") : Say.t("Modified", "Modificado"), root.mode == 6 ? Say.t("Details", "Detalles") : root.placed ? Say.t("Location", "Ubicación") : Say.t("Type", "Tipo"), Say.t("Size", "Tamaño")]: Rectangle {
+                                    x: i == 0 ? 0px : i == 1 ? content.wide - content.tail : i == 2 ? content.wide - 118px * Look.scale - content.kind-part : content.wide - 118px * Look.scale;
+                                    visible: i == 0 || i == 3 || (i == 1 ? content.dates : content.kinds);
+                                    width: i == 0 ? content.wide - content.tail - 12px : i == 1 ? 146px * Look.scale : i == 2 ? content.kind-part - 4px : 110px * Look.scale;
+                                    border-radius: 7px;
+                                    background: title-touch.has-hover && root.mode != 6 ? Look.hover : transparent;
+                                    accessible-role: button;
+                                    accessible-label: title;
+                                    accessible-action-default => { if (root.mode != 6) { root.set-sort(i); } }
+                                    Text { x: 12px; text: title + (root.mode != 6 && root.sort == i ? (root.descending ? " ↓" : " ↑") : ""); color: Look.muted; font-size: Look.small; font-weight: 600; }
+                                    title-touch := TouchArea { clicked => { if (root.mode != 6) { if (root.sort == i) { root.set-descending(!root.descending); } else { root.set-sort(i); } } } }
+                                }
+                            }
+                            if root.mode == 5: Rectangle {
+                                width: 100%;
+                                height: 100%;
+                                for title[i] in [Say.t("Name", "Nombre"), Say.t("Launcher", "Lanzador"), Say.t("Size", "Tamaño"), Say.t("Last played", "Último jugado"), Say.t("Location", "Ubicación")]: Rectangle {
+                                    x: i == 0 ? 0px
+                                        : i == 1 ? content.wide - content.g-tail
+                                        : i == 2 ? content.wide - content.g-tail + 118px * Look.scale
+                                        : i == 3 ? content.wide - content.g-tail + 210px * Look.scale
+                                        : content.wide - content.g-loc-part;
+                                    visible: i <= 2 || (i == 3 ? content.g-played : content.g-loc);
+                                    width: i == 0 ? content.wide - content.g-tail - 12px
+                                        : i == 1 ? 114px * Look.scale
+                                        : i == 2 ? 88px * Look.scale
+                                        : i == 3 ? 132px * Look.scale
+                                        : content.g-loc-part;
+                                    border-radius: 7px;
+                                    background: gtitle-touch.has-hover ? Look.hover : transparent;
+                                    accessible-role: button;
+                                    accessible-label: title;
+                                    accessible-action-default => { root.set-sort(i); }
+                                    Text { x: 12px; text: title + (root.sort == i ? (root.descending ? " ↓" : " ↑") : ""); color: Look.muted; font-size: Look.small; font-weight: 600; overflow: elide; width: parent.width - 16px; }
+                                    gtitle-touch := TouchArea { clicked => { if (root.sort == i) { root.set-descending(!root.descending); } else { root.set-sort(i); } } }
+                                }
                             }
                         }
                         ScrollView {
@@ -1553,11 +1397,15 @@ export component AppWindow inherits Window {
                                     accessible-action-default => { root.open(i); }
                                     Image { x: 12px; width: round(22 * Look.scale) * 1px; height: round(22 * Look.scale) * 1px; source: root.renaming == i && root.rename-live ? root.rename-icon : item.icon; image-fit: fill; opacity: item.faded || item.gone ? 0.45 : 1; }
                                     if item.shortcut: ShortcutBadge { x: 11px; y: (parent.height + round(22 * Look.scale) * 1px) / 2 - self.height + 1px; icon-side: round(22 * Look.scale) * 1px; }
-                                    Text { x: 44px; width: parent.width - content.tail - 50px; text: item.name; color: item.gone || item.hidden ? Look.muted : Look.ink; font-size: Look.body; font-weight: 500; overflow: elide; visible: root.renaming != i; }
+                                    Text { x: 44px; width: parent.width - (root.mode == 5 ? content.g-tail : content.tail) - 50px; text: item.name; color: item.gone || item.hidden || item.faded ? Look.muted : Look.ink; font-size: Look.body; font-weight: 500; overflow: elide; visible: root.renaming != i; }
                                     if root.renaming == i && line.count > 0: NameBox { x: 38px; width: min(420px, parent.width - content.tail - 46px); height: parent.height - 4px; start: root.rename-start; end: root.rename-end; wrong: root.rename-wrong; typed(text) => { root.typing-name(text); } done(text) => { root.renamed(text); } cancel => { root.renamed(""); } }
-                                    if content.dates: Text { x: parent.width - content.tail + 22px * Look.scale; text: item.modified; color: item.hidden ? Look.muted.mix(Look.pane, 0.35) : Look.muted; }
-                                    if content.kinds: Text { x: parent.width - 96px * Look.scale - content.kind-part; width: content.kind-part - 16px * Look.scale; text: item.kind; color: item.hidden ? Look.muted.mix(Look.pane, 0.35) : Look.muted; overflow: elide; }
-                                    Text { x: parent.width - 96px * Look.scale; text: item.size; color: item.hidden ? Look.muted.mix(Look.pane, 0.35) : Look.muted; }
+                                    if root.mode != 5 && content.dates: Text { x: parent.width - content.tail + 22px * Look.scale; text: item.modified; color: item.hidden ? Look.muted.mix(Look.pane, 0.35) : Look.muted; }
+                                    if root.mode != 5 && content.kinds: Text { x: parent.width - 96px * Look.scale - content.kind-part; width: content.kind-part - 16px * Look.scale; text: item.kind; color: item.hidden ? Look.muted.mix(Look.pane, 0.35) : Look.muted; overflow: elide; }
+                                    if root.mode != 5: Text { x: parent.width - 96px * Look.scale; text: item.size; color: item.hidden ? Look.muted.mix(Look.pane, 0.35) : Look.muted; }
+                                    if root.mode == 5: Text { x: parent.width - content.g-tail + 12px; width: 102px * Look.scale; text: item.kind; color: Look.muted; overflow: elide; }
+                                    if root.mode == 5: Text { x: parent.width - content.g-tail + 130px * Look.scale; width: 80px * Look.scale; text: item.size; color: Look.muted; overflow: elide; }
+                                    if root.mode == 5 && content.g-played: Text { x: parent.width - content.g-tail + 222px * Look.scale; width: 120px * Look.scale; text: item.modified; color: Look.muted; overflow: elide; }
+                                    if root.mode == 5 && content.g-loc: Text { x: parent.width - content.g-loc-part + 12px; width: content.g-loc-part - 16px; text: item.extra; color: Look.muted; overflow: elide; }
                                 }
                             }
                         }
@@ -1661,22 +1509,37 @@ export component AppWindow inherits Window {
                     clip: true;
                     animate width { duration: root.sliding ? Look.soft : 0ms; easing: ease-out; }
                     Rectangle { x: 0px; width: 1px; background: Look.line; }
-                    if root.details && !root.painting && !root.at-home: VerticalLayout {
-                        x: 0px;
-                        width: 256px * Look.scale;
-                        padding: 18px;
-                        spacing: 14px;
-                        alignment: start;
-                        Rectangle {
-                            height: 150px;
-                            Image { width: 128px; height: 128px; source: root.fact-icon; image-fit: contain; }
-                            if root.fact-shortcut: ShortcutBadge { x: (parent.width - 128px) / 2; y: (parent.height + 128px) / 2 - self.height; icon-side: 128px; }
-                        }
-                        Text { text: root.fact-name; color: Look.ink; font-size: Look.title; font-weight: 700; wrap: word-wrap; }
-                        for fact in root.facts: HorizontalLayout {
-                            spacing: 8px;
-                            Text { width: 80px * Look.scale; text: fact.name; color: Look.muted; }
-                            Text { text: fact.value; color: Look.ink; wrap: char-wrap; horizontal-stretch: 1; }
+                    if root.details && !root.painting && !root.at-home: ScrollView {
+                        x: 1px;
+                        width: 256px * Look.scale - 1px;
+                        content-width: 256px * Look.scale - 1px;
+                        content-height: fact-body.preferred-height;
+                        fact-body := VerticalLayout {
+                            width: 256px * Look.scale - 1px;
+                            padding: 18px;
+                            spacing: 14px;
+                            alignment: start;
+                            Rectangle {
+                                height: 150px;
+                                Image { width: 128px; height: 128px; source: root.fact-icon; image-fit: contain; }
+                                if root.fact-shortcut: ShortcutBadge { x: (parent.width - 128px) / 2; y: (parent.height + 128px) / 2 - self.height; icon-side: 128px; }
+                            }
+                            Text { text: root.fact-name; color: Look.ink; font-size: Look.title; font-weight: 700; wrap: word-wrap; }
+                            for fact in root.facts: HorizontalLayout {
+                                spacing: 8px;
+                                Text { width: 92px * Look.scale; text: fact.name; color: Look.muted; wrap: word-wrap; }
+                                Text { text: fact.value; color: Look.ink; wrap: char-wrap; horizontal-stretch: 1; }
+                            }
+                            if root.fact-actions.length > 0: VerticalLayout {
+                                spacing: 6px;
+                                padding-top: 4px;
+                                for act in root.fact-actions: Plain {
+                                    width: 100%;
+                                    strong: act.primary;
+                                    text: act.label;
+                                    clicked => { root.fact-action(act.id); }
+                                }
+                            }
                         }
                     }
                     if root.painting: ScrollView {
@@ -1844,18 +1707,26 @@ export component AppWindow inherits Window {
                         padding-right: 6px;
                         padding-top: 6px;
                         padding-bottom: root.menu == 3 ? 0px : 6px;
-                    if root.menu == 1: VerticalLayout {
+                    if root.menu == 1 && root.mode != 5: VerticalLayout {
                         for text[i] in [Say.t("Name", "Nombre"), Say.t("Modified", "Modificado"), Say.t("Type", "Tipo"), Say.t("Size", "Tamaño")]: Choice { text: text; shape: i == 0 ? Shape.letters : i == 1 ? Shape.calendar : i == 2 ? Shape.shapes : Shape.bars; checkable: true; first: i == 0; by-key: root.menu-by-key; checked: root.sort == i; clicked => { root.close-menu(); root.set-sort(i); } }
                         Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
                         Choice { text: Say.t("Ascending", "Ascendente"); shape: Shape.up; checkable: true; checked: !root.descending; clicked => { root.close-menu(); root.set-descending(false); } }
                         Choice { text: Say.t("Descending", "Descendente"); shape: Shape.arrow-down; checkable: true; checked: root.descending; clicked => { root.close-menu(); root.set-descending(true); } }
                     }
+                    if root.menu == 1 && root.mode == 5: VerticalLayout {
+                        for text[i] in [Say.t("Name", "Nombre"), Say.t("Launcher", "Lanzador"), Say.t("Size", "Tamaño"), Say.t("Last played", "Último jugado"), Say.t("Location", "Ubicación")]: Choice { text: text; shape: i == 0 ? Shape.letters : i == 1 ? Shape.shapes : i == 2 ? Shape.bars : i == 3 ? Shape.calendar : Shape.folder; checkable: true; first: i == 0; by-key: root.menu-by-key; checked: root.sort == i; clicked => { root.close-menu(); root.set-sort(i); } }
+                        Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
+                        Choice { text: Say.t("Ascending", "Ascendente"); shape: Shape.up; checkable: true; checked: !root.descending; clicked => { root.close-menu(); root.set-descending(false); } }
+                        Choice { text: Say.t("Descending", "Descendente"); shape: Shape.arrow-down; checkable: true; checked: root.descending; clicked => { root.close-menu(); root.set-descending(true); } }
+                        Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
+                        Choice { text: Say.t("Group by launcher", "Agrupar por lanzador"); shape: Shape.grid; checkable: true; checked: root.games-grouped; clicked => { root.close-menu(); root.set-games-grouped(!root.games-grouped); } }
+                    }
                     if root.menu == 2: VerticalLayout {
                         for text[i] in [Say.t("Extra large icons", "Iconos muy grandes"), Say.t("Large icons", "Iconos grandes"), Say.t("Medium icons", "Iconos medianos"), Say.t("Small icons", "Iconos pequeños"), Say.t("Details", "Detalles")]: Choice { text: text; shape: i == 0 ? Shape.square : i == 1 ? Shape.grid : i == 2 ? Shape.tiles : i == 3 ? Shape.compact : Shape.details; checkable: true; first: i == 0; by-key: root.menu-by-key; checked: root.view == i; clicked => { root.close-menu(); root.set-view(i); } }
-                        Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
-                        Choice { text: Say.t("Folder sizes", "Tamaño de carpetas"); shape: Shape.folder-size; checkable: true; checked: root.folder-sizes; clicked => { root.close-menu(); root.set-folder-sizes(!root.folder-sizes); } }
-                        Choice { text: Say.t("Hidden files", "Archivos ocultos"); shape: Shape.hidden; checkable: true; checked: root.hidden-files; clicked => { root.close-menu(); root.set-hidden-files(!root.hidden-files); } }
-                        Choice { text: Say.t("File extensions", "Extensiones de archivo"); shape: Shape.extension; checkable: true; checked: root.file-extensions; clicked => { root.close-menu(); root.set-file-extensions(!root.file-extensions); } }
+                        if root.plain-folder: Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
+                        if root.plain-folder: Choice { text: Say.t("Folder sizes", "Tamaño de carpetas"); shape: Shape.folder-size; checkable: true; checked: root.folder-sizes; clicked => { root.close-menu(); root.set-folder-sizes(!root.folder-sizes); } }
+                        if root.plain-folder: Choice { text: Say.t("Hidden files", "Archivos ocultos"); shape: Shape.hidden; checkable: true; checked: root.hidden-files; clicked => { root.close-menu(); root.set-hidden-files(!root.hidden-files); } }
+                        if root.plain-folder: Choice { text: Say.t("File extensions", "Extensiones de archivo"); shape: Shape.extension; checkable: true; checked: root.file-extensions; clicked => { root.close-menu(); root.set-file-extensions(!root.file-extensions); } }
                     }
                     if root.menu == 3 && root.selected >= 0: VerticalLayout {
                         HorizontalLayout {
@@ -2107,22 +1978,35 @@ export component AppWindow inherits Window {
                     if root.menu == 4: VerticalLayout {
                         Choice { text: Say.t("Unpin from sidebar", "Quitar de la barra lateral"); shape: Shape.unpin; first: true; by-key: root.menu-by-key; clicked => { root.close-menu(); root.unpin(root.menu-place); } }
                     }
-                    if root.menu == 6 && root.menu-game >= 0 && root.menu-game < root.game-cards.length: VerticalLayout {
-                        property <GameCard> g: root.game-cards[root.menu-game];
-                        Choice { text: Say.t("Open game folder", "Abrir carpeta del juego"); shape: Shape.folder; enabled: g.available; first: true; by-key: root.menu-by-key; clicked => { root.close-menu(); root.game-action(g.id, "folder"); } }
+                    if root.menu == 6 && root.menu-game-state.id != "": VerticalLayout {
+                        property <GameMenuState> g: root.menu-game-state;
+                        if g.can-play: Choice { text: Say.t("Play", "Jugar"); shape: Shape.play; enabled: g.available; first: true; by-key: root.menu-by-key; clicked => { root.close-menu(); root.game-action(g.id, "play"); } }
+                        Choice { text: Say.t("Open game folder", "Abrir carpeta del juego"); shape: Shape.folder; key: "Enter"; enabled: g.available; first: !g.can-play; by-key: root.menu-by-key; clicked => { root.close-menu(); root.game-action(g.id, "folder"); } }
+                        Choice { text: Say.t("Quick look", "Vista rápida"); shape: Shape.search; key: Say.t("Space", "Espacio"); clicked => { root.close-menu(); root.quick-look(); } }
+                        Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
+                        Choice { text: Say.t("Saved games", "Partidas guardadas"); shape: Shape.saves; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "saves"); } }
                         if g.has-mods: Choice { text: Say.t("Open mods folder", "Abrir carpeta de mods"); shape: Shape.mods; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "mods"); } }
                         if g.minecraft && g.has-worlds: Choice { text: Say.t("Worlds", "Mundos"); shape: Shape.worlds; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "worlds"); } }
                         if g.minecraft && g.has-resource-packs: Choice { text: Say.t("Resource packs", "Paquetes de recursos"); shape: Shape.packs; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "resourcepacks"); } }
                         if g.minecraft && g.has-shaders: Choice { text: "Shaders"; shape: Shape.sun; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "shaders"); } }
-                        if g.has-saves: Choice { text: Say.t("Saved games", "Partidas guardadas"); shape: Shape.saves; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "saves"); } }
-                        if !g.has-saves: Choice { text: Say.t("Set save folder...", "Elegir carpeta de partidas..."); shape: Shape.saves; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "saves"); } }
                         if g.has-saves: Choice { text: Say.t("Back up saves", "Respaldar partidas"); shape: Shape.saves; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "backup-saves"); } }
                         Choice { text: Say.t("Back up before modding", "Respaldo antes de modear"); shape: Shape.mods; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "backup-mods"); } }
-                        if g.can-play: Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
-                        if g.can-play: Choice { text: Say.t("Play", "Jugar"); shape: Shape.play; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "play"); } }
                         Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
-                        Choice { text: Say.t("Copy path", "Copiar ruta"); shape: Shape.link; clicked => { root.close-menu(); root.game-action(g.id, "copy-path"); } }
-                        Choice { text: Say.t("Properties", "Propiedades"); shape: Shape.info; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "properties"); } }
+                        Choice { text: Say.t("Copy path", "Copiar ruta"); shape: Shape.link; key: Say.t("Ctrl+Shift+C", "Ctrl+Mayús+C"); clicked => { root.close-menu(); root.game-action(g.id, "copy-path"); } }
+                        Choice { text: Say.t("Properties", "Propiedades"); shape: Shape.info; key: "Alt+Enter"; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "properties"); } }
+                    }
+                    if root.menu == 7 && root.menu-save-state.kind > 0: VerticalLayout {
+                        property <SaveMenuState> s: root.menu-save-state;
+                        if s.kind == 1: Choice { text: Say.t("Open folder", "Abrir carpeta"); shape: Shape.folder; key: "Enter"; first: true; by-key: root.menu-by-key; clicked => { root.close-menu(); root.save-item-action("open", s.path); } }
+                        if s.kind == 1 && s.probable: Choice { text: Say.t("Confirm save folder", "Confirmar carpeta"); shape: Shape.check; clicked => { root.close-menu(); root.save-item-action("confirm", s.path); } }
+                        if s.kind == 1: Choice { text: Say.t("Remove from list", "Quitar de la lista"); shape: Shape.trash; clicked => { root.close-menu(); root.save-item-action("remove", s.path); } }
+                        if s.kind == 1: Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
+                        if s.kind == 1: Choice { text: Say.t("Back up saves", "Respaldar partidas"); shape: Shape.saves; clicked => { root.close-menu(); root.saves-backup(); } }
+                        if s.kind == 1: Choice { text: Say.t("Copy path", "Copiar ruta"); shape: Shape.link; clicked => { root.close-menu(); root.save-item-action("copy-path", s.path); } }
+                        if s.kind == 1: Choice { text: Say.t("Properties", "Propiedades"); shape: Shape.info; clicked => { root.close-menu(); root.save-item-action("properties", s.path); } }
+                        if s.kind == 2: Choice { text: Say.t("Restore...", "Restaurar..."); shape: Shape.undo; first: true; by-key: root.menu-by-key; clicked => { root.close-menu(); root.save-item-action("restore", s.path); } }
+                        if s.kind == 2: Choice { text: Say.t("Open backup folder", "Abrir carpeta del respaldo"); shape: Shape.folder; clicked => { root.close-menu(); root.save-item-action("open", s.path); } }
+                        if s.kind == 2: Choice { text: Say.t("Copy path", "Copiar ruta"); shape: Shape.link; clicked => { root.close-menu(); root.save-item-action("copy-path", s.path); } }
                     }
                     }
                 }
@@ -3366,328 +3250,6 @@ export component ExtractRatioWindow inherits Window {
     }
 }
 
-export component GameSavesWindow inherits Window {
-    in property <string> game-name;
-    in property <[SaveEntry]> save-folders;
-    in property <[BackupItem]> backups;
-    in property <string> mod-summary;
-    in property <bool> mod-confirm-open;
-    in property <bool> mod-calculating;
-    in property <string> mod-size-text;
-    in property <bool> mod-has-detected;
-    in-out property <bool> mod-include-whole;
-    in property <string> restore-confirm-path;
-    in property <string> restore-confirm-label;
-    callback open-folder(string);
-    callback confirm-save(string);
-    callback remove-save(string);
-    callback add-save-folder;
-    callback backup-saves;
-    callback prepare-mod-backup;
-    callback toggle-mod-whole(bool);
-    callback start-mod-backup;
-    callback cancel-mod-backup;
-    callback ask-restore(string, string);
-    callback confirm-restore;
-    callback cancel-restore;
-    callback dismiss;
-
-    title: root.game-name;
-    no-frame: true;
-    default-font-family: "Figtree";
-    default-font-size: Look.body;
-    background: Look.window;
-    width: 620px * Look.scale;
-    height: 540px * Look.scale;
-
-    FocusScope {
-        width: 100%;
-        height: 100%;
-        key-pressed(event) => {
-            if (event.text == Key.Escape) {
-                if (root.restore-confirm-path != "") {
-                    root.cancel-restore();
-                } else if (root.mod-confirm-open) {
-                    root.cancel-mod-backup();
-                } else {
-                    root.dismiss();
-                }
-                return accept;
-            }
-            return reject;
-        }
-        Rectangle {
-            width: 100%;
-            height: 100%;
-            background: Look.window;
-            border-width: 1px;
-            border-color: Look.line;
-            VerticalLayout {
-                Rectangle {
-                    height: 36px;
-                    WindowMoveArea {
-                        HorizontalLayout {
-                            padding-left: 14px;
-                            padding-right: 52px;
-                            spacing: 8px;
-                            alignment: start;
-                            VerticalLayout { alignment: center; Glyph { side: 16px; commands: Shape.saves; } }
-                            Text {
-                                text: root.game-name + " — " + Say.t("Saved games & backups", "Partidas guardadas y respaldos");
-                                color: Look.ink;
-                                font-weight: 600;
-                                vertical-alignment: center;
-                                overflow: elide;
-                                horizontal-stretch: 1;
-                            }
-                        }
-                    }
-                    Caption { x: parent.width - 46px; y: 0px; height: 34px; shape: Shape.close; danger: true; label: Say.t("Close", "Cerrar"); clicked => { root.dismiss(); } }
-                }
-                ScrollView {
-                    vertical-stretch: 1;
-                    content-width: self.width;
-                    content-height: body.preferred-height;
-                    body := VerticalLayout {
-                        width: 100%;
-                        padding: 14px;
-                        spacing: 12px;
-                        alignment: start;
-                        Rectangle {
-                            border-radius: 12px;
-                            border-width: 1px;
-                            border-color: Look.line;
-                            background: Look.pane;
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 10px;
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    Text {
-                                        text: Say.t("Save folders", "Carpetas de partidas");
-                                        color: Look.ink;
-                                        font-weight: 700;
-                                        vertical-alignment: center;
-                                        horizontal-stretch: 1;
-                                    }
-                                    Plain { text: Say.t("Add folder...", "Añadir carpeta..."); clicked => { root.add-save-folder(); } }
-                                    Plain { text: Say.t("Back up saves", "Respaldar partidas"); strong: true; enabled: root.save-folders.length > 0; clicked => { root.backup-saves(); } }
-                                }
-                                if root.save-folders.length == 0: Text {
-                                    text: Say.t("No save folders detected yet. Use \"Add folder...\" to set one by hand.", "No se detectaron carpetas de partidas. Usa \"Añadir carpeta...\" para elegir una.");
-                                    color: Look.muted;
-                                    font-size: Look.small;
-                                    wrap: word-wrap;
-                                }
-                                for entry in root.save-folders: Rectangle {
-                                    border-radius: 8px;
-                                    background: Look.nav;
-                                    HorizontalLayout {
-                                        padding: 8px;
-                                        spacing: 8px;
-                                        VerticalLayout {
-                                            horizontal-stretch: 1;
-                                            spacing: 3px;
-                                            Text {
-                                                text: entry.path;
-                                                color: Look.ink;
-                                                font-size: Look.small;
-                                                overflow: elide;
-                                            }
-                                            HorizontalLayout {
-                                                spacing: 6px;
-                                                alignment: start;
-                                                Rectangle {
-                                                    border-radius: 4px;
-                                                    background: entry.probable ? Look.hover : Look.selected;
-                                                    HorizontalLayout {
-                                                        padding-left: 6px;
-                                                        padding-right: 6px;
-                                                        padding-top: 1px;
-                                                        padding-bottom: 1px;
-                                                        Text {
-                                                            text: entry.confidence;
-                                                            color: entry.probable ? Look.ink : Look.accent;
-                                                            font-size: 10px * Look.scale;
-                                                            font-weight: 600;
-                                                        }
-                                                    }
-                                                }
-                                                Text {
-                                                    text: entry.method;
-                                                    color: Look.muted;
-                                                    font-size: 10px * Look.scale;
-                                                    vertical-alignment: center;
-                                                    overflow: elide;
-                                                }
-                                            }
-                                        }
-                                        VerticalLayout {
-                                            alignment: center;
-                                            HorizontalLayout {
-                                                spacing: 4px;
-                                                if entry.probable: Plain { text: Say.t("Confirm", "Confirmar"); clicked => { root.confirm-save(entry.path); } }
-                                                Plain { text: Say.t("Open", "Abrir"); clicked => { root.open-folder(entry.path); } }
-                                                Plain { text: Say.t("Remove", "Quitar"); clicked => { root.remove-save(entry.path); } }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        Rectangle {
-                            border-radius: 12px;
-                            border-width: 1px;
-                            border-color: Look.line;
-                            background: Look.pane;
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 10px;
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        spacing: 2px;
-                                        Text { text: Say.t("Safe modding snapshot", "Respaldo antes de modear"); color: Look.ink; font-weight: 700; }
-                                        Text { text: root.mod-summary; color: Look.muted; font-size: Look.small; wrap: word-wrap; }
-                                    }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Plain { text: Say.t("Back up before modding", "Respaldo antes de modear"); clicked => { root.prepare-mod-backup(); } }
-                                    }
-                                }
-                                if root.mod-confirm-open: Rectangle {
-                                    border-radius: 8px;
-                                    background: Look.nav;
-                                    VerticalLayout {
-                                        padding: 10px;
-                                        spacing: 8px;
-                                        Text {
-                                            text: root.mod-calculating
-                                                ? Say.t("Calculating size...", "Calculando tamaño...")
-                                                : root.mod-size-text;
-                                            color: Look.ink;
-                                            font-size: Look.small;
-                                            wrap: word-wrap;
-                                        }
-                                        HorizontalLayout {
-                                            spacing: 8px;
-                                            alignment: start;
-                                            Rectangle {
-                                                width: 18px;
-                                                height: 18px;
-                                                border-radius: 4px;
-                                                border-width: 1px;
-                                                border-color: root.mod-include-whole ? Look.accent : Look.line;
-                                                background: root.mod-include-whole ? Look.accent : Look.pane;
-                                                if root.mod-include-whole: Glyph { side: 12px; stroke: Look.pane; commands: Shape.check; }
-                                                TouchArea {
-                                                    clicked => {
-                                                        root.mod-include-whole = !root.mod-include-whole;
-                                                        root.toggle-mod-whole(root.mod-include-whole);
-                                                    }
-                                                }
-                                            }
-                                            Text {
-                                                text: Say.t("Include whole game folder instead of only mod folders", "Incluir toda la carpeta del juego en vez de solo los mods");
-                                                color: Look.muted;
-                                                font-size: Look.small;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                        HorizontalLayout {
-                                            alignment: end;
-                                            spacing: 8px;
-                                            Plain { text: Say.t("Cancel", "Cancelar"); clicked => { root.cancel-mod-backup(); } }
-                                            Plain {
-                                                text: Say.t("Start backup", "Iniciar respaldo");
-                                                strong: true;
-                                                enabled: !root.mod-calculating && (root.mod-has-detected || root.mod-include-whole);
-                                                clicked => { root.start-mod-backup(); }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        Rectangle {
-                            border-radius: 12px;
-                            border-width: 1px;
-                            border-color: Look.line;
-                            background: Look.pane;
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 10px;
-                                Text { text: Say.t("Backups", "Respaldos"); color: Look.ink; font-weight: 700; }
-                                if root.restore-confirm-path != "": Rectangle {
-                                    border-radius: 8px;
-                                    background: Look.nav;
-                                    VerticalLayout {
-                                        padding: 10px;
-                                        spacing: 8px;
-                                        Text {
-                                            text: root.restore-confirm-label;
-                                            color: Look.ink;
-                                            font-size: Look.small;
-                                            wrap: word-wrap;
-                                        }
-                                        HorizontalLayout {
-                                            alignment: end;
-                                            spacing: 8px;
-                                            Plain { text: Say.t("Cancel", "Cancelar"); clicked => { root.cancel-restore(); } }
-                                            Plain { text: Say.t("Restore", "Restaurar"); strong: true; clicked => { root.confirm-restore(); } }
-                                        }
-                                    }
-                                }
-                                if root.backups.length == 0: Text {
-                                    text: Say.t("No backups created yet.", "Todavía no hay respaldos.");
-                                    color: Look.muted;
-                                    font-size: Look.small;
-                                }
-                                for item in root.backups: Rectangle {
-                                    border-radius: 8px;
-                                    background: Look.nav;
-                                    HorizontalLayout {
-                                        padding: 8px;
-                                        spacing: 8px;
-                                        VerticalLayout {
-                                            horizontal-stretch: 1;
-                                            spacing: 2px;
-                                            HorizontalLayout {
-                                                spacing: 6px;
-                                                alignment: start;
-                                                Rectangle {
-                                                    border-radius: 4px;
-                                                    background: Look.selected;
-                                                    HorizontalLayout {
-                                                        padding-left: 6px;
-                                                        padding-right: 6px;
-                                                        padding-top: 1px;
-                                                        padding-bottom: 1px;
-                                                        Text { text: item.kind; color: Look.accent; font-size: 10px * Look.scale; font-weight: 600; }
-                                                    }
-                                                }
-                                                Text { text: item.date; color: Look.ink; font-size: Look.small; font-weight: 600; vertical-alignment: center; }
-                                            }
-                                            Text { text: item.size + " · " + item.files; color: Look.muted; font-size: 10px * Look.scale; }
-                                        }
-                                        VerticalLayout {
-                                            alignment: center;
-                                            Plain { text: Say.t("Restore", "Restaurar"); clicked => { root.ask-restore(item.path, item.date); } }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 export component QuickLookWindow inherits Window {
     in property <string> item-name;
     in property <string> counter-text;
@@ -3942,8 +3504,8 @@ export component QuickLookWindow inherits Window {
                                 HorizontalLayout {
                                     alignment: center;
                                     if root.has-fallback-icon: Image {
-                                        width: 96px;
-                                        height: 96px;
+                                        width: root.summary-text != "" ? 160px : 96px;
+                                        height: root.summary-text != "" ? 160px : 96px;
                                         source: root.fallback-icon;
                                         image-fit: contain;
                                     }
@@ -3966,6 +3528,13 @@ export component QuickLookWindow inherits Window {
                                     spacing: 16px;
                                     if root.fallback-size != "": Text { text: root.fallback-size; color: Look.ink; font-size: Look.small; }
                                     if root.fallback-modified != "": Text { text: root.fallback-modified; color: Look.muted; font-size: Look.small; }
+                                }
+                                if root.summary-text != "": Text {
+                                    text: root.summary-text;
+                                    color: Look.muted;
+                                    font-size: Look.small;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
                                 }
                             }
                         }

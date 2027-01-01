@@ -29,6 +29,10 @@ pub struct Settings {
     pub compress_level: String,
     pub progress_details: BTreeMap<String, bool>,
     pub window_positions: BTreeMap<String, WindowPos>,
+    pub games_view: i32,
+    pub games_sort: i32,
+    pub games_descending: bool,
+    pub games_group_launcher: bool,
 }
 
 impl Default for Settings {
@@ -52,6 +56,10 @@ impl Default for Settings {
             compress_level: "normal".to_string(),
             progress_details: BTreeMap::new(),
             window_positions: BTreeMap::new(),
+            games_view: 1,
+            games_sort: 3,
+            games_descending: true,
+            games_group_launcher: false,
         }
     }
 }
