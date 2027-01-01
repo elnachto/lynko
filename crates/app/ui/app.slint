@@ -105,6 +105,15 @@ export component AppWindow inherits Window {
     in property <bool> fact-shortcut;
     in property <string> fact-name;
     in property <[Fact]> facts;
+    in property <int> fact-preview-mode;
+    in property <image> fact-preview-image;
+    in property <string> fact-preview-note;
+    in property <string> fact-preview-summary;
+    in property <string> fact-preview-size;
+    in property <[CodeLine]> fact-preview-lines;
+    in property <[PreviewRow]> fact-preview-rows;
+    in property <bool> fact-preview-can-ql;
+    in property <bool> fact-quicklook-hint;
     in property <[Shortcut]> shortcuts;
     in property <int> marked;
     in property <bool> can-paste;
@@ -151,6 +160,10 @@ export component AppWindow inherits Window {
     in-out property <string> filter <=> filter-input.text;
     in-out property <int> menu;
     in-out property <bool> help;
+    changed menu => { root.details-overlay-changed(); }
+    changed painting => { root.details-overlay-changed(); }
+    changed sliding => { root.details-overlay-changed(); }
+    changed at-home => { root.details-overlay-changed(); }
     in-out property <length> offset;
     in property <int> plan;
     out property <Shaped> shape: { plan: plan, columns: columns, cell: cell-height / 1px, head: 38 * Look.scale };
@@ -264,6 +277,8 @@ export component AppWindow inherits Window {
     callback saves-cancel-restore;
     callback mod-backup-selected;
     callback quick-look;
+    callback details-preview-sync(float, float, float, float, float);
+    callback details-overlay-changed;
 
     property <length> cell-width: view == 0 ? 196px : view == 1 ? 148px : view == 2 ? 112px * Look.scale : 236px * Look.scale;
     property <length> cell-height: view < 3 ? icon-side + 24px + 34px * Look.scale : view == 3 ? 32px * Look.scale : Look.row;
@@ -273,7 +288,7 @@ export component AppWindow inherits Window {
     property <length> click-x;
     property <length> click-y;
     property <bool> closing;
-    property <bool> sliding;
+    out property <bool> sliding;
     property <bool> lassoing;
     property <length> lasso-x;
     property <length> lasso-y;
@@ -310,7 +325,7 @@ export component AppWindow inherits Window {
     property <duration> help-started;
     property <float> help-part: help-moving ? clamp((animation-tick() - help-started) / 180ms, 0, 1) : 1;
     property <float> help-shown: 1 - (1 - help-part) * (1 - help-part) * (1 - help-part);
-    changed help => { if (root.help) { root.help-started = animation-tick(); root.help-moving = Look.motion; } }
+    changed help => { if (root.help) { root.help-started = animation-tick(); root.help-moving = Look.motion; } root.details-overlay-changed(); }
     changed help-part => { if (root.help-part >= 1) { root.help-moving = false; } }
     changed menu-part => { if (root.menu-part >= 1) { root.menu-moving = false; } }
     property <duration> started;
@@ -1503,7 +1518,7 @@ export component AppWindow inherits Window {
                     }
                     if !root.at-home && root.message != "" && !root.needs-permit: Text { y: 70px + content.crown; width: parent.width - 40px; text: root.message; color: Look.muted; font-size: Look.title; horizontal-alignment: center; wrap: word-wrap; }
                 }
-                Rectangle {
+                side-panel := Rectangle {
                     property <bool> shown: root.painting || (root.details && !root.at-home);
                     width: shown ? (root.painting ? 300px : 256px) * Look.scale : 0px;
                     background: Look.pane;
@@ -1518,12 +1533,171 @@ export component AppWindow inherits Window {
                         fact-body := VerticalLayout {
                             width: 256px * Look.scale - 1px;
                             padding: 18px;
-                            spacing: 14px;
+                            spacing: 12px;
                             alignment: start;
-                            Rectangle {
-                                height: 150px;
-                                Image { width: 128px; height: 128px; source: root.fact-icon; image-fit: contain; }
-                                if root.fact-shortcut: ShortcutBadge { x: (parent.width - 128px) / 2; y: (parent.height + 128px) / 2 - self.height; icon-side: 128px; }
+                            detail-preview := Rectangle {
+                                height: root.fact-preview-mode == 0 ? 150px : root.fact-preview-mode == 5 ? 200px * Look.scale : 182px * Look.scale;
+                                border-radius: root.fact-preview-mode == 0 ? 0px : 10px;
+                                border-width: root.fact-preview-mode == 0 ? 0px : 1px;
+                                border-color: Look.line;
+                                background: root.fact-preview-mode == 0 ? transparent : Look.window;
+                                clip: true;
+                                property <float> bx: self.absolute-position.x / 1px;
+                                property <float> by: self.absolute-position.y / 1px;
+                                property <float> bw: self.width / 1px;
+                                property <float> bh: self.height / 1px;
+                                init => { root.details-preview-sync(self.bx, self.by, self.bw, self.bh, side-panel.absolute-position.y / 1px); }
+                                changed bx => { root.details-preview-sync(self.bx, self.by, self.bw, self.bh, side-panel.absolute-position.y / 1px); }
+                                changed by => { root.details-preview-sync(self.bx, self.by, self.bw, self.bh, side-panel.absolute-position.y / 1px); }
+                                changed bw => { root.details-preview-sync(self.bx, self.by, self.bw, self.bh, side-panel.absolute-position.y / 1px); }
+                                changed bh => { root.details-preview-sync(self.bx, self.by, self.bw, self.bh, side-panel.absolute-position.y / 1px); }
+
+                                if root.fact-preview-mode == 0: Image { width: 128px; height: 128px; source: root.fact-icon; image-fit: contain; }
+                                if root.fact-preview-mode == 0 && root.fact-shortcut: ShortcutBadge { x: (parent.width - 128px) / 2; y: (parent.height + 128px) / 2 - self.height; icon-side: 128px; }
+
+                                if root.fact-preview-mode == 1: Image {
+                                    x: 6px;
+                                    y: 6px;
+                                    width: parent.width - 12px;
+                                    height: parent.height - 12px;
+                                    source: root.fact-preview-image;
+                                    image-fit: contain;
+                                }
+
+                                if root.fact-preview-mode == 2: VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 1px;
+                                    alignment: start;
+                                    for line in root.fact-preview-lines: HorizontalLayout {
+                                        spacing: 0px;
+                                        alignment: start;
+                                        height: 13px * Look.scale;
+                                        for span in line.spans: Text {
+                                            text: span.text;
+                                            font-family: "Consolas";
+                                            font-size: 10px * Look.scale;
+                                            color: span.tone == 1 ? Look.accent
+                                                : span.tone == 2 ? Look.muted
+                                                : span.tone == 3 ? (Look.dark ? #e2b86b : #9c5d0b)
+                                                : span.tone == 4 ? (Look.dark ? #7cc4fa : #1b65a8)
+                                                : Look.ink;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                if root.fact-preview-mode == 3 || root.fact-preview-mode == 4: VerticalLayout {
+                                    padding: 9px;
+                                    spacing: 5px;
+                                    alignment: start;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            text: root.fact-preview-summary;
+                                            color: Look.ink;
+                                            font-size: 11px * Look.scale;
+                                            font-weight: 600;
+                                            overflow: elide;
+                                            horizontal-stretch: 1;
+                                        }
+                                        if root.fact-preview-size != "": Text {
+                                            text: root.fact-preview-size;
+                                            color: Look.accent;
+                                            font-size: 11px * Look.scale;
+                                            font-weight: 600;
+                                        }
+                                    }
+                                    Rectangle { height: 1px; background: Look.line; }
+                                    for item in root.fact-preview-rows: HorizontalLayout {
+                                        spacing: 6px;
+                                        height: 18px * Look.scale;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Glyph {
+                                                side: 12px;
+                                                stroke: item.is-dir ? Look.accent : Look.muted;
+                                                commands: item.is-dir ? Shape.folder-size : Shape.extension;
+                                            }
+                                        }
+                                        Text {
+                                            text: item.name;
+                                            color: Look.ink;
+                                            font-size: 11px * Look.scale;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                            horizontal-stretch: 1;
+                                        }
+                                        Text {
+                                            text: item.detail;
+                                            color: Look.muted;
+                                            font-size: 10px * Look.scale;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                if root.fact-preview-can-ql && root.fact-preview-mode != 5: TouchArea {
+                                    double-clicked => { Tip.hide(); root.quick-look(); }
+                                    changed has-hover => {
+                                        if (self.has-hover) {
+                                            Tip.arm(
+                                                Say.t("Press Space for quick look", "Presiona Espacio para la vista rápida"),
+                                                detail-preview.absolute-position.x,
+                                                detail-preview.absolute-position.y,
+                                                detail-preview.width,
+                                                detail-preview.height
+                                            );
+                                        } else {
+                                            Tip.hide();
+                                        }
+                                    }
+                                }
+                            }
+                            if root.fact-preview-note != "": Text {
+                                text: root.fact-preview-note;
+                                color: Look.muted;
+                                font-size: 11px * Look.scale;
+                                horizontal-alignment: center;
+                                overflow: elide;
+                            }
+                            if root.fact-quicklook-hint: hint-box := Rectangle {
+                                height: hint-row.preferred-height;
+                                border-radius: 7px;
+                                background: hint-touch.has-hover ? Look.hover : Look.window;
+                                animate background { duration: Look.quick; }
+                                accessible-role: button;
+                                accessible-label: Say.t("Press Space for quick look", "Presiona Espacio para la vista rápida");
+                                accessible-action-default => { root.quick-look(); }
+                                hint-row := HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    padding-top: 5px;
+                                    padding-bottom: 5px;
+                                    alignment: center;
+                                    Text {
+                                        text: Say.t("Press Space for quick look", "Presiona Espacio para la vista rápida");
+                                        color: Look.muted;
+                                        font-size: 11px * Look.scale;
+                                        horizontal-alignment: center;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                hint-touch := TouchArea {
+                                    clicked => { Tip.hide(); root.quick-look(); }
+                                    changed has-hover => {
+                                        if (self.has-hover) {
+                                            Tip.arm(
+                                                Say.t("Press Space for quick look", "Presiona Espacio para la vista rápida"),
+                                                hint-box.absolute-position.x,
+                                                hint-box.absolute-position.y,
+                                                hint-box.width,
+                                                hint-box.height
+                                            );
+                                        } else {
+                                            Tip.hide();
+                                        }
+                                    }
+                                }
                             }
                             Text { text: root.fact-name; color: Look.ink; font-size: Look.title; font-weight: 700; wrap: word-wrap; }
                             for fact in root.facts: HorizontalLayout {

@@ -165,6 +165,8 @@ impl PreviewHost {
 
     pub fn resize(&self, _rect: (i32, i32, i32, i32)) {}
 
+    pub fn set_visible(&self, _visible: bool) {}
+
     pub fn stop(self) {}
 }
 

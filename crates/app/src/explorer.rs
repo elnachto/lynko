@@ -329,6 +329,38 @@ struct QuickLookState {
     host_timeout: slint::Timer,
 }
 
+struct DetailsPreviewState {
+    turn: u64,
+    pending_path: Option<String>,
+    loaded_path: Option<String>,
+    entry: Option<Entry>,
+    settle_timer: slint::Timer,
+    folder_size_stop: Arc<AtomicBool>,
+    host: Option<system::PreviewHost>,
+    host_timeout: slint::Timer,
+    box_rect: (f32, f32, f32, f32),
+    panel_top: f32,
+    hint_bumped: bool,
+}
+
+impl Default for DetailsPreviewState {
+    fn default() -> Self {
+        Self {
+            turn: 0,
+            pending_path: None,
+            loaded_path: None,
+            entry: None,
+            settle_timer: slint::Timer::default(),
+            folder_size_stop: Arc::new(AtomicBool::new(false)),
+            host: None,
+            host_timeout: slint::Timer::default(),
+            box_rect: (0.0, 0.0, 0.0, 0.0),
+            panel_top: 0.0,
+            hint_bumped: false,
+        }
+    }
+}
+
 struct BatchRenameState {
     window: BatchRenameWindow,
     inputs: Vec<BatchInput>,
@@ -371,6 +403,7 @@ struct Explorer {
     game_saves_turn: Cell<u64>,
     game_saves_page: RefCell<GameSavesPage>,
     quick_look_win: RefCell<Option<QuickLookState>>,
+    details_preview: RefCell<DetailsPreviewState>,
     batch_rename_win: RefCell<Option<BatchRenameState>>,
     space_opened: Cell<bool>,
     size_stop: RefCell<Arc<AtomicBool>>,
@@ -5257,6 +5290,12 @@ impl Explorer {
         if entry.state != State::Here {
             return;
         }
+        if self.settings.borrow().details_hint_shown < 4 {
+            self.settings.borrow_mut().details_hint_shown = 4;
+            main.set_fact_quicklook_hint(false);
+            self.save_soon();
+        }
+        self.sync_details_host();
         let Ok(ql) = QuickLookWindow::new() else { return };
         sync_child_look(&main, &ql.global::<Look>(), &ql.global::<Say>());
         ql.on_navigate(|delta| {
@@ -5405,6 +5444,7 @@ impl Explorer {
         if let Some(main) = self.window.upgrade() {
             main.invoke_focus_keys();
         }
+        self.sync_details_host();
     }
 
     fn quick_look_preview_rect(&self, win: &QuickLookWindow) -> (i32, i32, i32, i32) {
@@ -5769,6 +5809,395 @@ impl Explorer {
                 current(|explorer| explorer.quick_look_content_ready(turn, fb));
             });
         });
+    }
+
+    fn clear_details_preview(&self) {
+        {
+            let mut state = self.details_preview.borrow_mut();
+            state.turn = state.turn.wrapping_add(1).max(1);
+            state.settle_timer.stop();
+            state.folder_size_stop.store(true, Ordering::Relaxed);
+            state.host_timeout.stop();
+            if let Some(host) = state.host.take() {
+                host.stop();
+            }
+            state.pending_path = None;
+            state.loaded_path = None;
+            state.entry = None;
+        }
+        if let Some(window) = self.window.upgrade() {
+            window.set_fact_preview_mode(0);
+            window.set_fact_preview_note(Default::default());
+            window.set_fact_preview_summary(Default::default());
+            window.set_fact_preview_size(Default::default());
+            window.set_fact_preview_lines(model(Vec::new()));
+            window.set_fact_preview_rows(model(Vec::new()));
+            window.set_fact_preview_can_ql(false);
+            window.set_fact_quicklook_hint(false);
+        }
+    }
+
+    fn details_panel_eligible(&self, window: &AppWindow) -> bool {
+        window.get_details() && !window.get_painting() && !window.get_at_home() && self.mode() < 5
+    }
+
+    fn schedule_details_preview(&self, entry: Option<&Entry>) {
+        let Some(window) = self.window.upgrade() else { return };
+        if !self.details_panel_eligible(&window) {
+            self.clear_details_preview();
+            return;
+        }
+        let Some(entry) = entry.filter(|e| e.state == State::Here && !e.path.starts_with(':')) else {
+            self.clear_details_preview();
+            return;
+        };
+        window.set_fact_preview_can_ql(true);
+        let show_hint = self.settings.borrow().details_hint_shown < 4;
+        window.set_fact_quicklook_hint(show_hint);
+        {
+            let state = self.details_preview.borrow();
+            if state.loaded_path.as_deref() == Some(entry.path.as_str())
+                || state.pending_path.as_deref() == Some(entry.path.as_str())
+            {
+                drop(state);
+                self.sync_details_host();
+                return;
+            }
+        }
+        let expected_turn = {
+            let mut state = self.details_preview.borrow_mut();
+            state.turn = state.turn.wrapping_add(1).max(1);
+            state.settle_timer.stop();
+            state.folder_size_stop.store(true, Ordering::Relaxed);
+            state.host_timeout.stop();
+            if let Some(host) = state.host.take() {
+                host.stop();
+            }
+            state.pending_path = Some(entry.path.clone());
+            state.loaded_path = None;
+            state.entry = Some(entry.clone());
+            let turn = state.turn;
+            state.settle_timer.start(
+                slint::TimerMode::SingleShot,
+                Duration::from_millis(140),
+                move || {
+                    current(|explorer| explorer.start_details_preview(turn));
+                },
+            );
+            turn
+        };
+        window.set_fact_preview_mode(0);
+        window.set_fact_preview_note(Default::default());
+        window.set_fact_preview_summary(Default::default());
+        window.set_fact_preview_size(Default::default());
+        window.set_fact_preview_lines(model(Vec::new()));
+        window.set_fact_preview_rows(model(Vec::new()));
+        let _ = expected_turn;
+    }
+
+    fn start_details_preview(&self, turn: u64) {
+        let Some(window) = self.window.upgrade() else { return };
+        if !self.details_panel_eligible(&window) {
+            self.clear_details_preview();
+            return;
+        }
+        let entry = {
+            let state = self.details_preview.borrow();
+            if state.turn != turn {
+                return;
+            }
+            state.entry.clone()
+        };
+        let Some(entry) = entry else { return };
+        let dpr = window.window().scale_factor().max(1.0);
+        let look_scale = window.global::<Look>().get_scale().max(0.5);
+        let max_img_px = (240.0 * look_scale * dpr).round().clamp(240.0, 640.0) as u32;
+        let fallback_px = self.fact_icon_pixels();
+        let spanish = self.spanish;
+        let path = entry.path.clone();
+        let is_dir = entry.folder;
+        let size = entry.size;
+        let modified = entry.modified;
+        std::thread::spawn(move || {
+            system::prepare_thread();
+            let content = quicklook::load_preview(
+                &path,
+                is_dir,
+                size,
+                modified,
+                "",
+                max_img_px,
+                fallback_px,
+                spanish,
+            );
+            system::finish_thread();
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| explorer.details_preview_ready(turn, content));
+            });
+        });
+    }
+
+    fn details_preview_ready(&self, turn: u64, content: PreviewContent) {
+        let Some(window) = self.window.upgrade() else { return };
+        if !self.details_panel_eligible(&window) {
+            self.clear_details_preview();
+            return;
+        }
+        let mut launch_folder_size: Option<(String, Arc<AtomicBool>)> = None;
+        let mut launch_shell_handler: Option<String> = None;
+        let bump_hint = {
+            let mut state = self.details_preview.borrow_mut();
+            if state.turn != turn {
+                return;
+            }
+            state.loaded_path = state.pending_path.clone();
+            let should_bump = !state.hint_bumped;
+            state.hint_bumped = true;
+            match content {
+                PreviewContent::Image { picture, info } => {
+                    window.set_fact_preview_image(to_image(picture));
+                    window.set_fact_preview_note(info.into());
+                    window.set_fact_preview_mode(1);
+                }
+                PreviewContent::Text { lines, note } => {
+                    let rows: Vec<CodeLine> = lines
+                        .into_iter()
+                        .take(14)
+                        .map(|l| CodeLine {
+                            number: l.number.into(),
+                            spans: model(
+                                l.spans
+                                    .into_iter()
+                                    .map(|s| CodeSpan {
+                                        text: s.text.into(),
+                                        tone: s.tone,
+                                    })
+                                    .collect(),
+                            ),
+                        })
+                        .collect();
+                    window.set_fact_preview_lines(model(rows));
+                    window.set_fact_preview_note(note.into());
+                    window.set_fact_preview_mode(2);
+                }
+                PreviewContent::Folder { count_text, items } => {
+                    let rows: Vec<PreviewRow> = items
+                        .into_iter()
+                        .take(7)
+                        .map(|it| PreviewRow {
+                            name: it.name.into(),
+                            detail: it.detail.into(),
+                            is_dir: it.is_dir,
+                        })
+                        .collect();
+                    window.set_fact_preview_summary(count_text.into());
+                    window.set_fact_preview_size(self.say("Calculating...", "Calculando...").into());
+                    window.set_fact_preview_rows(model(rows));
+                    window.set_fact_preview_mode(3);
+                    let stop = Arc::new(AtomicBool::new(false));
+                    state.folder_size_stop = Arc::clone(&stop);
+                    if let Some(e) = state.entry.as_ref() {
+                        launch_folder_size = Some((e.path.clone(), stop));
+                    }
+                }
+                PreviewContent::Archive { summary, items } => {
+                    let rows: Vec<PreviewRow> = items
+                        .into_iter()
+                        .take(7)
+                        .map(|it| PreviewRow {
+                            name: it.name.into(),
+                            detail: it.detail.into(),
+                            is_dir: it.is_dir,
+                        })
+                        .collect();
+                    window.set_fact_preview_summary(summary.into());
+                    window.set_fact_preview_size(Default::default());
+                    window.set_fact_preview_rows(model(rows));
+                    window.set_fact_preview_mode(4);
+                }
+                PreviewContent::ShellHandler => {
+                    if let Some(e) = state.entry.as_ref() {
+                        launch_shell_handler = Some(e.path.clone());
+                    }
+                }
+                PreviewContent::Fallback { .. } => {
+                    window.set_fact_preview_mode(0);
+                }
+            }
+            should_bump
+        };
+        if bump_hint {
+            let shown = self.settings.borrow().details_hint_shown;
+            if shown < 4 {
+                self.settings.borrow_mut().details_hint_shown = shown + 1;
+                self.save_soon();
+            }
+        }
+        if let Some((path, stop)) = launch_folder_size {
+            let spanish = self.spanish;
+            std::thread::spawn(move || {
+                if let Some(bytes) = games::measure_folder_size(std::path::Path::new(&path), &stop) {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        current(|explorer| {
+                            if explorer.details_preview.borrow().turn == turn {
+                                if let Some(win) = explorer.window.upgrade() {
+                                    win.set_fact_preview_size(folder::size(bytes, spanish).into());
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+        }
+        if let Some(path) = launch_shell_handler {
+            window.set_fact_preview_mode(5);
+            let owner = self.owner();
+            let rect = self.details_host_physical_rect(&window);
+            if owner != 0 && rect.2 >= 20 && rect.3 >= 20 {
+                if let Some(host) = system::PreviewHost::start(owner, rect, &path, move |ok| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        current(|explorer| explorer.details_preview_shell_ready(turn, ok));
+                    });
+                }) {
+                    let visible = self.details_host_should_be_visible(&window);
+                    host.set_visible(visible);
+                    let mut state = self.details_preview.borrow_mut();
+                    if state.turn == turn {
+                        state.host = Some(host);
+                        state.host_timeout.start(
+                            slint::TimerMode::SingleShot,
+                            Duration::from_millis(2500),
+                            move || {
+                                current(|explorer| explorer.details_preview_shell_ready(turn, false));
+                            },
+                        );
+                    } else {
+                        host.stop();
+                    }
+                } else {
+                    self.details_preview_shell_ready(turn, false);
+                }
+            } else {
+                self.details_preview_shell_ready(turn, false);
+            }
+        }
+    }
+
+    fn details_preview_shell_ready(&self, turn: u64, ok: bool) {
+        let fallback_req = {
+            let mut state = self.details_preview.borrow_mut();
+            if state.turn != turn {
+                return;
+            }
+            state.host_timeout.stop();
+            if ok {
+                drop(state);
+                self.sync_details_host();
+                return;
+            }
+            if let Some(host) = state.host.take() {
+                host.stop();
+            }
+            let Some(entry) = state.entry.as_ref() else { return };
+            (
+                entry.path.clone(),
+                entry.size,
+                entry.modified,
+                self.fact_icon_pixels(),
+                self.spanish,
+            )
+        };
+        if let Some(window) = self.window.upgrade() {
+            window.set_fact_preview_mode(0);
+        }
+        std::thread::spawn(move || {
+            system::prepare_thread();
+            let fb = quicklook::load_fallback(
+                &fallback_req.0,
+                fallback_req.1,
+                fallback_req.2,
+                "",
+                fallback_req.3,
+                fallback_req.4,
+            );
+            system::finish_thread();
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| explorer.details_preview_ready(turn, fb));
+            });
+        });
+    }
+
+    fn details_host_physical_rect(&self, window: &AppWindow) -> (i32, i32, i32, i32) {
+        let dpr = window.window().scale_factor().max(1.0);
+        let look_scale = window.global::<Look>().get_scale().max(0.5);
+        let (bx, by, bw, bh) = self.details_preview.borrow().box_rect;
+        let target_h = if window.get_fact_preview_mode() == 5 {
+            bh.max(200.0 * look_scale)
+        } else {
+            bh
+        };
+        let x = ((bx + 1.0) * dpr).round() as i32;
+        let y = ((by + 1.0) * dpr).round() as i32;
+        let w = ((bw - 2.0).max(1.0) * dpr).round() as i32;
+        let h = ((target_h - 2.0).max(1.0) * dpr).round() as i32;
+        (x, y, w, h)
+    }
+
+    fn details_host_should_be_visible(&self, window: &AppWindow) -> bool {
+        let state = self.details_preview.borrow();
+        let (_, by, bw, bh) = state.box_rect;
+        let panel_top = state.panel_top;
+        self.details_panel_eligible(window)
+            && !window.get_sliding()
+            && window.get_menu() == 0
+            && !window.get_help()
+            && self.quick_look_win.borrow().is_none()
+            && window.get_fact_preview_mode() == 5
+            && bw >= 20.0
+            && bh >= 20.0
+            && by >= panel_top - 1.0
+    }
+
+    fn sync_details_host(&self) {
+        let Some(window) = self.window.upgrade() else { return };
+        let visible = self.details_host_should_be_visible(&window);
+        let rect = self.details_host_physical_rect(&window);
+        let state = self.details_preview.borrow();
+        if let Some(host) = state.host.as_ref() {
+            if visible {
+                host.resize(rect);
+                host.set_visible(true);
+            } else {
+                host.set_visible(false);
+            }
+        }
+    }
+
+    fn details_preview_bounds(&self, x: f32, y: f32, w: f32, h: f32, panel_top: f32) {
+        {
+            let mut state = self.details_preview.borrow_mut();
+            state.box_rect = (x, y, w, h);
+            state.panel_top = panel_top;
+        }
+        self.sync_details_host();
+    }
+
+    fn details_overlay_changed(&self) {
+        let Some(window) = self.window.upgrade() else { return };
+        if !self.details_panel_eligible(&window) {
+            self.clear_details_preview();
+            return;
+        }
+        self.sync_details_host();
+        let has_preview = {
+            let state = self.details_preview.borrow();
+            state.pending_path.is_some() || state.loaded_path.is_some()
+        };
+        if !has_preview {
+            let marked = self.items.marked_entries();
+            let entry = self.selected().filter(|_| marked.len() < 2);
+            self.schedule_details_preview(entry.as_ref());
+        }
     }
 
     fn spawn_backup_progress(
@@ -6802,10 +7231,12 @@ impl Explorer {
         let mode = self.mode();
         let mut actions: Vec<PanelAction> = Vec::new();
         if mode == 5 {
+            self.clear_details_preview();
             let game_opt = entry
                 .as_ref()
                 .and_then(|e| e.path.strip_prefix(":game:"))
                 .and_then(|id| self.games.borrow().iter().find(|g| g.id == id).cloned());
+            let has_game = game_opt.is_some();
             match game_opt {
                 Some(game) => {
                     add("Launcher", "Lanzador", game.launcher.clone());
@@ -6900,6 +7331,7 @@ impl Explorer {
                     window.set_fact_name(self.say("Games", "Juegos").into());
                 }
             }
+            window.set_fact_preview_can_ql(has_game);
             window.set_facts(model(facts));
             window.set_fact_actions(model(actions));
             window.set_marked(marked.len() as i32);
@@ -6918,6 +7350,7 @@ impl Explorer {
             return;
         }
         if mode == 6 {
+            self.clear_details_preview();
             let page = self.game_saves_page.borrow();
             match &entry {
                 Some(e) if e.path.starts_with(":save-dir:") => {
@@ -7114,10 +7547,12 @@ impl Explorer {
             window.set_extract_to_label(Default::default());
         }
         let settings = self.settings.borrow();
-        let folder_color = entry.and_then(|entry| settings.folder_colors.get(&entry.path).cloned());
+        let folder_color = entry.as_ref().and_then(|entry| settings.folder_colors.get(&entry.path).cloned());
         window.set_folder_tone(folder_color.map_or(-1, |color| {
             theme::PRESETS.iter().position(|(id, ..)| *id == color).map_or(-1, |i| i as i32)
         }));
+        drop(settings);
+        self.schedule_details_preview(entry.as_ref());
         if self.mode() != 0 && marked.len() < 2 {
             window.set_status(self.view_status(count).unwrap_or_default().into());
         } else if self.mode() != 0 || !virtual_place(&location) {
@@ -8186,6 +8621,7 @@ impl Explorer {
         if let Some(main) = self.window.upgrade() {
             main.invoke_focus_keys();
         }
+        self.sync_details_host();
     }
 
     fn renamed(&self, text: &str) {
@@ -9051,6 +9487,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         game_saves_turn: Cell::new(0),
         game_saves_page: RefCell::default(),
         quick_look_win: RefCell::default(),
+        details_preview: RefCell::default(),
         batch_rename_win: RefCell::default(),
         space_opened: Cell::new(false),
         size_stop: RefCell::new(Arc::new(AtomicBool::new(false))),
@@ -9156,6 +9593,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     let result = slint::run_event_loop();
     explorer.stop_games_work();
     explorer.close_batch_rename();
+    explorer.clear_details_preview();
     explorer.close_quick_look();
     explorer.close_extract_dialog();
     explorer.close_all_compress_jobs();
@@ -9198,6 +9636,7 @@ fn watch(window: &AppWindow) {
                     if let Some(window) = explorer.window.upgrade() {
                         window.set_large(large.unwrap_or(false));
                     }
+                    explorer.sync_details_host();
                 });
             }
             WindowEvent::MouseInput {
@@ -9564,6 +10003,10 @@ fn connect(window: &AppWindow) {
         })
     });
     window.on_system_changed(|| with(|e| e.show_look()));
+    window.on_details_preview_sync(|x, y, w, h, top| {
+        with(|e| e.details_preview_bounds(x, y, w, h, top))
+    });
+    window.on_details_overlay_changed(|| with(|e| e.details_overlay_changed()));
 }
 
 #[cfg(test)]

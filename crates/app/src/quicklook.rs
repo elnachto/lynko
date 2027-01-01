@@ -287,9 +287,15 @@ fn load_folder_preview(path: &Path, spanish: bool) -> PreviewContent {
     items.truncate(FOLDER_MAX_ITEMS);
     let total = total_folders + total_files;
     let count_text = if spanish {
-        format!("{total} elementos ({total_folders} carpetas, {total_files} archivos)")
+        let items_w = if total == 1 { "elemento" } else { "elementos" };
+        let folders_w = if total_folders == 1 { "carpeta" } else { "carpetas" };
+        let files_w = if total_files == 1 { "archivo" } else { "archivos" };
+        format!("{total} {items_w} ({total_folders} {folders_w}, {total_files} {files_w})")
     } else {
-        format!("{total} items ({total_folders} folders, {total_files} files)")
+        let items_w = if total == 1 { "item" } else { "items" };
+        let folders_w = if total_folders == 1 { "folder" } else { "folders" };
+        let files_w = if total_files == 1 { "file" } else { "files" };
+        format!("{total} {items_w} ({total_folders} {folders_w}, {total_files} {files_w})")
     };
     PreviewContent::Folder { count_text, items }
 }

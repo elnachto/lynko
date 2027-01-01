@@ -848,6 +848,25 @@ impl PreviewHost {
         }
     }
 
+    pub fn set_visible(&self, visible: bool) {
+        unsafe {
+            let hwnd = HWND(self.host_hwnd as *mut _);
+            if visible {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            } else {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+
     pub fn stop(self) {
         self.cancelled.store(true, std::sync::atomic::Ordering::Release);
         unsafe {
