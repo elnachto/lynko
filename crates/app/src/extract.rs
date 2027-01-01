@@ -703,16 +703,24 @@ fn move_entry_into(
                 let _ = fs::remove_dir(src);
                 Ok(())
             } else {
-                if target_is_dir {
-                    fs::remove_dir_all(&target)?;
-                } else {
-                    let _ = fs::remove_file(&target);
-                }
+                send_to_bin(&target_str)?;
                 fs::rename(src, &target)?;
                 touched.push(target_str);
                 Ok(())
             }
         }
+    }
+}
+
+fn send_to_bin(path: &str) -> io::Result<()> {
+    let job = crate::work::Job::Delete {
+        paths: vec![path.to_string()],
+        forever: false,
+    };
+    match system::perform(&job, 0).error {
+        Some(error) => Err(io::Error::other(error)),
+        None if fs::symlink_metadata(path).is_ok() => Err(io::ErrorKind::AlreadyExists.into()),
+        None => Ok(()),
     }
 }
 

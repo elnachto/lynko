@@ -1,0 +1,126 @@
+import { Look, Say, Shape, Tip } from "look.slint";
+import { Glyph, Heading, Plain, Reach, Segment, Tool } from "parts.slint";
+
+export struct RecentGame { id: string, name: string, note: string, icon: image, can-play: bool }
+
+component PlayButton inherits Rectangle {
+    callback clicked;
+    width: 36px * Look.scale;
+    height: self.width;
+    border-radius: self.width / 2;
+    background: touch.has-hover ? Look.accent.darker(0.1) : Look.accent;
+    animate background { duration: Look.quick; }
+    accessible-role: button;
+    accessible-label: Say.t("Play", "Jugar");
+    accessible-action-default => { root.clicked(); }
+    Glyph { x: (parent.width - self.width) / 2 + 1px; side: 18px * Look.scale; stroke: Look.pane; fill: Look.pane; commands: Shape.play; }
+    touch := TouchArea { clicked => { Tip.hide(); root.clicked(); } }
+    Reach { radius: parent.border-radius; chosen => { root.clicked(); } }
+}
+
+export component RecentGames inherits Rectangle {
+    in property <[RecentGame]> games;
+    callback chosen(string);
+    callback opened(string);
+    callback play(string);
+    property <int> across: min(max(1, games.length), max(1, floor(self.width / (230px * Look.scale))));
+    property <length> part: min(self.width / across, 330px * Look.scale);
+    clip: true;
+    Heading { x: 0px; y: 0px; text: Say.t("Keep playing", "Seguir jugando"); font-size: Look.title; }
+    for game[i] in root.games: card := Rectangle {
+        x: i * root.part;
+        y: 30px * Look.scale;
+        width: root.part - 10px;
+        height: 76px * Look.scale;
+        visible: i < root.across;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Look.line;
+        background: touch.has-hover ? Look.hover : transparent;
+        animate background { duration: Look.quick; }
+        accessible-role: button;
+        accessible-label: game.name;
+        accessible-action-default => { root.chosen(game.id); }
+        touch := TouchArea { clicked => { root.chosen(game.id); } double-clicked => { root.opened(game.id); } }
+        Reach { enabled: i < root.across; radius: 12px; chosen => { root.chosen(game.id); } }
+        Image { x: 12px; width: 52px * Look.scale; height: 52px * Look.scale; source: game.icon; image-fit: fill; }
+        Text { x: 24px + 52px * Look.scale; y: parent.height / 2 - self.height - 1px; width: card.width - self.x - (game.can-play ? 36px * Look.scale + 22px : 12px); text: game.name; color: Look.ink; font-weight: 600; overflow: elide; }
+        Text { x: 24px + 52px * Look.scale; y: parent.height / 2 + 2px; width: card.width - self.x - (game.can-play ? 36px * Look.scale + 22px : 12px); text: game.note; color: Look.muted; font-size: Look.small; overflow: elide; }
+        if game.can-play: PlayButton { x: card.width - self.width - 14px; clicked => { root.play(game.id); } }
+    }
+}
+
+export component Launchers inherits Rectangle {
+    in property <[string]> names;
+    in property <int> current;
+    callback picked(int);
+    clip: true;
+    HorizontalLayout {
+        alignment: start;
+        spacing: 4px;
+        for name[i] in root.names: Tool { text: name; on: i == root.current; clicked => { root.picked(i); } }
+    }
+}
+
+export component SavesHeader inherits Rectangle {
+    in property <string> name;
+    in property <string> note;
+    in property <image> icon;
+    in property <bool> can-back-up;
+    callback add-folder;
+    callback back-up;
+    callback back-up-mods;
+    height: 76px * Look.scale;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Look.line;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 14px;
+        spacing: 12px;
+        VerticalLayout { alignment: center; Image { width: 52px * Look.scale; height: 52px * Look.scale; source: root.icon; image-fit: fill; } }
+        VerticalLayout {
+            alignment: center;
+            spacing: 3px;
+            horizontal-stretch: 1;
+            Text { text: root.name; color: Look.ink; font-size: Look.title; font-weight: 700; overflow: elide; }
+            Text { text: root.note; color: Look.muted; font-size: Look.small; overflow: elide; }
+        }
+        VerticalLayout { alignment: center; Tool { shape: Shape.new-folder; label: Say.t("Add folder", "Añadir carpeta"); clicked => { root.add-folder(); } } }
+        VerticalLayout { alignment: center; Tool { shape: Shape.mods; label: Say.t("Back up mods", "Respaldar mods"); clicked => { root.back-up-mods(); } } }
+        VerticalLayout { alignment: center; Plain { strong: true; enabled: root.can-back-up; text: Say.t("Back up", "Respaldar"); clicked => { root.back-up(); } } }
+    }
+}
+
+export component SavesQuestion inherits Rectangle {
+    in property <string> text;
+    in property <string> confirm;
+    in property <bool> enabled: true;
+    in property <bool> choice;
+    in property <bool> whole;
+    callback confirmed;
+    callback cancelled;
+    callback picked-whole(bool);
+    height: 52px * Look.scale;
+    border-radius: 12px;
+    background: Look.window;
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 10px;
+        spacing: 8px;
+        Text { text: root.text; color: Look.ink; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; wrap: word-wrap; font-size: Look.small; font-weight: 600; }
+        if root.choice: VerticalLayout {
+            alignment: center;
+            Segment {
+                width: 190px * Look.scale;
+                height: 34px * Look.scale;
+                background: Look.nav;
+                texts: [Say.t("Only mods", "Solo mods"), Say.t("Whole game", "Todo el juego")];
+                current: root.whole ? 1 : 0;
+                picked(i) => { root.picked-whole(i == 1); }
+            }
+        }
+        VerticalLayout { alignment: center; Plain { text: Say.t("Cancel", "Cancelar"); clicked => { root.cancelled(); } } }
+        VerticalLayout { alignment: center; Plain { strong: true; enabled: root.enabled; text: root.confirm; clicked => { root.confirmed(); } } }
+    }
+}

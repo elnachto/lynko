@@ -590,9 +590,32 @@ pub fn date(seconds: i64, spanish: bool) -> String {
     }
 }
 
+pub fn ago(seconds: i64, now: i64, spanish: bool) -> String {
+    let day = |moment: i64| system::local_time(moment).div_euclid(86400);
+    let days = day(now) - day(seconds);
+    match (days, spanish) {
+        (i64::MIN..=0, true) => "Hoy".to_string(),
+        (i64::MIN..=0, false) => "Today".to_string(),
+        (1, true) => "Ayer".to_string(),
+        (1, false) => "Yesterday".to_string(),
+        (2..=30, true) => format!("Hace {days} días"),
+        (2..=30, false) => format!("{days} days ago"),
+        _ => date(seconds, spanish).split(' ').next().unwrap_or_default().to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tells_how_long_ago_in_days() {
+        let noon = 1_798_800_000 / 86400 * 86400 + 43200;
+        assert_eq!(ago(noon, noon, true), "Hoy");
+        assert_eq!(ago(noon - 86400, noon, false), "Yesterday");
+        assert_eq!(ago(noon - 5 * 86400, noon, true), "Hace 5 días");
+        assert!(ago(noon - 90 * 86400, noon, true).contains('/'));
+    }
 
     fn entry(name: &str, folder: bool, size: u64) -> Entry {
         Entry {

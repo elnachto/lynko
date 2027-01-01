@@ -1,9 +1,9 @@
 mod drags;
+mod many;
 mod views;
 
 use crate::address;
 use crate::archive::{self, ArchiveFormat, CompressLevel, JobControl, ZipOutcome, ZipProgress};
-use crate::batch_rename::{self, BatchInput, BatchOptions, CaseMode, ConflictKind, NumberPosition};
 use crate::engine::{Ask, Engine};
 use crate::extract::{self, ConflictChoice, ExtractMode, ExtractOutcome, ExtractProgress};
 use crate::folder::{self, Entry, Sort, State};
@@ -18,7 +18,7 @@ use crate::settings::{self, Settings, WindowPos, WindowSize};
 use crate::system::{self, Drive, Picture, TaskbarState};
 use crate::theme::{self, Themes, Tone};
 use crate::work::{self, Change, Job, Outcome};
-use crate::{AppEntry, AppWindow, BatchActionChip, BatchRenameRow, BatchRenameWindow, CodeLine, CodeSpan, CompressOptionsWindow, CompressProgressWindow, DriveInfo, ExtractConflictWindow, ExtractPasswordWindow, ExtractRatioWindow, Fact, GameMenuState, Item, Line, Look, Nav, PanelAction, Place, PreviewRow, QuickLookWindow, SaveMenuState, Say, ShellEntry, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
+use crate::{AppEntry, AppWindow, Many, RecentGame, CodeLine, CodeSpan, CompressOptionsWindow, CompressProgressWindow, DriveInfo, ExtractConflictWindow, ExtractPasswordWindow, ExtractRatioWindow, Fact, GameMenuState, Item, Line, Look, Nav, PanelAction, Place, PreviewRow, QuickLookWindow, SaveMenuState, Say, ShellEntry, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
 use slint::platform::{Key as Pressed, WindowEvent};
 use slint::{Color, ComponentHandle, Image, Model, ModelNotify, ModelRc, ModelTracker, VecModel};
 use std::cell::{Cell, RefCell};
@@ -118,21 +118,8 @@ impl Model for Rows {
     }
 }
 
-struct PreloadedMenu {
-    paths: Vec<String>,
-    folder: String,
-    extended: bool,
-    cache_key: MenuCacheKey,
-    location: system::MenuLocation,
-    cache_gen: u64,
-    session: system::ShellMenuSession,
-    items: Option<Vec<system::ShellItem>>,
-    session_id: u64,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SessionRoute {
-    Preload,
     Active,
     Drop,
 }
@@ -141,36 +128,13 @@ enum SessionRoute {
 struct MenuSessionRouter {
     next_id: u64,
     active_id: u64,
-    preload_id: u64,
 }
 
 impl MenuSessionRouter {
-    fn alloc(&mut self) -> u64 {
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        self.next_id
-    }
-
-    fn start_preload(&mut self) -> u64 {
-        let id = self.alloc();
-        self.preload_id = id;
-        id
-    }
-
-    fn clear_preload(&mut self) {
-        self.preload_id = 0;
-    }
-
-    fn adopt_preload(&mut self, id: u64) {
-        if self.preload_id == id {
-            self.preload_id = 0;
-        }
-        self.active_id = id;
-    }
-
     fn start_active(&mut self) -> u64 {
-        let id = self.alloc();
-        self.active_id = id;
-        id
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.active_id = self.next_id;
+        self.next_id
     }
 
     fn clear_active(&mut self) {
@@ -182,12 +146,7 @@ impl MenuSessionRouter {
     }
 
     fn route(&self, session_id: u64) -> SessionRoute {
-        if session_id == 0 {
-            return SessionRoute::Drop;
-        }
-        if self.preload_id == session_id {
-            SessionRoute::Preload
-        } else if self.active_id == session_id {
+        if session_id != 0 && session_id == self.active_id {
             SessionRoute::Active
         } else {
             SessionRoute::Drop
@@ -350,11 +309,6 @@ struct DetailsPreviewState {
     entry: Option<Entry>,
     settle_timer: slint::Timer,
     folder_size_stop: Arc<AtomicBool>,
-    host: Option<system::PreviewHost>,
-    host_timeout: slint::Timer,
-    box_rect: (f32, f32, f32, f32),
-    panel_top: f32,
-    hint_bumped: bool,
 }
 
 impl Default for DetailsPreviewState {
@@ -366,19 +320,8 @@ impl Default for DetailsPreviewState {
             entry: None,
             settle_timer: slint::Timer::default(),
             folder_size_stop: Arc::new(AtomicBool::new(false)),
-            host: None,
-            host_timeout: slint::Timer::default(),
-            box_rect: (0.0, 0.0, 0.0, 0.0),
-            panel_top: 0.0,
-            hint_bumped: false,
         }
     }
-}
-
-struct BatchRenameState {
-    window: BatchRenameWindow,
-    inputs: Vec<BatchInput>,
-    placed: bool,
 }
 
 struct CachedMenuIcon {
@@ -409,6 +352,7 @@ struct Explorer {
     games_watcher: RefCell<Option<GamesWatcher>>,
     games_size_stop: RefCell<Arc<AtomicBool>>,
     games_turn: Cell<u64>,
+    games_stale: Cell<bool>,
     game_launcher: RefCell<String>,
     game_icons: RefCell<HashMap<(String, u32), Option<Image>>>,
     game_icons_pending: RefCell<HashSet<(String, u32)>>,
@@ -418,7 +362,7 @@ struct Explorer {
     game_saves_page: RefCell<GameSavesPage>,
     quick_look_win: RefCell<Option<QuickLookState>>,
     details_preview: RefCell<DetailsPreviewState>,
-    batch_rename_win: RefCell<Option<BatchRenameState>>,
+    many: RefCell<many::Renaming>,
     space_opened: Cell<bool>,
     size_stop: RefCell<Arc<AtomicBool>>,
     measuring: Cell<bool>,
@@ -484,11 +428,7 @@ struct Explorer {
     shell_displayed_main: RefCell<Vec<system::ShellItem>>,
     pending_shell_action: RefCell<Option<PendingShellAction>>,
     pending_invoke_session: Cell<u64>,
-    preload_gen: Cell<u64>,
-    preload_timer: slint::Timer,
-    preload_expire: slint::Timer,
     open_wait_timer: slint::Timer,
-    preloaded: RefCell<Option<PreloadedMenu>>,
     pending_open: RefCell<Option<PendingMenuOpen>>,
     permit: RefCell<views::Permit>,
     starting: RefCell<Option<Engine>>,
@@ -1417,6 +1357,71 @@ impl Explorer {
         }
     }
 
+    fn show_actions(&self, window: &AppWindow, mut actions: Vec<PanelAction>) {
+        let main = actions
+            .iter()
+            .position(|action| matches!(action.id.as_str(), "play" | "restore"))
+            .or(actions.iter().position(|action| matches!(action.id.as_str(), "folder" | "open")));
+        window.set_fact_main(main.map(|at| actions.remove(at)).unwrap_or_default());
+        window.set_fact_tools(model(actions));
+    }
+
+    fn show_recent_games(&self) {
+        let Some(window) = self.window.upgrade() else { return };
+        let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |time| time.as_secs() as i64);
+        let pixels = self.slot_pixels(52.0, true);
+        let mut played: Vec<GameEntry> = self
+            .games
+            .borrow()
+            .iter()
+            .filter(|game| game.available && game.last_played.is_some_and(|time| time > 0))
+            .cloned()
+            .collect();
+        played.sort_by_key(|game| std::cmp::Reverse(game.last_played));
+        played.truncate(4);
+        let cards = played
+            .iter()
+            .map(|game| RecentGame {
+                id: game.id.as_str().into(),
+                name: game.name.as_str().into(),
+                note: folder::ago(game.last_played.unwrap_or(0), now, self.spanish).into(),
+                icon: self.game_icon_for(game, pixels),
+                can_play: game.launch_target.is_some(),
+            })
+            .collect();
+        window.set_recent_games(model(cards));
+    }
+
+    fn show_game(&self, id: &str) {
+        let Some(window) = self.window.upgrade() else { return };
+        let path = format!(":game:{id}");
+        let row = (0..self.items.order.borrow().len())
+            .find(|row| self.items.entry(*row).is_some_and(|entry| entry.path == path));
+        if let Some(row) = row {
+            self.choose(row as i32);
+            window.invoke_reveal(row as i32);
+        }
+    }
+
+    fn show_saves_header(&self, game: &GameEntry) {
+        let Some(window) = self.window.upgrade() else { return };
+        let page = self.game_saves_page.borrow();
+        let newest = page.backups.iter().map(|backup| backup.manifest.created_unix).max();
+        let note = match (newest, page.loading) {
+            (Some(newest), _) => {
+                let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |time| time.as_secs() as i64);
+                let ago = folder::ago(newest, now, self.spanish).to_lowercase();
+                self.say(&format!("Last backup {ago}"), &format!("Último respaldo {ago}"))
+            }
+            (None, true) => self.say("Looking for saves...", "Buscando partidas..."),
+            (None, false) => self.say("No backups yet", "Sin respaldos todavía"),
+        };
+        drop(page);
+        window.set_saves_game(game.name.as_str().into());
+        window.set_saves_note(note.into());
+        window.set_saves_icon(self.game_icon_for(game, self.slot_pixels(52.0, true)));
+    }
+
     fn game_icon_for(&self, game: &GameEntry, pixels: u32) -> Image {
         let key = (game.id.clone(), pixels);
         if let Some(cached) = self.game_icons.borrow().get(&key) {
@@ -1438,15 +1443,6 @@ impl Explorer {
             });
         }
         self.icon("games", pixels)
-    }
-
-    fn save_confidence_label(&self, confidence: SaveConfidence) -> String {
-        match confidence {
-            SaveConfidence::Certain => self.say("Certain", "Cierta"),
-            SaveConfidence::Probable => self.say("Probable", "Probable"),
-            SaveConfidence::Confirmed => self.say("Confirmed", "Confirmada"),
-            SaveConfidence::Manual => self.say("Manual", "Manual"),
-        }
     }
 
     fn item(&self, entry: &Entry, marked: bool) -> Item {
@@ -1477,6 +1473,8 @@ impl Explorer {
                         gone: false,
                         hidden: !game.available,
                         shortcut: false,
+                        was: Default::default(),
+                        tint: 0,
                     };
                 }
             }
@@ -1486,11 +1484,10 @@ impl Explorer {
             let page = self.game_saves_page.borrow();
             if let Some(path) = entry.path.strip_prefix(":save-dir:") {
                 if let Some((sf, mtime, sz)) = page.saves.iter().find(|(s, ..)| s.path == path) {
-                    let conf = self.save_confidence_label(sf.confidence);
-                    let detail = if sf.method.is_empty() {
-                        conf
+                    let detail = if sf.confidence == SaveConfidence::Probable {
+                        self.say("To confirm", "Por confirmar")
                     } else {
-                        format!("{conf} · {}", sf.method)
+                        folder::last_name(&folder::parent(&sf.path).unwrap_or_default())
                     };
                     let size_text = sz.map(|b| folder::size(b, self.spanish)).unwrap_or_default();
                     let date_text = if *mtime > 0 {
@@ -1510,15 +1507,13 @@ impl Explorer {
                         gone: false,
                         hidden: false,
                         shortcut: false,
+                        was: Default::default(),
+                        tint: 0,
                     };
                 }
             }
             if let Some(path) = entry.path.strip_prefix(":save-bkp:") {
                 if let Some(rec) = page.backups.iter().find(|b| b.dir.to_string_lossy() == path) {
-                    let kind_label = match rec.manifest.kind {
-                        BackupKind::Saves => self.say("Saves", "Partidas"),
-                        BackupKind::Mods => self.say("Mods", "Mods"),
-                    };
                     let files = if rec.manifest.total_files == 1 {
                         self.say("1 file", "1 archivo")
                     } else {
@@ -1532,22 +1527,28 @@ impl Explorer {
                         faded: false,
                         name: entry.name.as_str().into(),
                         icon: self.icon("archive", px),
-                        modified: saves::format_backup_date(rec.manifest.created_unix).into(),
-                        kind: format!("{kind_label} · {files}").into(),
+                        modified: folder::date(rec.manifest.created_unix, self.spanish).into(),
+                        kind: files.into(),
                         size: folder::size(rec.manifest.total_bytes, self.spanish).into(),
                         extra: path.into(),
                         gone: false,
                         hidden: false,
                         shortcut: false,
+                        was: Default::default(),
+                        tint: 0,
                     };
                 }
             }
         }
         let extensions = self.settings.borrow().file_extensions;
+        let shown = |name: &str| folder::shown_name(name, entry.folder, extensions).into();
+        let fresh = self.new_name(&entry.path);
         Item {
             marked,
             faded: self.cut.borrow().contains(&entry.path),
-            name: folder::shown_name(&entry.name, entry.folder, extensions).into(),
+            tint: fresh.as_ref().map_or(0, |fresh| if fresh.wrong { 2 } else { 1 }),
+            was: fresh.as_ref().map(|_| shown(&entry.name)).unwrap_or_default(),
+            name: shown(fresh.as_ref().map_or(entry.name.as_str(), |fresh| fresh.name.as_str())),
             icon: self.file_icon(entry, self.icon_pixels()),
             modified: folder::date(entry.modified, self.spanish).into(),
             kind: match mode {
@@ -2413,7 +2414,8 @@ impl Explorer {
     }
 
     fn close_compress_options(&self) {
-        if let Some(state) = self.compress_options.borrow_mut().take() {
+        let closing = self.compress_options.borrow_mut().take();
+        if let Some(state) = closing {
             if state.user_moved {
                 if let Some((x, y, _, _)) = system::window_rect(window_hwnd(state.window.window())) {
                     self.settings
@@ -3028,7 +3030,8 @@ impl Explorer {
     }
 
     fn dismiss_compress(&self, id: u64) {
-        if let Some(job) = self.compress_jobs.borrow_mut().remove(&id) {
+        let closing = self.compress_jobs.borrow_mut().remove(&id);
+        if let Some(job) = closing {
             job.elapsed_timer.stop();
             job.auto_close.stop();
             let hwnd = window_hwnd(job.window.window());
@@ -3138,51 +3141,6 @@ impl Explorer {
         Some((paths, folder))
     }
 
-    fn cancel_preload(&self) {
-        self.preload_gen.set(self.preload_gen.get().wrapping_add(1));
-        self.preload_timer.stop();
-        self.preload_expire.stop();
-        self.menu_sessions.borrow_mut().clear_preload();
-        if let Some(old) = self.preloaded.borrow_mut().take() {
-            old.session.close();
-        }
-    }
-
-    fn schedule_preload(&self) {
-        self.preload_gen.set(self.preload_gen.get().wrapping_add(1));
-        self.preload_timer.stop();
-        if self.mode() == 1 || system::is_elevated() {
-            self.cancel_preload();
-            return;
-        }
-        let Some((paths, folder)) = self.menu_targets() else {
-            self.cancel_preload();
-            return;
-        };
-        if paths.is_empty() {
-            self.cancel_preload();
-            return;
-        }
-        let unchanged = self.preloaded.borrow().as_ref().is_some_and(|p| {
-            p.paths == paths && p.folder.eq_ignore_ascii_case(&folder) && !p.extended
-        });
-        if unchanged {
-            return;
-        }
-        self.preload_expire.stop();
-        if let Some(old) = self.preloaded.borrow_mut().take() {
-            old.session.close();
-        }
-        let gen = self.preload_gen.get();
-        self.preload_timer.start(
-            slint::TimerMode::SingleShot,
-            Duration::from_millis(150),
-            move || {
-                current(|explorer| explorer.start_preload(gen));
-            },
-        );
-    }
-
     fn sync_menu_cache_gen(&self) -> u64 {
         let reg_gen = self
             .menu_reg_watch
@@ -3193,7 +3151,6 @@ impl Explorer {
             self.menu_cache.borrow_mut().clear();
             self.location_dependent.borrow_mut().clear();
             self.shell_icon_cache.borrow_mut().clear();
-            self.cancel_preload();
         }
         reg_gen
     }
@@ -3298,63 +3255,6 @@ impl Explorer {
         }
     }
 
-    fn start_preload(&self, gen: u64) {
-        let mode = self.mode();
-        if gen != self.preload_gen.get() || mode == 1 || mode == 5 || mode == 6 || system::is_elevated() {
-            return;
-        }
-        if self.window.upgrade().is_none_or(|window| window.get_menu() != 0)
-            || self.pending_open.borrow().is_some()
-        {
-            return;
-        }
-        let Some((paths, folder)) = self.menu_targets() else { return };
-        if paths.is_empty() {
-            return;
-        }
-        let cache_key = self.menu_cache_key(&paths, false);
-        let location = system::menu_location(&paths, &folder);
-        let cache_gen = self.sync_menu_cache_gen();
-        let session_id = self.menu_sessions.borrow_mut().start_preload();
-        let Some(session) = system::ShellMenuSession::start(&paths, &folder, 0, 0, false, move |event| {
-            let _ = slint::invoke_from_event_loop(move || {
-                current(|explorer| explorer.shell_event(session_id, event));
-            });
-        }) else {
-            self.menu_sessions.borrow_mut().clear_preload();
-            return;
-        };
-        *self.preloaded.borrow_mut() = Some(PreloadedMenu {
-            paths,
-            folder,
-            extended: false,
-            cache_key,
-            location,
-            cache_gen,
-            session,
-            items: None,
-            session_id,
-        });
-        let expire_id = session_id;
-        self.preload_expire.start(
-            slint::TimerMode::SingleShot,
-            Duration::from_secs(10),
-            move || {
-                current(|explorer| explorer.expire_preload(expire_id));
-            },
-        );
-    }
-
-    fn expire_preload(&self, session_id: u64) {
-        let should_drop = self.preloaded.borrow().as_ref().is_some_and(|p| p.session_id == session_id);
-        if should_drop {
-            self.menu_sessions.borrow_mut().clear_preload();
-            if let Some(old) = self.preloaded.borrow_mut().take() {
-                old.session.close();
-            }
-        }
-    }
-
     fn request_context_menu(&self, x: f32, y: f32, by_key: bool) {
         self.open_wait_timer.stop();
         self.pending_open.borrow_mut().take();
@@ -3423,7 +3323,7 @@ impl Explorer {
                         .backups
                         .iter()
                         .find(|b| b.dir.to_string_lossy() == path)
-                        .map(|b| saves::format_backup_date(b.manifest.created_unix))
+                        .map(|b| folder::date(b.manifest.created_unix, self.spanish))
                         .unwrap_or_default();
                     window.set_menu_save_state(SaveMenuState {
                         kind: 2,
@@ -3453,53 +3353,6 @@ impl Explorer {
         let cache_key = self.menu_cache_key(&paths, extended);
         let location = system::menu_location(&paths, &folder);
         let cache_gen = self.sync_menu_cache_gen();
-        let matched_preload = self.preloaded.borrow().as_ref().is_some_and(|p| {
-            !paths.is_empty()
-                && p.paths == paths
-                && p.folder.eq_ignore_ascii_case(&folder)
-                && p.extended == extended
-                && p.cache_gen == cache_gen
-        });
-        if matched_preload {
-            self.preload_timer.stop();
-            self.preload_expire.stop();
-            if let Some(pre) = self.preloaded.borrow_mut().take() {
-                let session_id = pre.session_id;
-                self.menu_sessions.borrow_mut().adopt_preload(session_id);
-                *self.shell_session.borrow_mut() = Some(pre.session);
-                *self.shell_active_key.borrow_mut() = Some((cache_key.clone(), cache_gen));
-                *self.shell_active_location.borrow_mut() = pre.location.clone();
-                if let Some(items) = pre.items {
-                    self.shell_session_ready.set(true);
-                    *self.shell_live_items.borrow_mut() = items.clone();
-                    *self.shell_raw_items.borrow_mut() = items;
-                    self.apply_shell_items();
-                    window.invoke_show_context_menu(x, y, by_key);
-                    return;
-                }
-                if let Some(cached) = self.menu_cache.borrow().get(&cache_key).cloned() {
-                    self.open_from_cache(&window, cached, &location, x, y, by_key);
-                    return;
-                }
-                self.shell_more_loading.set(true);
-                window.set_more_loading(true);
-                let expected = self.expected_main_count(&cache_key.kind);
-                if expected > 0 {
-                    window.set_shell_items(model(placeholder_shell_entries(expected)));
-                    self.shell_showing_placeholders.set(true);
-                }
-                *self.pending_open.borrow_mut() = Some(PendingMenuOpen { session_id, x, y, by_key });
-                self.open_wait_timer.start(
-                    slint::TimerMode::SingleShot,
-                    Duration::from_millis(if expected > 0 { 80 } else { 250 }),
-                    move || {
-                        current(|explorer| explorer.finish_pending_open(session_id));
-                    },
-                );
-                return;
-            }
-        }
-        self.cancel_preload();
         let cached = self.menu_cache.borrow().get(&cache_key).cloned();
         let session_id = self.menu_sessions.borrow_mut().start_active();
         *self.shell_active_key.borrow_mut() = Some((cache_key.clone(), cache_gen));
@@ -3892,28 +3745,6 @@ impl Explorer {
             }
             system::ShellMenuEvent::Items { items, timed_out } => match route {
                 SessionRoute::Drop => {}
-                SessionRoute::Preload => {
-                    let key_loc_gen = self
-                        .preloaded
-                        .borrow()
-                        .as_ref()
-                        .filter(|p| p.session_id == session_id)
-                        .map(|p| (p.cache_key.clone(), p.location.clone(), p.cache_gen));
-                    let Some((key, loc, gen)) = key_loc_gen else { return };
-                    let prev = self
-                        .menu_cache
-                        .borrow()
-                        .get(&key)
-                        .map(|c| c.items.clone())
-                        .unwrap_or_default();
-                    let merged = merge_timed_out_items(&prev, items, &timed_out);
-                    self.store_menu_cache(key, loc, gen, &merged);
-                    if let Some(pre) = self.preloaded.borrow_mut().as_mut() {
-                        if pre.session_id == session_id {
-                            pre.items = Some(merged);
-                        }
-                    }
-                }
                 SessionRoute::Active => {
                     let active_key = self.shell_active_key.borrow().clone();
                     let active_loc = self.shell_active_location.borrow().clone();
@@ -3961,23 +3792,6 @@ impl Explorer {
                 }
                 match route {
                     SessionRoute::Drop => {}
-                    SessionRoute::Preload => {
-                        let updated = {
-                            let mut slot = self.preloaded.borrow_mut();
-                            slot.as_mut().and_then(|pre| {
-                                if pre.session_id != session_id {
-                                    return None;
-                                }
-                                let items = pre.items.get_or_insert_with(Vec::new);
-                                merge_late_items(items, late).then(|| {
-                                    (pre.cache_key.clone(), pre.location.clone(), pre.cache_gen, items.clone())
-                                })
-                            })
-                        };
-                        if let Some((key, loc, gen, items)) = updated {
-                            self.store_menu_cache(key, loc, gen, &items);
-                        }
-                    }
                     SessionRoute::Active => {
                         let merged = {
                             let mut live = self.shell_live_items.borrow_mut();
@@ -4339,38 +4153,57 @@ impl Explorer {
         let previous = self.games.borrow().clone();
         std::thread::spawn(move || {
             let found = games::discover(&previous);
-            let watcher = GamesWatcher::start(&found.watch_dirs, || {
-                let _ = slint::invoke_from_event_loop(|| {
-                    current(|explorer| explorer.refresh_games());
-                });
-            });
             let _ = slint::invoke_from_event_loop(move || {
-                current(|explorer| explorer.games_ready(turn, found, watcher));
+                current(|explorer| explorer.games_ready(turn, found));
             });
         });
     }
 
-    fn games_ready(&self, turn: u64, found: games::DiscoveryResult, watcher: GamesWatcher) {
+    fn at_games(&self) -> bool {
+        matches!(self.mode(), 5 | 6)
+    }
+
+    fn games_changed(&self) {
+        if self.games_stale.replace(true) {
+            return;
+        }
+        slint::Timer::single_shot(Duration::from_secs(3), || {
+            current(|explorer| {
+                explorer.games_stale.set(false);
+                if explorer.at_games() {
+                    explorer.refresh_games();
+                }
+            });
+        });
+    }
+
+    fn games_ready(&self, turn: u64, found: games::DiscoveryResult) {
         if turn != self.games_turn.get() {
             return;
         }
-        let was_empty = self.games.borrow().is_empty();
         let changed = *self.games.borrow() != found.games;
-        *self.games.borrow_mut() = found.games.clone();
-        let now_empty = self.games.borrow().is_empty();
         if changed {
+            *self.games.borrow_mut() = found.games.clone();
             let snapshot = GameCache { games: found.games };
             std::thread::spawn(move || snapshot.save());
-        }
-        *self.games_watcher.borrow_mut() = Some(watcher);
-        if was_empty != now_empty || changed {
             self.show_frame();
         }
-        if self.mode() == 5 {
+        if !self.at_games() {
+            return;
+        }
+        let watcher = GamesWatcher::start(&found.watch_dirs, || {
+            let _ = slint::invoke_from_event_loop(|| {
+                current(|explorer| explorer.games_changed());
+            });
+        });
+        *self.games_watcher.borrow_mut() = Some(watcher);
+        if changed && self.mode() == 5 {
             self.load_games_view(false);
         }
         self.start_game_sizes(turn);
-        self.refresh_game_saves();
+        if changed || self.game_saves.borrow().is_empty() {
+            self.refresh_game_saves();
+        }
     }
 
     fn refresh_game_saves(&self) {
@@ -4547,6 +4380,7 @@ impl Explorer {
             .collect();
         *self.items.entries.borrow_mut() = entries;
         self.arrange(fresh);
+        self.show_recent_games();
         let wanted = self.wanted.take();
         if !wanted.is_empty() {
             self.mark_paths(&wanted);
@@ -4692,8 +4526,17 @@ impl Explorer {
                 icons.insert(key, img);
             }
         }
-        if changed_ids.is_empty() || self.mode() != 5 {
+        if changed_ids.is_empty() || !self.at_games() {
             return;
+        }
+        if self.mode() == 6 {
+            if let Some(game) = self.active_saves_game() {
+                self.show_saves_header(&game);
+            }
+            return;
+        }
+        if px == self.slot_pixels(52.0, true) {
+            self.show_recent_games();
         }
         let rows: Vec<usize> = {
             let order = self.items.order.borrow();
@@ -4881,12 +4724,13 @@ impl Explorer {
         window.set_saves_mod_whole(false);
         window.set_saves_restore_path(Default::default());
         window.set_saves_restore_text(Default::default());
+        self.show_saves_header(&game);
         self.rebuild_game_saves_entries(fresh);
         if cached_saves.is_empty() && self.game_saves_page.borrow().backups.is_empty() {
             window.set_message(
                 self.say(
-                    "Searching save folders and backups...",
-                    "Buscando partidas y respaldos...",
+                    "Looking for saves...",
+                    "Buscando partidas...",
                 )
                 .into(),
             );
@@ -4945,6 +4789,9 @@ impl Explorer {
             window.set_saves_mod_has_detected(!page.mod_targets.is_empty());
         }
         if self.mode() == 6 {
+            if let Some(game) = self.active_saves_game() {
+                self.show_saves_header(&game);
+            }
             self.rebuild_game_saves_entries(false);
             if open_mod {
                 self.saves_prepare_mod();
@@ -4970,13 +4817,12 @@ impl Explorer {
             }
             for rec in &page.backups {
                 let kind = match rec.manifest.kind {
-                    BackupKind::Saves => self.say("Saves backup", "Respaldo de partidas"),
-                    BackupKind::Mods => self.say("Mods backup", "Respaldo de mods"),
+                    BackupKind::Saves => self.say("Saves", "Partidas"),
+                    BackupKind::Mods => self.say("Mods", "Mods"),
                 };
-                let date = saves::format_backup_date(rec.manifest.created_unix);
                 entries.push(Entry {
                     state: State::Here,
-                    name: format!("{kind} - {date}"),
+                    name: kind,
                     path: format!(":save-bkp:{}", rec.dir.to_string_lossy()),
                     folder: true,
                     hidden: false,
@@ -4992,8 +4838,8 @@ impl Explorer {
             if self.items.order.borrow().is_empty() && !self.game_saves_page.borrow().loading {
                 window.set_message(
                     self.say(
-                        "No save folders or backups found yet. Use \"Add folder...\" to set one by hand.",
-                        "No se encontraron carpetas de partidas ni respaldos. Usa \"Añadir carpeta...\" para elegir una.",
+                        "No saves found",
+                        "No se encontraron partidas",
                     )
                     .into(),
                 );
@@ -5031,7 +4877,7 @@ impl Explorer {
             let count = save_indices.len();
             order.extend(save_indices);
             groups.push(Group {
-                title: self.say("Save folders", "Carpetas de partidas"),
+                title: self.say("Saves", "Partidas"),
                 start,
                 count,
             });
@@ -5097,7 +4943,7 @@ impl Explorer {
                     .backups
                     .iter()
                     .find(|b| b.dir.to_string_lossy() == path)
-                    .map(|b| saves::format_backup_date(b.manifest.created_unix))
+                    .map(|b| folder::date(b.manifest.created_unix, self.spanish))
                     .unwrap_or_default();
                 self.saves_ask_restore(path, &date);
             }
@@ -5162,16 +5008,15 @@ impl Explorer {
             window.set_saves_mod_calculating(false);
             window.set_saves_mod_text(
                 self.say(
-                    "No mod folders were detected. Check the option below to back up the whole game folder.",
-                    "No se detectaron carpetas de mods. Marca la opción de abajo para respaldar toda la carpeta del juego.",
+                    "This game has no mods",
+                    "Este juego no tiene mods",
                 )
                 .into(),
             );
             return;
         }
-        let count = targets.len();
         std::thread::spawn(move || {
-            let (bytes, files) = saves::measure_paths_size(&targets, &stop);
+            let (bytes, _) = saves::measure_paths_size(&targets, &stop);
             if stop.load(Ordering::Relaxed) {
                 return;
             }
@@ -5186,19 +5031,11 @@ impl Explorer {
                     let whole = explorer.game_saves_page.borrow().mod_include_whole;
                     let text = if whole {
                         explorer.say(
-                            &format!("Whole game folder: {sz} ({files} files)."),
-                            &format!("Carpeta completa del juego: {sz} ({files} archivos)."),
-                        )
-                    } else if count == 1 {
-                        explorer.say(
-                            &format!("1 mod folder: {sz} ({files} files)."),
-                            &format!("1 carpeta de mods: {sz} ({files} archivos)."),
+                            &format!("Whole game: {sz}"),
+                            &format!("Todo el juego: {sz}"),
                         )
                     } else {
-                        explorer.say(
-                            &format!("{count} mod folders: {sz} ({files} files)."),
-                            &format!("{count} carpetas de mods: {sz} ({files} archivos)."),
-                        )
+                        explorer.say(&format!("Mods: {sz}"), &format!("Mods: {sz}"))
                     };
                     window.set_saves_mod_text(text.into());
                 });
@@ -5244,8 +5081,8 @@ impl Explorer {
         if let Some(window) = self.window.upgrade() {
             window.set_saves_restore_path(path.into());
             let label = self.say(
-                &format!("Restore backup from {date}? Current files will be moved to the Recycle Bin first so this can be undone."),
-                &format!("¿Restaurar el respaldo del {date}? Los archivos actuales se moverán primero a la Papelera para poder deshacerlo."),
+                &format!("Restore the backup from {date}? What is there now goes to the Recycle Bin"),
+                &format!("¿Restaurar el respaldo del {date}? Lo que hay ahora irá a la Papelera"),
             );
             window.set_saves_restore_text(label.into());
         }
@@ -5291,7 +5128,8 @@ impl Explorer {
             }
         };
         let Some(row) = row else { return };
-        if let Some(open_row) = self.quick_look_win.borrow().as_ref().map(|s| s.row) {
+        let open_row = self.quick_look_win.borrow().as_ref().map(|s| s.row);
+        if let Some(open_row) = open_row {
             if open_row == row {
                 self.close_quick_look();
                 return;
@@ -5307,12 +5145,7 @@ impl Explorer {
         if entry.state != State::Here {
             return;
         }
-        if self.settings.borrow().details_hint_shown < 4 {
-            self.settings.borrow_mut().details_hint_shown = 4;
-            main.set_fact_quicklook_hint(false);
-            self.save_soon();
-        }
-        self.stop_details_preview_host();
+        self.stop_details_preview();
         let Ok(ql) = QuickLookWindow::new() else { return };
         sync_child_look(&main, &ql.global::<Look>(), &ql.global::<Say>());
         let saved_size = self.settings.borrow().quick_look_size;
@@ -5814,7 +5647,8 @@ impl Explorer {
     }
 
     fn close_quick_look_with_focus(&self, restore_focus: bool) {
-        let closed_row = if let Some(mut state) = self.quick_look_win.borrow_mut().take() {
+        let closing = self.quick_look_win.borrow_mut().take();
+        let closed_row = if let Some(mut state) = closing {
             let row = state.row;
             state.settle_timer.stop();
             state.path_copied_timer.stop();
@@ -6268,7 +6102,7 @@ impl Explorer {
     }
 
     fn start_quick_look_shell_host(&self, turn: u64, path: String) {
-        self.stop_details_preview_host();
+        self.stop_details_preview();
         let target = {
             let slot = self.quick_look_win.borrow();
             let Some(state) = slot.as_ref() else { return };
@@ -6370,23 +6204,13 @@ impl Explorer {
         });
     }
 
-    fn stop_details_preview_host(&self) {
-        {
-            let mut state = self.details_preview.borrow_mut();
-            state.turn = state.turn.wrapping_add(1).max(1);
-            state.settle_timer.stop();
-            state.host_timeout.stop();
-            if let Some(host) = state.host.take() {
-                host.stop();
-            }
-            state.pending_path = None;
-            state.loaded_path = None;
-        }
-        if let Some(window) = self.window.upgrade() {
-            if window.get_fact_preview_mode() == 5 {
-                window.set_fact_preview_mode(0);
-            }
-        }
+    fn stop_details_preview(&self) {
+        let mut state = self.details_preview.borrow_mut();
+        state.turn = state.turn.wrapping_add(1).max(1);
+        state.settle_timer.stop();
+        state.folder_size_stop.store(true, Ordering::Relaxed);
+        state.pending_path = None;
+        state.loaded_path = None;
     }
 
     fn clear_details_preview(&self) {
@@ -6395,10 +6219,6 @@ impl Explorer {
             state.turn = state.turn.wrapping_add(1).max(1);
             state.settle_timer.stop();
             state.folder_size_stop.store(true, Ordering::Relaxed);
-            state.host_timeout.stop();
-            if let Some(host) = state.host.take() {
-                host.stop();
-            }
             state.pending_path = None;
             state.loaded_path = None;
             state.entry = None;
@@ -6411,13 +6231,13 @@ impl Explorer {
             window.set_fact_preview_lines(model(Vec::new()));
             window.set_fact_preview_rows(model(Vec::new()));
             window.set_fact_preview_can_ql(false);
-            window.set_fact_quicklook_hint(false);
         }
     }
 
     fn details_panel_eligible(&self, window: &AppWindow) -> bool {
         window.get_details()
             && !window.get_painting()
+            && !window.get_many()
             && !window.get_at_home()
             && self.mode() < 5
             && self.quick_look_win.borrow().is_none()
@@ -6434,47 +6254,37 @@ impl Explorer {
             return;
         };
         window.set_fact_preview_can_ql(true);
-        let show_hint = self.settings.borrow().details_hint_shown < 4;
-        window.set_fact_quicklook_hint(show_hint);
         {
             let state = self.details_preview.borrow();
             if state.loaded_path.as_deref() == Some(entry.path.as_str())
                 || state.pending_path.as_deref() == Some(entry.path.as_str())
             {
-                drop(state);
-                self.sync_details_host();
                 return;
             }
         }
-        let expected_turn = {
+        {
             let mut state = self.details_preview.borrow_mut();
             state.turn = state.turn.wrapping_add(1).max(1);
             state.settle_timer.stop();
             state.folder_size_stop.store(true, Ordering::Relaxed);
-            state.host_timeout.stop();
-            if let Some(host) = state.host.take() {
-                host.stop();
-            }
             state.pending_path = Some(entry.path.clone());
             state.loaded_path = None;
             state.entry = Some(entry.clone());
             let turn = state.turn;
             state.settle_timer.start(
                 slint::TimerMode::SingleShot,
-                Duration::from_millis(140),
+                Duration::from_millis(250),
                 move || {
                     current(|explorer| explorer.start_details_preview(turn));
                 },
             );
-            turn
-        };
+        }
         window.set_fact_preview_mode(0);
         window.set_fact_preview_note(Default::default());
         window.set_fact_preview_summary(Default::default());
         window.set_fact_preview_size(Default::default());
         window.set_fact_preview_lines(model(Vec::new()));
         window.set_fact_preview_rows(model(Vec::new()));
-        let _ = expected_turn;
     }
 
     fn start_details_preview(&self, turn: u64) {
@@ -6502,7 +6312,7 @@ impl Explorer {
         let modified = entry.modified;
         std::thread::spawn(move || {
             system::prepare_thread();
-            let content = quicklook::load_preview(
+            let content = quicklook::load_still_preview(
                 &path,
                 is_dir,
                 size,
@@ -6525,16 +6335,13 @@ impl Explorer {
             self.clear_details_preview();
             return;
         }
-        let mut launch_folder_size: Option<(String, Arc<AtomicBool>)> = None;
-        let mut launch_shell_handler: Option<String> = None;
-        let bump_hint = {
+        let mut launch_folder_size: Option<(String, i64, Arc<AtomicBool>)> = None;
+        {
             let mut state = self.details_preview.borrow_mut();
             if state.turn != turn {
                 return;
             }
             state.loaded_path = state.pending_path.clone();
-            let should_bump = !state.hint_bumped;
-            state.hint_bumped = true;
             match content {
                 PreviewContent::Image { picture, info } => {
                     window.set_fact_preview_image(to_image(picture));
@@ -6579,7 +6386,7 @@ impl Explorer {
                     let stop = Arc::new(AtomicBool::new(false));
                     state.folder_size_stop = Arc::clone(&stop);
                     if let Some(e) = state.entry.as_ref() {
-                        launch_folder_size = Some((e.path.clone(), stop));
+                        launch_folder_size = Some((e.path.clone(), e.modified, stop));
                     }
                 }
                 PreviewContent::Archive { summary, items } => {
@@ -6597,184 +6404,61 @@ impl Explorer {
                     window.set_fact_preview_rows(model(rows));
                     window.set_fact_preview_mode(4);
                 }
-                PreviewContent::ShellHandler => {
-                    if let Some(e) = state.entry.as_ref() {
-                        launch_shell_handler = Some(e.path.clone());
-                    }
-                }
-                PreviewContent::Fallback { .. } => {
+                PreviewContent::ShellHandler | PreviewContent::Fallback { .. } => {
                     window.set_fact_preview_mode(0);
                 }
             }
-            should_bump
-        };
-        if bump_hint {
-            let shown = self.settings.borrow().details_hint_shown;
-            if shown < 4 {
-                self.settings.borrow_mut().details_hint_shown = shown + 1;
-                self.save_soon();
-            }
         }
-        if let Some((path, stop)) = launch_folder_size {
-            let spanish = self.spanish;
-            std::thread::spawn(move || {
-                if let Some(bytes) = games::measure_folder_size(std::path::Path::new(&path), &stop) {
-                    let _ = slint::invoke_from_event_loop(move || {
-                        current(|explorer| {
-                            if explorer.details_preview.borrow().turn == turn {
-                                if let Some(win) = explorer.window.upgrade() {
-                                    win.set_fact_preview_size(folder::size(bytes, spanish).into());
-                                }
-                            }
-                        });
-                    });
-                }
-            });
-        }
-        if let Some(path) = launch_shell_handler {
-            if self.quick_look_win.borrow().is_some() {
-                return;
-            }
-            window.set_fact_preview_mode(5);
-            let owner = self.owner();
-            let rect = self.details_host_physical_rect(&window);
-            if owner != 0 && rect.2 >= 20 && rect.3 >= 20 {
-                let bg = window.global::<Look>().get_window();
-                if let Some(host) = system::PreviewHost::start(
-                    owner,
-                    rect,
-                    [bg.red(), bg.green(), bg.blue()],
-                    &path,
-                    move |ok| {
-                        let _ = slint::invoke_from_event_loop(move || {
-                            current(|explorer| explorer.details_preview_shell_ready(turn, ok));
-                        });
-                    },
-                    move |host_hwnd| {
-                        let _ = slint::invoke_from_event_loop(move || {
-                            system::destroy_child_window(host_hwnd);
-                        });
-                    },
-                ) {
-                    let mut state = self.details_preview.borrow_mut();
-                    if state.turn == turn {
-                        state.host = Some(host);
-                        state.host_timeout.start(
-                            slint::TimerMode::SingleShot,
-                            Duration::from_millis(2500),
-                            move || {
-                                current(|explorer| explorer.details_preview_shell_ready(turn, false));
-                            },
-                        );
-                    } else {
-                        host.stop();
-                    }
-                } else {
-                    self.details_preview_shell_ready(turn, false);
-                }
-            } else {
-                self.details_preview_shell_ready(turn, false);
-            }
+        if let Some((path, modified, stop)) = launch_folder_size {
+            self.measure_shown_folder(turn, path, modified, stop);
         }
     }
 
-    fn details_preview_shell_ready(&self, turn: u64, ok: bool) {
-        let fallback_req = {
-            let mut state = self.details_preview.borrow_mut();
-            if state.turn != turn {
-                return;
-            }
-            state.host_timeout.stop();
-            if ok {
-                drop(state);
-                self.sync_details_host();
-                return;
-            }
-            if let Some(host) = state.host.take() {
-                host.stop();
-            }
-            let Some(entry) = state.entry.as_ref() else { return };
-            (
-                entry.path.clone(),
-                entry.size,
-                entry.modified,
-                self.fact_icon_pixels(),
-                self.spanish,
-            )
+    fn measure_shown_folder(&self, turn: u64, path: String, modified: i64, stop: Arc<AtomicBool>) {
+        let known = {
+            let cache = self.folder_sizes.borrow();
+            (!cache.needs_measure(&path, modified)).then(|| cache.get(&path)).flatten()
         };
-        if let Some(window) = self.window.upgrade() {
-            window.set_fact_preview_mode(0);
+        if let Some(known) = known {
+            return self.shown_folder_measured(turn, &path, known.size, modified);
         }
+        if self.space_opened.get() {
+            let (folder, wanted) = (folder::parent(&path).unwrap_or_default(), path.clone());
+            let fallback = stop.clone();
+            let asked = self.ask(Ask::Folder { path: folder, if_loaded: true }, move |answer| {
+                let size = answer.rows.iter().find(|row| row.folder && row.path.eq_ignore_ascii_case(&wanted)).map(|row| row.size);
+                let _ = slint::invoke_from_event_loop(move || {
+                    current(|explorer| match size {
+                        Some(size) => explorer.shown_folder_measured(turn, &wanted, size, modified),
+                        None => explorer.walk_shown_folder(turn, wanted, modified, fallback),
+                    });
+                });
+            });
+            if asked {
+                return;
+            }
+        }
+        self.walk_shown_folder(turn, path, modified, stop);
+    }
+
+    fn walk_shown_folder(&self, turn: u64, path: String, modified: i64, stop: Arc<AtomicBool>) {
         std::thread::spawn(move || {
-            system::prepare_thread();
-            let fb = quicklook::load_fallback(
-                &fallback_req.0,
-                fallback_req.1,
-                fallback_req.2,
-                "",
-                fallback_req.3,
-                fallback_req.4,
-            );
-            system::finish_thread();
+            std::thread::sleep(Duration::from_millis(500));
+            let Some(size) = folder::folder_size(&path, &stop) else { return };
             let _ = slint::invoke_from_event_loop(move || {
-                current(|explorer| explorer.details_preview_ready(turn, fb));
+                current(|explorer| explorer.shown_folder_measured(turn, &path, size, modified));
             });
         });
     }
 
-    fn details_host_physical_rect(&self, window: &AppWindow) -> (i32, i32, i32, i32) {
-        let dpr = window.window().scale_factor().max(1.0);
-        let look_scale = window.global::<Look>().get_scale().max(0.5);
-        let (bx, by, bw, bh) = self.details_preview.borrow().box_rect;
-        let target_h = if window.get_fact_preview_mode() == 5 {
-            bh.max(200.0 * look_scale)
-        } else {
-            bh
-        };
-        let x = ((bx + 1.0) * dpr).round() as i32;
-        let y = ((by + 1.0) * dpr).round() as i32;
-        let w = ((bw - 2.0).max(1.0) * dpr).round() as i32;
-        let h = ((target_h - 2.0).max(1.0) * dpr).round() as i32;
-        (x, y, w, h)
-    }
-
-    fn details_host_should_be_visible(&self, window: &AppWindow) -> bool {
-        let state = self.details_preview.borrow();
-        let (_, by, bw, bh) = state.box_rect;
-        let panel_top = state.panel_top;
-        self.details_panel_eligible(window)
-            && !window.get_sliding()
-            && window.get_menu() == 0
-            && !window.get_help()
-            && self.quick_look_win.borrow().is_none()
-            && window.get_fact_preview_mode() == 5
-            && bw >= 20.0
-            && bh >= 20.0
-            && by >= panel_top - 1.0
-    }
-
-    fn sync_details_host(&self) {
-        let Some(window) = self.window.upgrade() else { return };
-        let visible = self.details_host_should_be_visible(&window);
-        let rect = self.details_host_physical_rect(&window);
-        let state = self.details_preview.borrow();
-        if let Some(host) = state.host.as_ref() {
-            if visible {
-                host.resize(rect);
-                host.set_visible(true);
-            } else {
-                host.set_visible(false);
-            }
+    fn shown_folder_measured(&self, turn: u64, path: &str, size: u64, modified: i64) {
+        self.folder_sizes.borrow_mut().put(path, size, modified);
+        if self.details_preview.borrow().turn != turn {
+            return;
         }
-    }
-
-    fn details_preview_bounds(&self, x: f32, y: f32, w: f32, h: f32, panel_top: f32) {
-        {
-            let mut state = self.details_preview.borrow_mut();
-            state.box_rect = (x, y, w, h);
-            state.panel_top = panel_top;
+        if let Some(window) = self.window.upgrade() {
+            window.set_fact_preview_size(folder::size(size, self.spanish).into());
         }
-        self.sync_details_host();
     }
 
     fn details_overlay_changed(&self) {
@@ -6783,7 +6467,6 @@ impl Explorer {
             self.clear_details_preview();
             return;
         }
-        self.sync_details_host();
         let has_preview = {
             let state = self.details_preview.borrow();
             state.pending_path.is_some() || state.loaded_path.is_some()
@@ -6808,6 +6491,7 @@ impl Explorer {
         self.compress_next_id.set(id);
         let details_open = self.settings.borrow().progress_details.get("backup").copied().unwrap_or(false);
         progress_win.set_extracting(true);
+        progress_win.set_backup(true);
         progress_win.set_heading(heading.clone().into());
         progress_win.set_full_heading(full_heading.clone().into());
         progress_win.set_calculating(true);
@@ -7167,7 +6851,6 @@ impl Explorer {
 
     fn load(&self, x: f32, y: f32, fresh: bool) {
         let Some(window) = self.window.upgrade() else { return };
-        self.cancel_preload();
         self.stop_folder_sizes();
         if self.naming.borrow_mut().take().is_some() {
             self.stop_naming();
@@ -7186,6 +6869,7 @@ impl Explorer {
         }
         self.show_frame();
         if fresh {
+            self.close_many();
             self.other_sort.set(if location == DELETED {
                 (1, true)
             } else if location.starts_with(SEARCH) {
@@ -7193,6 +6877,9 @@ impl Explorer {
             } else {
                 (3, true)
             });
+        }
+        if !self.at_games() {
+            self.stop_games_work();
         }
         if self.mode() == 5 {
             self.watch.take();
@@ -7202,6 +6889,7 @@ impl Explorer {
             window.set_show_quick(false);
             self.load_games_view(fresh);
             if fresh {
+                self.refresh_games();
                 window.invoke_enter(x, y);
             }
             return;
@@ -7706,7 +7394,7 @@ impl Explorer {
         self.items.mark(rows);
         window.set_selected(cursor.map_or(-1, |row| row as i32));
         self.show_facts();
-        self.schedule_preload();
+        self.selection_moved();
     }
 
     fn marked_paths(&self) -> HashSet<String> {
@@ -7857,56 +7545,49 @@ impl Explorer {
                     let saves_text = match self.game_saves.borrow().get(&game.id) {
                         Some(list) if !list.is_empty() => list
                             .iter()
-                            .map(|s| format!("{} ({})", folder::last_name(&s.path), self.save_confidence_label(s.confidence)))
+                            .map(|s| folder::last_name(&s.path))
                             .collect::<Vec<_>>()
                             .join("\n"),
                         _ => self.say("None detected", "Ninguna detectada"),
                     };
-                    add("Saved games", "Partidas guardadas", saves_text);
+                    add("Saves", "Partidas", saves_text);
                     if game.available {
                         if game.launch_target.is_some() {
                             actions.push(PanelAction {
                                 id: "play".into(),
                                 label: self.say("Play", "Jugar").into(),
-                                primary: true,
                             });
                         }
                         actions.push(PanelAction {
                             id: "folder".into(),
                             label: self.say("Open folder", "Abrir carpeta").into(),
-                            primary: false,
                         });
                         actions.push(PanelAction {
                             id: "saves".into(),
                             label: self.say("Saved games", "Partidas guardadas").into(),
-                            primary: false,
                         });
                         if game.mods_path.is_some() {
                             actions.push(PanelAction {
                                 id: "mods".into(),
-                                label: self.say("Mods folder", "Carpeta de mods").into(),
-                                primary: false,
+                                label: self.say("Mods", "Mods").into(),
                             });
                         }
                         if game.minecraft && game.worlds_path.is_some() {
                             actions.push(PanelAction {
                                 id: "worlds".into(),
                                 label: self.say("Worlds", "Mundos").into(),
-                                primary: false,
                             });
                         }
                         if game.minecraft && game.resource_packs_path.is_some() {
                             actions.push(PanelAction {
                                 id: "resourcepacks".into(),
                                 label: self.say("Resource packs", "Paquetes de recursos").into(),
-                                primary: false,
                             });
                         }
                         if game.minecraft && game.shader_packs_path.is_some() {
                             actions.push(PanelAction {
                                 id: "shaders".into(),
                                 label: "Shaders".into(),
-                                primary: false,
                             });
                         }
                     }
@@ -7928,7 +7609,7 @@ impl Explorer {
             }
             window.set_fact_preview_can_ql(has_game);
             window.set_facts(model(facts));
-            window.set_fact_actions(model(actions));
+            self.show_actions(&window, actions);
             window.set_marked(marked.len() as i32);
             window.set_can_restore(false);
             window.set_selected_pinned(false);
@@ -7951,8 +7632,9 @@ impl Explorer {
                 Some(e) if e.path.starts_with(":save-dir:") => {
                     let path = e.path.strip_prefix(":save-dir:").unwrap_or("");
                     if let Some((sf, mtime, sz)) = page.saves.iter().find(|(s, ..)| s.path == path) {
-                        add("Confidence", "Confianza", self.save_confidence_label(sf.confidence));
-                        add("Source", "Origen", sf.method.clone());
+                        if sf.confidence == SaveConfidence::Probable {
+                            add("Status", "Estado", self.say("To confirm", "Por confirmar"));
+                        }
                         if let Some(b) = sz {
                             add("Size", "Tamaño", folder::size(*b, self.spanish));
                         }
@@ -7963,19 +7645,16 @@ impl Explorer {
                         actions.push(PanelAction {
                             id: "open".into(),
                             label: self.say("Open folder", "Abrir carpeta").into(),
-                            primary: true,
                         });
                         if sf.confidence == SaveConfidence::Probable {
                             actions.push(PanelAction {
                                 id: "confirm".into(),
-                                label: self.say("Confirm save folder", "Confirmar carpeta").into(),
-                                primary: false,
+                                label: self.say("These are the saves", "Son estas partidas").into(),
                             });
                         }
                         actions.push(PanelAction {
                             id: "remove".into(),
                             label: self.say("Remove from list", "Quitar de la lista").into(),
-                            primary: false,
                         });
                         window.set_fact_icon(self.icon("folder", self.fact_icon_pixels()));
                         window.set_fact_name(e.name.as_str().into());
@@ -7989,18 +7668,16 @@ impl Explorer {
                             BackupKind::Mods => self.say("Mods", "Mods"),
                         };
                         add("Type", "Tipo", kind);
-                        add("Date", "Fecha", saves::format_backup_date(rec.manifest.created_unix));
+                        add("Date", "Fecha", folder::date(rec.manifest.created_unix, self.spanish));
                         add("Size", "Tamaño", folder::size(rec.manifest.total_bytes, self.spanish));
                         add("Files", "Archivos", rec.manifest.total_files.to_string());
                         actions.push(PanelAction {
                             id: "restore".into(),
-                            label: self.say("Restore...", "Restaurar...").into(),
-                            primary: true,
+                            label: self.say("Restore", "Restaurar").into(),
                         });
                         actions.push(PanelAction {
                             id: "open".into(),
-                            label: self.say("Open backup folder", "Abrir carpeta del respaldo").into(),
-                            primary: false,
+                            label: self.say("Open folder", "Abrir carpeta").into(),
                         });
                         window.set_fact_icon(self.icon("archive", self.fact_icon_pixels()));
                         window.set_fact_name(e.name.as_str().into());
@@ -8009,7 +7686,7 @@ impl Explorer {
                 _ => {
                     let s_count = page.saves.len();
                     let b_count = page.backups.len();
-                    add("Save folders", "Carpetas de partidas", s_count.to_string());
+                    add("Saves", "Partidas", s_count.to_string());
                     add("Backups", "Respaldos", b_count.to_string());
                     window.set_fact_icon(self.icon("games", self.fact_icon_pixels()));
                     window.set_fact_name(self.say("Saved games", "Partidas guardadas").into());
@@ -8017,7 +7694,7 @@ impl Explorer {
             }
             drop(page);
             window.set_facts(model(facts));
-            window.set_fact_actions(model(actions));
+            self.show_actions(&window, actions);
             window.set_marked(marked.len() as i32);
             window.set_can_restore(false);
             window.set_selected_pinned(false);
@@ -8033,7 +7710,7 @@ impl Explorer {
             window.set_status(self.view_status(count).unwrap_or_default().into());
             return;
         }
-        window.set_fact_actions(model(Vec::new()));
+        self.show_actions(&window, Vec::new());
         match &entry {
             Some(entry) => {
                 add("Type", "Tipo", self.kind(entry));
@@ -8275,9 +7952,6 @@ impl Explorer {
             None => {}
         }
         if let Some(state) = self.quick_look_win.borrow().as_ref() {
-            sync_child_look(&window, &state.window.global::<Look>(), &state.window.global::<Say>());
-        }
-        if let Some(state) = self.batch_rename_win.borrow().as_ref() {
             sync_child_look(&window, &state.window.global::<Look>(), &state.window.global::<Say>());
         }
     }
@@ -8629,6 +8303,9 @@ impl Explorer {
 
     fn done(&self, job: Job, occupied: HashSet<String>, outcome: Outcome, undoing: bool) {
         self.worked();
+        if matches!(job, Job::RenameMany(_)) {
+            self.forget_names();
+        }
         let changes = job.own_changes(outcome.changes);
         if !undoing {
             if let Some(undo) = job.undo(&changes, &occupied) {
@@ -8714,7 +8391,7 @@ impl Explorer {
             Job::Copy { .. } => self.say("Undo copy", "Deshacer copia"),
             Job::Move { .. } => self.say("Undo move", "Deshacer mover"),
             Job::Rename { .. } => self.say("Undo rename", "Deshacer cambio de nombre"),
-            Job::RenameMany(_) => self.say("Undo batch rename", "Deshacer cambio de nombre en lote"),
+            Job::RenameMany(_) => self.say("Undo rename", "Deshacer cambio de nombre"),
             Job::Create { .. } => self.say("Undo new folder", "Deshacer carpeta nueva"),
             _ => self.say("Undo delete", "Deshacer borrado"),
         }
@@ -8914,7 +8591,7 @@ impl Explorer {
             if self.guarded(&paths) {
                 return;
             }
-            self.open_batch_rename(marked);
+            self.open_many(marked);
             return;
         }
         let ([entry], Some(row)) = (marked.as_slice(), self.cursor()) else { return };
@@ -8931,292 +8608,6 @@ impl Explorer {
         window.set_rename_end(work::stem_length(shown, entry.folder || !extensions) as i32);
         window.invoke_reveal(row as i32);
         window.set_renaming(row as i32);
-    }
-
-    fn open_batch_rename(&self, marked: Vec<Entry>) {
-        self.close_batch_rename();
-        let Some(main) = self.window.upgrade() else { return };
-        let Ok(dialog) = BatchRenameWindow::new() else { return };
-        sync_child_look(&main, &dialog.global::<Look>(), &dialog.global::<Say>());
-        let count = marked.len();
-        let heading = self.say(
-            &format!("Rename {count} items"),
-            &format!("Cambiar nombre a {count} elementos"),
-        );
-        let saved_tab = self.settings.borrow().batch_rename_tab.clamp(0, 4);
-        let saved_size = self.settings.borrow().window_sizes.get("batch_rename").copied();
-        dialog.set_heading(heading.into());
-        dialog.set_active_tab(saved_tab);
-        dialog.set_find_text(Default::default());
-        dialog.set_replace_text(Default::default());
-        dialog.set_match_case(false);
-        dialog.set_numbering(false);
-        dialog.set_pattern_text(Default::default());
-        dialog.set_start_text("1".into());
-        dialog.set_step_text("1".into());
-        dialog.set_number_pos(0);
-        dialog.set_prefix_text(Default::default());
-        dialog.set_suffix_text(Default::default());
-        dialog.set_case_mode(0);
-        dialog.set_change_ext(false);
-        dialog.set_ext_text(Default::default());
-        dialog.on_tab_picked(|tab| {
-            current(|explorer| {
-                explorer.settings.borrow_mut().batch_rename_tab = tab.clamp(0, 4);
-                explorer.save_soon();
-            });
-        });
-        dialog.on_clear_action(|action| {
-            current(|explorer| explorer.clear_batch_rename_action(action));
-        });
-        dialog.on_options_changed(|| {
-            current(|explorer| explorer.update_batch_rename_preview());
-        });
-        dialog.on_apply(|| {
-            current(|explorer| explorer.apply_batch_rename());
-        });
-        dialog.on_dismiss(|| {
-            current(|explorer| explorer.close_batch_rename());
-        });
-        dialog.window().on_close_requested(|| {
-            current(|explorer| explorer.close_batch_rename());
-            slint::CloseRequestResponse::HideWindow
-        });
-        #[cfg(target_os = "windows")]
-        {
-            use slint::winit_030::winit::event::WindowEvent as WinitEvent;
-            use slint::winit_030::{EventResult, WinitWindowAccessor};
-            dialog.window().on_winit_window_event(|_, event| {
-                match event {
-                    WinitEvent::Moved(_) | WinitEvent::Resized(_) => {
-                        current(|explorer| explorer.save_batch_rename_bounds());
-                    }
-                    _ => {}
-                }
-                EventResult::Propagate
-            });
-        }
-        if let Some(sz) = saved_size {
-            let areas = system::monitor_work_areas();
-            let max_w = areas.iter().map(|a| a.2).max().unwrap_or(1600).max(600);
-            let max_h = areas.iter().map(|a| a.3).max().unwrap_or(1000).max(480);
-            let w = sz.width.clamp(580, max_w) as u32;
-            let h = sz.height.clamp(460, max_h) as u32;
-            dialog.window().set_size(slint::PhysicalSize::new(w, h));
-        }
-        if dialog.show().is_err() {
-            return;
-        }
-        let inputs: Vec<BatchInput> = marked
-            .into_iter()
-            .filter(|e| e.state == State::Here)
-            .map(|e| BatchInput {
-                path: e.path,
-                name: e.name,
-                folder: e.folder,
-            })
-            .collect();
-        *self.batch_rename_win.borrow_mut() = Some(BatchRenameState {
-            window: dialog,
-            inputs,
-            placed: false,
-        });
-        self.update_batch_rename_preview();
-        self.position_batch_rename_window(true);
-        let _ = slint::invoke_from_event_loop(|| {
-            current(|explorer| explorer.position_batch_rename_window(true));
-        });
-        slint::Timer::single_shot(Duration::from_millis(30), || {
-            current(|explorer| explorer.position_batch_rename_window(false));
-        });
-    }
-
-    fn position_batch_rename_window(&self, force: bool) {
-        let owner = self.owner();
-        let mut slot = self.batch_rename_win.borrow_mut();
-        let Some(state) = slot.as_mut() else { return };
-        if state.placed && !force {
-            return;
-        }
-        let child_hwnd = window_hwnd(state.window.window());
-        if child_hwnd == 0 {
-            return;
-        }
-        system::set_window_owner(child_hwnd, owner);
-        self.place_child_window(child_hwnd, "batch_rename", 0);
-        system::bring_to_front(child_hwnd);
-        state.window.invoke_focus_keys();
-        state.placed = true;
-    }
-
-    fn save_batch_rename_bounds(&self) {
-        let rect = {
-            let slot = self.batch_rename_win.borrow();
-            let Some(state) = slot.as_ref() else { return };
-            if !state.placed {
-                return;
-            }
-            system::window_rect(window_hwnd(state.window.window()))
-        };
-        if let Some((x, y, w, h)) = rect {
-            if w >= 400 && h >= 320 {
-                let mut settings = self.settings.borrow_mut();
-                settings
-                    .window_positions
-                    .insert("batch_rename".to_string(), WindowPos { x, y });
-                settings
-                    .window_sizes
-                    .insert("batch_rename".to_string(), WindowSize { width: w, height: h });
-                drop(settings);
-                self.save_soon();
-            }
-        }
-    }
-
-    fn clear_batch_rename_action(&self, action: i32) {
-        {
-            let slot = self.batch_rename_win.borrow();
-            let Some(state) = slot.as_ref() else { return };
-            let win = &state.window;
-            match action {
-                0 => {
-                    win.set_find_text(Default::default());
-                    win.set_replace_text(Default::default());
-                    win.set_match_case(false);
-                }
-                1 => {
-                    win.set_numbering(false);
-                    win.set_pattern_text(Default::default());
-                    win.set_start_text("1".into());
-                    win.set_step_text("1".into());
-                    win.set_number_pos(0);
-                }
-                2 => {
-                    win.set_prefix_text(Default::default());
-                    win.set_suffix_text(Default::default());
-                }
-                3 => {
-                    win.set_case_mode(0);
-                }
-                4 => {
-                    win.set_change_ext(false);
-                    win.set_ext_text(Default::default());
-                }
-                _ => return,
-            }
-        }
-        self.update_batch_rename_preview();
-    }
-
-    fn batch_rename_options(win: &BatchRenameWindow) -> BatchOptions {
-        let start = win.get_start_text().trim().parse::<i64>().unwrap_or(1);
-        let step = win.get_step_text().trim().parse::<i64>().unwrap_or(1);
-        BatchOptions {
-            find: win.get_find_text().to_string(),
-            replace: win.get_replace_text().to_string(),
-            match_case: win.get_match_case(),
-            numbering: win.get_numbering(),
-            pattern: win.get_pattern_text().to_string(),
-            start,
-            step,
-            number_pos: NumberPosition::from_index(win.get_number_pos()),
-            prefix: win.get_prefix_text().to_string(),
-            suffix: win.get_suffix_text().to_string(),
-            case_mode: CaseMode::from_index(win.get_case_mode()),
-            change_ext: win.get_change_ext(),
-            new_ext: win.get_ext_text().to_string(),
-        }
-    }
-
-    fn update_batch_rename_preview(&self) {
-        let slot = self.batch_rename_win.borrow();
-        let Some(state) = slot.as_ref() else { return };
-        let opts = Self::batch_rename_options(&state.window);
-        let plan = batch_rename::compute_plan(&state.inputs, &opts);
-        let flags = batch_rename::active_flags(&opts);
-        let chips: Vec<BatchActionChip> = batch_rename::active_summaries(&opts, self.spanish)
-            .into_iter()
-            .map(|(action, label)| BatchActionChip {
-                action,
-                label: label.into(),
-            })
-            .collect();
-        let rows: Vec<BatchRenameRow> = plan
-            .items
-            .iter()
-            .map(|item| {
-                let conflict = match item.conflict {
-                    ConflictKind::None => String::new(),
-                    ConflictKind::Empty => self.say("Name is empty or invalid", "Nombre vacío o inválido"),
-                    ConflictKind::InvalidChars => self.say("Contains invalid characters", "Contiene caracteres inválidos"),
-                    ConflictKind::ReservedName => self.say("Reserved by Windows", "Reservado por Windows"),
-                    ConflictKind::TooLong => self.say("Name is too long", "Nombre demasiado largo"),
-                    ConflictKind::DuplicateInBatch => self.say("Duplicate name", "Nombre duplicado"),
-                    ConflictKind::ExistsOnDisk => self.say("Already exists", "Ya existe en la carpeta"),
-                };
-                BatchRenameRow {
-                    current: item.current.as_str().into(),
-                    proposed: item.proposed.as_str().into(),
-                    diff_before: item.diff_before.as_str().into(),
-                    diff_changed: item.diff_changed.as_str().into(),
-                    diff_after: item.diff_after.as_str().into(),
-                    changed: item.changed,
-                    conflict: conflict.into(),
-                }
-            })
-            .collect();
-        let total = plan.items.len();
-        let summary = if self.spanish {
-            let change_word = if plan.changed_count == 1 { "cambia" } else { "cambian" };
-            let conflict_word = if plan.conflict_count == 1 { "conflicto" } else { "conflictos" };
-            format!("{} de {total} {change_word}, {} {conflict_word}", plan.changed_count, plan.conflict_count)
-        } else {
-            let change_word = if plan.changed_count == 1 { "changes" } else { "change" };
-            let conflict_word = if plan.conflict_count == 1 { "conflict" } else { "conflicts" };
-            format!("{} of {total} {change_word}, {} {conflict_word}", plan.changed_count, plan.conflict_count)
-        };
-        state.window.set_active_marks(model(flags.to_vec()));
-        state.window.set_active_chips(model(chips));
-        state.window.set_rows(model(rows));
-        state.window.set_changed_count(plan.changed_count as i32);
-        state.window.set_conflict_count(plan.conflict_count as i32);
-        state.window.set_summary_text(summary.into());
-    }
-
-    fn apply_batch_rename(&self) {
-        let pairs = {
-            let slot = self.batch_rename_win.borrow();
-            let Some(state) = slot.as_ref() else { return };
-            let opts = Self::batch_rename_options(&state.window);
-            let plan = batch_rename::compute_plan(&state.inputs, &opts);
-            if plan.conflict_count > 0 || plan.changed_count == 0 {
-                return;
-            }
-            plan.items
-                .into_iter()
-                .filter(|item| item.changed)
-                .map(|item| (item.path, item.proposed))
-                .collect::<Vec<_>>()
-        };
-        self.close_batch_rename();
-        if !pairs.is_empty() {
-            self.run(Job::RenameMany(pairs), false);
-        }
-    }
-
-    fn close_batch_rename(&self) {
-        self.save_batch_rename_bounds();
-        if let Some(state) = self.batch_rename_win.borrow_mut().take() {
-            let _ = state.window.hide();
-        }
-        let owner = self.owner();
-        if owner != 0 {
-            system::bring_to_front(owner);
-        }
-        if let Some(main) = self.window.upgrade() {
-            main.invoke_focus_keys();
-        }
-        self.sync_details_host();
     }
 
     fn renamed(&self, text: &str) {
@@ -9330,9 +8721,6 @@ impl Explorer {
             None => {}
         }
         if let Some(state) = self.quick_look_win.borrow().as_ref() {
-            sync_child_look(&window, &state.window.global::<Look>(), &state.window.global::<Say>());
-        }
-        if let Some(state) = self.batch_rename_win.borrow().as_ref() {
             sync_child_look(&window, &state.window.global::<Look>(), &state.window.global::<Say>());
         }
     }
@@ -10126,6 +9514,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         games_watcher: RefCell::default(),
         games_size_stop: RefCell::new(Arc::new(AtomicBool::new(false))),
         games_turn: Cell::new(0),
+        games_stale: Cell::new(false),
         game_launcher: RefCell::default(),
         game_icons: RefCell::default(),
         game_icons_pending: RefCell::default(),
@@ -10135,7 +9524,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         game_saves_page: RefCell::default(),
         quick_look_win: RefCell::default(),
         details_preview: RefCell::default(),
-        batch_rename_win: RefCell::default(),
+        many: RefCell::default(),
         space_opened: Cell::new(false),
         size_stop: RefCell::new(Arc::new(AtomicBool::new(false))),
         measuring: Cell::new(false),
@@ -10205,11 +9594,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         shell_displayed_main: RefCell::default(),
         pending_shell_action: RefCell::default(),
         pending_invoke_session: Cell::new(0),
-        preload_gen: Cell::new(0),
-        preload_timer: slint::Timer::default(),
-        preload_expire: slint::Timer::default(),
         open_wait_timer: slint::Timer::default(),
-        preloaded: RefCell::default(),
         pending_open: RefCell::default(),
         permit: RefCell::default(),
         starting: RefCell::default(),
@@ -10234,11 +9619,12 @@ pub fn run() -> Result<(), slint::PlatformError> {
     explorer.show_clipboard();
     explorer.show_look();
     explorer.load(0.0, 0.0, true);
-    explorer.refresh_games();
+    if explorer.games.borrow().is_empty() {
+        explorer.refresh_games();
+    }
     window.window().on_close_requested(|| {
         current(|explorer| {
             explorer.close_quick_look();
-            explorer.close_batch_rename();
             explorer.close_compress_options();
             explorer.clear_details_preview();
         });
@@ -10248,13 +9634,11 @@ pub fn run() -> Result<(), slint::PlatformError> {
     watch(&window);
     let result = slint::run_event_loop();
     explorer.stop_games_work();
-    explorer.close_batch_rename();
     explorer.clear_details_preview();
     explorer.close_quick_look();
     explorer.close_extract_dialog();
     explorer.close_all_compress_jobs();
     explorer.close_compress_options();
-    explorer.cancel_preload();
     explorer.menu_closed();
     explorer.save();
     EXPLORER.with(|slot| slot.borrow_mut().take());
@@ -10292,7 +9676,6 @@ fn watch(window: &AppWindow) {
                     if let Some(window) = explorer.window.upgrade() {
                         window.set_large(large.unwrap_or(false));
                     }
-                    explorer.sync_details_host();
                 });
             }
             WindowEvent::MouseInput {
@@ -10538,6 +9921,7 @@ fn connect(window: &AppWindow) {
     window.on_more_options(|x, y| with(|e| e.more_options(x, y)));
     window.on_set_game_launcher(|idx| with(|e| e.set_game_launcher(idx)));
     window.on_set_games_grouped(|on| with(|e| e.set_games_grouped(on)));
+    window.on_show_game(|id| with(|e| e.show_game(&id)));
     window.on_game_action(|id, action| with(|e| e.game_action(&id, &action)));
     window.on_fact_action(|action| with(|e| e.fact_action(&action)));
     window.on_save_item_action(|action, path| with(|e| e.save_item_action(&action, &path)));
@@ -10567,6 +9951,9 @@ fn connect(window: &AppWindow) {
             }
         })
     });
+    window.global::<Many>().on_changed(|| with(|e| e.plan_many()));
+    window.global::<Many>().on_apply(|| with(|e| e.apply_many()));
+    window.global::<Many>().on_cancel(|| with(|e| e.close_many()));
     window.on_set_folder_sizes(|on| with(|e| e.set_folder_sizes(on)));
     window.on_set_hidden_files(|on| with(|e| e.set_hidden_files(on)));
     window.on_set_file_extensions(|on| with(|e| e.set_file_extensions(on)));
@@ -10659,9 +10046,6 @@ fn connect(window: &AppWindow) {
         })
     });
     window.on_system_changed(|| with(|e| e.show_look()));
-    window.on_details_preview_sync(|x, y, w, h, top| {
-        with(|e| e.details_preview_bounds(x, y, w, h, top))
-    });
     window.on_details_overlay_changed(|| with(|e| e.details_overlay_changed()));
 }
 
@@ -10866,7 +10250,6 @@ mod tests {
         let mut stale_dropped = 0usize;
         let mut verified_applied = 0usize;
         let mut cache_hits = 0usize;
-        let mut preload_hits = 0usize;
 
         let targets: &[(&str, MenuItemKind)] = &[
             ("txt", MenuItemKind::File { ext: "txt".into(), perceived: "text".into() }),
@@ -10916,71 +10299,33 @@ mod tests {
 
         for iter in 0..1000usize {
             let (tag, kind) = &targets[next_rand() % targets.len()];
-            let mut preload_ready: Option<(u64, MenuItemKind, Vec<system::ShellItem>)> = None;
-
-            if next_rand() % 3 == 0 && !matches!(kind, MenuItemKind::Background) {
-                let pid = router.start_preload();
-                let pre_items = items_for(tag, (iter as u32) * 10 + 1);
-                if next_rand() % 2 == 0 {
-                    assert_eq!(router.route(pid), SessionRoute::Preload);
-                    cache.insert(kind.clone(), pre_items.clone());
-                    preload_ready = Some((pid, kind.clone(), pre_items));
-                } else {
-                    in_flight.push((pid, kind.clone(), pre_items, false));
-                }
-            }
-
             let mut more_row_present = true;
             let mut more_loading = false;
             let mut displayed_main: Vec<system::ShellItem> = Vec::new();
             let mut displayed_more: Vec<system::ShellItem> = Vec::new();
-            let active_id: u64;
-
-            if let Some((pid, _, items)) = preload_ready {
-                router.adopt_preload(pid);
-                active_id = pid;
-                preload_hits += 1;
-                let (m, mo) = partition_shell_items(&items, &BTreeMap::new());
-                displayed_main = m.into_iter().map(|i| items[i].clone()).collect();
-                displayed_more = mo.into_iter().map(|i| items[i].clone()).collect();
+            let active_id = router.start_active();
+            if let Some(cached) = cache.get(kind).cloned() {
+                cache_hits += 1;
+                let (m, mo) = partition_shell_items(&cached, &BTreeMap::new());
+                displayed_main = m.into_iter().map(|i| cached[i].clone()).collect();
+                displayed_more = mo.into_iter().map(|i| cached[i].clone()).collect();
             } else {
-                router.clear_preload();
-                active_id = router.start_active();
-                if let Some(cached) = cache.get(kind).cloned() {
-                    cache_hits += 1;
-                    let (m, mo) = partition_shell_items(&cached, &BTreeMap::new());
-                    displayed_main = m.into_iter().map(|i| cached[i].clone()).collect();
-                    displayed_more = mo.into_iter().map(|i| cached[i].clone()).collect();
-                } else {
-                    more_loading = true;
-                }
-                let failed = next_rand() % 11 == 0;
-                in_flight.push((active_id, kind.clone(), items_for(tag, (iter as u32) * 10 + 5), failed));
+                more_loading = true;
             }
+            let failed = next_rand() % 11 == 0;
+            in_flight.push((active_id, kind.clone(), items_for(tag, (iter as u32) * 10 + 5), failed));
 
             assert!(more_row_present);
             assert!(displayed_more.iter().all(|i| i.pin_id.contains(tag)));
             assert!(displayed_main.iter().all(|i| i.pin_id.contains(tag)));
 
-            if next_rand() % 4 == 0 {
-                let stale_pre = router.start_preload();
-                assert_eq!(router.active(), active_id);
-                assert_eq!(router.route(stale_pre), SessionRoute::Preload);
-                in_flight.push((stale_pre, MenuItemKind::Folder, items_for("folder", 999), false));
-            }
-
-            let drain_count = in_flight.len().min(3);
+            let drain_count = if next_rand() % 2 == 0 { in_flight.len().min(2) } else { 0 };
             for _ in 0..drain_count {
                 let pick = next_rand() % in_flight.len();
                 let (sid, skind, sitems, failed) = in_flight.remove(pick);
                 match router.route(sid) {
                     SessionRoute::Drop => {
                         stale_dropped += 1;
-                    }
-                    SessionRoute::Preload => {
-                        if !failed {
-                            cache.insert(skind, sitems);
-                        }
                     }
                     SessionRoute::Active => {
                         assert_eq!(sid, active_id);
@@ -11012,7 +10357,6 @@ mod tests {
         assert!(stale_dropped > 100);
         assert!(verified_applied > 200);
         assert!(cache_hits > 100);
-        assert!(preload_hits > 50);
     }
 
     #[test]

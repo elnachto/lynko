@@ -1,0 +1,191 @@
+import { ScrollView } from "std-widgets.slint";
+import { Look, Say, Shape, Tip } from "look.slint";
+import { Field, Heading, Plain, Reach, Segment, Tool } from "parts.slint";
+
+export global Many {
+    in property <string> title;
+    in property <string> note;
+    in property <bool> wrong;
+    in property <bool> ready;
+    in-out property <string> name;
+    in-out property <string> find;
+    in-out property <string> replace;
+    in-out property <bool> exact;
+    in-out property <string> before;
+    in-out property <string> after;
+    in-out property <int> letters;
+    in-out property <int> number;
+    in-out property <string> from: "1";
+    in-out property <string> extension;
+    callback changed;
+    callback apply;
+    callback cancel;
+}
+
+component Letter inherits Rectangle {
+    in property <bool> on;
+    in property <string> label;
+    callback clicked;
+    width: 32px * Look.scale;
+    height: 26px * Look.scale;
+    border-radius: 6px;
+    background: on ? Look.selected : touch.has-hover ? Look.nav : transparent;
+    animate background { duration: Look.quick; }
+    accessible-role: button;
+    accessible-label: label;
+    accessible-checked: on;
+    accessible-action-default => { root.clicked(); }
+    Text { text: "Aa"; color: root.on ? Look.ink : Look.muted; font-weight: 600; }
+    touch := TouchArea {
+        clicked => { Tip.hide(); root.clicked(); }
+        changed has-hover => {
+            if (self.has-hover) {
+                Tip.arm(root.label, root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+            } else {
+                Tip.hide();
+            }
+        }
+    }
+    Reach { radius: 6px; chosen => { root.clicked(); } }
+}
+
+component Line inherits HorizontalLayout {
+    spacing: 8px;
+}
+
+export component ManyPanel inherits Rectangle {
+    VerticalLayout {
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: 12px;
+            Text { text: Many.title; color: Look.ink; font-size: Look.title; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+            Tool { width: 32px; height: 32px; side: 15px; shape: Shape.close; label: Say.t("Cancel (Esc)", "Cancelar (Esc)"); clicked => { Many.cancel(); } }
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            content-width: self.width;
+            content-height: body.preferred-height;
+            body := VerticalLayout {
+                width: 100%;
+                padding: 16px;
+                padding-top: 9px;
+                spacing: 9px;
+                alignment: start;
+                Heading { text: Say.t("New name", "Nombre nuevo"); }
+                name := Field {
+                    hint: Say.t("Same for all", "El mismo para todos");
+                    text <=> Many.name;
+                    edited => {
+                        if (Many.number == 0 && Many.name != "") { Many.number = 2; }
+                        Many.changed();
+                    }
+                    accepted => { Many.apply(); }
+                    dismissed => { Many.cancel(); }
+                }
+                Rectangle { height: 4px; }
+                Heading { text: Say.t("Number", "Número"); }
+                Line {
+                    Segment {
+                        horizontal-stretch: 1;
+                        height: 36px * Look.scale;
+                        texts: [Say.t("None", "Sin"), Say.t("Before", "Antes"), Say.t("After", "Después")];
+                        current: Many.number;
+                        picked(i) => { Many.number = i; Many.changed(); }
+                    }
+                    Field {
+                        width: 58px * Look.scale;
+                        height: 36px * Look.scale;
+                        centered: true;
+                        label: Say.t("First number", "Primer número");
+                        text <=> Many.from;
+                        enabled: Many.number > 0;
+                        edited => { Many.changed(); }
+                        accepted => { Many.apply(); }
+                        dismissed => { Many.cancel(); }
+                    }
+                }
+                Rectangle { height: 4px; }
+                Heading { text: Say.t("Replace", "Reemplazar"); }
+                Rectangle {
+                    height: 34px * Look.scale;
+                    Field {
+                        width: 100%;
+                        reserved: 38px * Look.scale;
+                        hint: Say.t("Find", "Buscar");
+                        text <=> Many.find;
+                        edited => { Many.changed(); }
+                        accepted => { Many.apply(); }
+                        dismissed => { Many.cancel(); }
+                    }
+                    Letter {
+                        x: parent.width - self.width - 4px;
+                        on: Many.exact;
+                        label: Say.t("Match case", "Distinguir mayúsculas");
+                        clicked => { Many.exact = !Many.exact; Many.changed(); }
+                    }
+                }
+                Field {
+                    hint: Say.t("Replace with", "Cambiar por");
+                    text <=> Many.replace;
+                    edited => { Many.changed(); }
+                    accepted => { Many.apply(); }
+                    dismissed => { Many.cancel(); }
+                }
+                Rectangle { height: 4px; }
+                Heading { text: Say.t("Add", "Añadir"); }
+                Line {
+                    Field {
+                        horizontal-stretch: 1;
+                        preferred-width: 0px;
+                        hint: Say.t("Before", "Antes");
+                        text <=> Many.before;
+                        edited => { Many.changed(); }
+                        accepted => { Many.apply(); }
+                        dismissed => { Many.cancel(); }
+                    }
+                    Field {
+                        horizontal-stretch: 1;
+                        preferred-width: 0px;
+                        hint: Say.t("After", "Después");
+                        text <=> Many.after;
+                        edited => { Many.changed(); }
+                        accepted => { Many.apply(); }
+                        dismissed => { Many.cancel(); }
+                    }
+                }
+                Rectangle { height: 4px; }
+                Heading { text: Say.t("Letters", "Letras"); }
+                Segment {
+                    height: 36px * Look.scale;
+                    texts: [Say.t("Same", "Igual"), "abc", "ABC", "Abc"];
+                    current: Many.letters;
+                    picked(i) => { Many.letters = i; Many.changed(); }
+                }
+                Rectangle { height: 4px; }
+                Heading { text: Say.t("Extension", "Extensión"); }
+                Field {
+                    hint: Say.t("Same", "Igual");
+                    text <=> Many.extension;
+                    edited => { Many.changed(); }
+                    accepted => { Many.apply(); }
+                    dismissed => { Many.cancel(); }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Look.line; }
+        VerticalLayout {
+            padding: 12px;
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 9px;
+            if Many.note != "": Text { text: Many.note; color: Many.wrong ? Look.danger : Look.muted; font-size: Look.small; font-weight: 600; wrap: word-wrap; }
+            HorizontalLayout {
+                spacing: 8px;
+                Plain { horizontal-stretch: 1; preferred-width: 0px; text: Say.t("Cancel", "Cancelar"); clicked => { Many.cancel(); } }
+                Plain { horizontal-stretch: 1; preferred-width: 0px; strong: true; enabled: Many.ready; text: Say.t("Rename", "Renombrar"); clicked => { Many.apply(); } }
+            }
+        }
+    }
+    init => { name.take-focus(); }
+}

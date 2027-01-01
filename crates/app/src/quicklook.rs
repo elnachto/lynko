@@ -656,6 +656,29 @@ pub fn load_preview(
     load_fallback(path_str, size, modified, kind_label, fallback_icon_px, spanish)
 }
 
+pub fn load_still_preview(
+    path: &str,
+    is_dir: bool,
+    size: u64,
+    modified: i64,
+    kind_label: &str,
+    max_image_px: u32,
+    fallback_icon_px: u32,
+    spanish: bool,
+) -> PreviewContent {
+    let content = load_preview(path, is_dir, size, modified, kind_label, max_image_px, fallback_icon_px, spanish);
+    if !matches!(content, PreviewContent::ShellHandler) {
+        return content;
+    }
+    match system::thumbnail(path, max_image_px) {
+        Some(picture) => PreviewContent::Image {
+            picture,
+            info: folder::size(size, spanish),
+        },
+        None => load_fallback(path, size, modified, kind_label, fallback_icon_px, spanish),
+    }
+}
+
 pub fn load_fallback(
     path_str: &str,
     size: u64,
@@ -732,17 +755,19 @@ fn load_folder_preview(path: &Path, spanish: bool) -> PreviewContent {
     let mut items = folders;
     items.extend(files);
     items.truncate(FOLDER_MAX_ITEMS);
-    let total = total_folders + total_files;
-    let count_text = if spanish {
-        let items_w = if total == 1 { "elemento" } else { "elementos" };
-        let folders_w = if total_folders == 1 { "carpeta" } else { "carpetas" };
-        let files_w = if total_files == 1 { "archivo" } else { "archivos" };
-        format!("{total} {items_w} ({total_folders} {folders_w}, {total_files} {files_w})")
+    let part = |count: usize, one: &str, many: &str| match count {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        _ => Some(format!("{count} {many}")),
+    };
+    let parts = if spanish {
+        [part(total_folders, "carpeta", "carpetas"), part(total_files, "archivo", "archivos")]
     } else {
-        let items_w = if total == 1 { "item" } else { "items" };
-        let folders_w = if total_folders == 1 { "folder" } else { "folders" };
-        let files_w = if total_files == 1 { "file" } else { "files" };
-        format!("{total} {items_w} ({total_folders} {folders_w}, {total_files} {files_w})")
+        [part(total_folders, "folder", "folders"), part(total_files, "file", "files")]
+    };
+    let count_text = match parts.into_iter().flatten().collect::<Vec<_>>().join(", ") {
+        text if text.is_empty() => if spanish { "Vacía" } else { "Empty" }.to_string(),
+        text => text,
     };
     PreviewContent::Folder { count_text, items }
 }
@@ -788,10 +813,11 @@ fn load_text_preview(path: &Path, file_size: u64, lang: SyntaxLang, spanish: boo
         }
     } else {
         let sz = folder::size(file_size, spanish);
-        if spanish {
-            format!("{} líneas · {sz}", lines.len())
-        } else {
-            format!("{} lines · {sz}", lines.len())
+        match (lines.len(), spanish) {
+            (1, true) => format!("1 línea · {sz}"),
+            (1, false) => format!("1 line · {sz}"),
+            (count, true) => format!("{count} líneas · {sz}"),
+            (count, false) => format!("{count} lines · {sz}"),
         }
     };
     Some(PreviewContent::Text { lines, note })

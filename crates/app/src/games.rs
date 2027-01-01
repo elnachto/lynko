@@ -1,12 +1,11 @@
-use crate::settings;
+use crate::{folder, settings};
 use crate::system::{self, RegHive, RegistryApp, Watch};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 const CACHE_FILE: &str = "games.json";
 
@@ -97,7 +96,6 @@ pub struct GamesWatcher {
 impl GamesWatcher {
     pub fn start(dirs: &[String], on_change: impl Fn() + Send + Sync + 'static) -> Self {
         let shared = Arc::new(on_change);
-        let last_fire = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(10)));
         let mut seen = HashSet::new();
         let mut watches = Vec::new();
         for dir in dirs {
@@ -106,22 +104,7 @@ impl GamesWatcher {
                 continue;
             }
             let cb = Arc::clone(&shared);
-            let gate = Arc::clone(&last_fire);
-            if let Some(w) = system::watch(dir, move || {
-                let fire = if let Ok(mut last) = gate.lock() {
-                    if last.elapsed() >= Duration::from_millis(600) {
-                        *last = Instant::now();
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if fire {
-                    cb();
-                }
-            }) {
+            if let Some(w) = system::watch(dir, move || cb()) {
                 watches.push(w);
             }
         }
@@ -170,6 +153,9 @@ pub fn discover(previous: &[GameEntry]) -> DiscoveryResult {
                 entry.size = Some(cached);
             }
         }
+        if entry.minecraft && entry.available && entry.last_played.is_none() {
+            entry.last_played = written_at(&Path::new(&entry.install_path).join("logs").join("latest.log"));
+        }
         if entry.available {
             if entry.mods_path.is_none() {
                 entry.mods_path = detect_mods_folder(Path::new(&entry.install_path));
@@ -191,33 +177,13 @@ pub fn discover(previous: &[GameEntry]) -> DiscoveryResult {
     result
 }
 
+fn written_at(path: &Path) -> Option<i64> {
+    let time = fs::metadata(path).ok()?.modified().ok()?;
+    time.duration_since(std::time::UNIX_EPOCH).ok().map(|time| time.as_secs() as i64)
+}
+
 pub fn measure_folder_size(path: &Path, stop: &AtomicBool) -> Option<u64> {
-    if !path.is_dir() {
-        return None;
-    }
-    let mut total = 0u64;
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        if stop.load(Ordering::Relaxed) {
-            return None;
-        }
-        let Ok(read) = fs::read_dir(&dir) else { continue };
-        for item in read.flatten() {
-            if stop.load(Ordering::Relaxed) {
-                return None;
-            }
-            let Ok(meta) = fs::symlink_metadata(item.path()) else { continue };
-            if system::is_reparse_point(&meta) {
-                continue;
-            }
-            if meta.is_dir() {
-                stack.push(item.path());
-            } else if meta.is_file() {
-                total = total.saturating_add(meta.len());
-            }
-        }
-    }
-    Some(total)
+    path.is_dir().then(|| folder::folder_size(&path.to_string_lossy(), stop)).flatten()
 }
 
 fn preserve_disconnected(
@@ -239,7 +205,8 @@ fn preserve_disconnected(
 }
 
 fn clean_path(raw: &str) -> String {
-    let trimmed = raw.trim().trim_matches('"').replace('/', "\\");
+    let trimmed = raw.trim().trim_matches('"');
+    let trimmed = if cfg!(windows) { trimmed.replace('/', "\\") } else { trimmed.to_string() };
     if trimmed.len() > 3 {
         trimmed.trim_end_matches('\\').to_string()
     } else {

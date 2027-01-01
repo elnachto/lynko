@@ -237,7 +237,8 @@ pub fn normalize_name(raw: &str) -> String {
 }
 
 fn clean_path(raw: &str) -> String {
-    let trimmed = raw.trim().trim_matches('"').replace('/', "\\");
+    let trimmed = raw.trim().trim_matches('"');
+    let trimmed = if cfg!(windows) { trimmed.replace('/', "\\") } else { trimmed.to_string() };
     if trimmed.len() > 3 {
         trimmed.trim_end_matches('\\').to_string()
     } else {
@@ -665,7 +666,7 @@ fn dedup_nested_paths(mut paths: Vec<String>) -> Vec<String> {
             continue;
         }
         let nested = kept_norm.iter().any(|parent| {
-            n == *parent || n.starts_with(&format!("{parent}\\"))
+            n == *parent || n.strip_prefix(parent.as_str()).is_some_and(|rest| rest.starts_with(['\\', '/']))
         });
         if !nested {
             kept.push(p);
@@ -785,15 +786,6 @@ fn format_timestamp_name(unix_secs: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     format!("{year:04}-{m:02}-{d:02}_{hour:02}-{min:02}-{sec:02}")
-}
-
-pub fn format_backup_date(unix_secs: i64) -> String {
-    let raw = format_timestamp_name(unix_secs);
-    if let Some((date, time)) = raw.split_once('_') {
-        format!("{date} {}", time.replace('-', ":"))
-    } else {
-        raw
-    }
 }
 
 struct CopyItem {

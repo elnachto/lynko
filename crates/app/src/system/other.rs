@@ -52,7 +52,7 @@ pub fn free_space(_folder: &str) -> Option<u64> {
 }
 
 pub fn available_memory_bytes() -> Option<u64> {
-    None
+    Some(8 << 30)
 }
 
 pub fn decode_oem_bytes(bytes: &[u8]) -> String {
@@ -390,6 +390,7 @@ pub fn perform(job: &Job, _owner: isize) -> Outcome {
         Err(error) => outcome.error = Some(error.to_string()),
     };
     match job {
+        Job::RenameMany(_) => {}
         Job::Copy { paths, to } => {
             for path in paths {
                 let target = join(to, &free_name(to, &name_of(path)));
@@ -518,3 +519,16 @@ pub fn accept_drags(_owner: isize, _tell: impl Fn(Visit) + 'static) {}
 pub fn answer_drag(_effect: u32) {}
 
 pub fn drag_heard() {}
+
+pub fn finish_thread() {}
+
+pub fn thumbnail(_path: &str, _max_dim: u32) -> Option<Picture> {
+    None
+}
+
+pub fn rename_new(from: &str, to: &str) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(to).is_ok() {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    std::fs::rename(from, to)
+}

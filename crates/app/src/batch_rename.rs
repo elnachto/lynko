@@ -1,3 +1,4 @@
+use crate::system;
 use crate::work::{join, name_of, Change, Outcome};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -26,7 +27,7 @@ impl CaseMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NumberPosition {
     #[default]
-    Replace,
+    Nowhere,
     Before,
     After,
 }
@@ -36,26 +37,23 @@ impl NumberPosition {
         match idx {
             1 => Self::Before,
             2 => Self::After,
-            _ => Self::Replace,
+            _ => Self::Nowhere,
         }
     }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct BatchOptions {
+    pub name: String,
     pub find: String,
     pub replace: String,
     pub match_case: bool,
-    pub numbering: bool,
-    pub pattern: String,
-    pub start: i64,
-    pub step: i64,
-    pub number_pos: NumberPosition,
+    pub number: NumberPosition,
+    pub start: u32,
     pub prefix: String,
     pub suffix: String,
     pub case_mode: CaseMode,
-    pub change_ext: bool,
-    pub new_ext: String,
+    pub extension: String,
 }
 
 #[derive(Clone, Debug)]
@@ -79,11 +77,7 @@ pub enum ConflictKind {
 #[derive(Clone, Debug)]
 pub struct PreviewItem {
     pub path: String,
-    pub current: String,
     pub proposed: String,
-    pub diff_before: String,
-    pub diff_changed: String,
-    pub diff_after: String,
     pub changed: bool,
     pub conflict: ConflictKind,
 }
@@ -93,121 +87,6 @@ pub struct BatchPlan {
     pub items: Vec<PreviewItem>,
     pub changed_count: usize,
     pub conflict_count: usize,
-}
-
-pub fn diff_parts(current: &str, proposed: &str) -> (String, String, String) {
-    if current == proposed {
-        return (proposed.to_string(), String::new(), String::new());
-    }
-    let cur: Vec<char> = current.chars().collect();
-    let prop: Vec<char> = proposed.chars().collect();
-    let mut prefix = 0usize;
-    while prefix < cur.len() && prefix < prop.len() && cur[prefix] == prop[prefix] {
-        prefix += 1;
-    }
-    let mut suffix = 0usize;
-    while suffix < cur.len() - prefix
-        && suffix < prop.len() - prefix
-        && cur[cur.len() - 1 - suffix] == prop[prop.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-    let before: String = prop[..prefix].iter().collect();
-    let changed: String = prop[prefix..prop.len() - suffix].iter().collect();
-    let after: String = prop[prop.len() - suffix..].iter().collect();
-    (before, changed, after)
-}
-
-pub fn active_flags(opts: &BatchOptions) -> [bool; 5] {
-    [
-        !opts.find.is_empty(),
-        opts.numbering,
-        !opts.prefix.is_empty() || !opts.suffix.is_empty(),
-        opts.case_mode != CaseMode::Unchanged,
-        opts.change_ext,
-    ]
-}
-
-pub fn active_summaries(opts: &BatchOptions, spanish: bool) -> Vec<(i32, String)> {
-    let mut out = Vec::new();
-    if !opts.find.is_empty() {
-        let label = if opts.replace.is_empty() {
-            if spanish {
-                format!("Quitar \"{}\"", opts.find)
-            } else {
-                format!("Remove \"{}\"", opts.find)
-            }
-        } else if spanish {
-            format!("Reemplazar \"{}\" por \"{}\"", opts.find, opts.replace)
-        } else {
-            format!("Replace \"{}\" with \"{}\"", opts.find, opts.replace)
-        };
-        out.push((0, label));
-    }
-    if opts.numbering {
-        let label = if spanish {
-            if opts.step != 1 {
-                format!("Numerar desde {} (paso {})", opts.start, opts.step)
-            } else {
-                format!("Numerar desde {}", opts.start)
-            }
-        } else if opts.step != 1 {
-            format!("Number from {} (step {})", opts.start, opts.step)
-        } else {
-            format!("Number from {}", opts.start)
-        };
-        out.push((1, label));
-    }
-    if !opts.prefix.is_empty() || !opts.suffix.is_empty() {
-        let label = match (opts.prefix.is_empty(), opts.suffix.is_empty()) {
-            (false, true) => {
-                if spanish {
-                    format!("Agregar \"{}\" antes", opts.prefix)
-                } else {
-                    format!("Add \"{}\" before", opts.prefix)
-                }
-            }
-            (true, false) => {
-                if spanish {
-                    format!("Agregar \"{}\" después", opts.suffix)
-                } else {
-                    format!("Add \"{}\" after", opts.suffix)
-                }
-            }
-            (false, false) => {
-                if spanish {
-                    format!("Agregar \"{}\" y \"{}\"", opts.prefix, opts.suffix)
-                } else {
-                    format!("Add \"{}\" and \"{}\"", opts.prefix, opts.suffix)
-                }
-            }
-            (true, true) => String::new(),
-        };
-        if !label.is_empty() {
-            out.push((2, label));
-        }
-    }
-    if opts.case_mode != CaseMode::Unchanged {
-        let label = match opts.case_mode {
-            CaseMode::Lower => if spanish { "Minúsculas" } else { "Lowercase" },
-            CaseMode::Upper => if spanish { "Mayúsculas" } else { "Uppercase" },
-            CaseMode::Title => if spanish { "Tipo título" } else { "Title case" },
-            CaseMode::Unchanged => "",
-        };
-        out.push((3, label.to_string()));
-    }
-    if opts.change_ext {
-        let ext = opts.new_ext.trim().trim_start_matches('.');
-        let label = if ext.is_empty() {
-            if spanish { "Quitar extensión".to_string() } else { "Remove extension".to_string() }
-        } else if spanish {
-            format!("Extensión .{ext}")
-        } else {
-            format!("Extension .{ext}")
-        };
-        out.push((4, label));
-    }
-    out
 }
 
 fn parent_dir(path: &str) -> String {
@@ -257,75 +136,12 @@ fn replace_case_insensitive(text: &str, find: &str, replace: &str) -> String {
     out
 }
 
-fn format_number(value: i64, width: usize) -> String {
-    if value < 0 {
-        let abs = value.unsigned_abs();
-        format!("-{abs:0>width$}")
-    } else {
-        format!("{value:0>width$}")
-    }
-}
-
-fn expand_hash_pattern(pattern: &str, number: i64) -> String {
-    if let Some(start) = pattern.find('#') {
-        let mut end = start;
-        let bytes = pattern.as_bytes();
-        while end < bytes.len() && bytes[end] == b'#' {
-            end += 1;
-        }
-        let width = end - start;
-        let formatted = format_number(number, width);
-        let mut out = String::with_capacity(pattern.len() + 8);
-        out.push_str(&pattern[..start]);
-        out.push_str(&formatted);
-        out.push_str(&pattern[end..]);
-        out
-    } else {
-        let sep = if pattern.ends_with([' ', '_', '-']) { "" } else { " " };
-        format!("{pattern}{sep}{number}")
-    }
-}
-
-fn apply_numbering_pattern(
-    pattern: &str,
-    original_stem: &str,
-    number: i64,
-    pos: NumberPosition,
-) -> String {
-    match pos {
-        NumberPosition::Replace => {
-            if pattern.is_empty() {
-                return format!("{original_stem}_{}", format_number(number, 3));
-            }
-            let expanded = pattern.replace("{name}", original_stem);
-            expand_hash_pattern(&expanded, number)
-        }
-        NumberPosition::Before => {
-            if pattern.is_empty() {
-                format!("{number} {original_stem}")
-            } else {
-                let piece = expand_hash_pattern(pattern, number);
-                let sep = if piece.ends_with([' ', '_', '-']) || original_stem.starts_with([' ', '_', '-']) {
-                    ""
-                } else {
-                    " "
-                };
-                format!("{piece}{sep}{original_stem}")
-            }
-        }
-        NumberPosition::After => {
-            if pattern.is_empty() {
-                format!("{original_stem} {number}")
-            } else {
-                let piece = expand_hash_pattern(pattern, number);
-                let sep = if original_stem.ends_with([' ', '_', '-']) || piece.starts_with([' ', '_', '-']) {
-                    ""
-                } else {
-                    " "
-                };
-                format!("{original_stem}{sep}{piece}")
-            }
-        }
+fn numbered(stem: &str, number: u32, width: usize, place: NumberPosition) -> String {
+    let gap = |edge: Option<char>| if edge.is_none_or(|edge| " _-".contains(edge)) { "" } else { " " };
+    match place {
+        NumberPosition::Nowhere => stem.to_string(),
+        NumberPosition::Before => format!("{number:0width$}{}{stem}", gap(stem.chars().next())),
+        NumberPosition::After => format!("{stem}{}{number:0width$}", gap(stem.chars().last())),
     }
 }
 
@@ -409,13 +225,11 @@ pub fn compute_plan_with_exists(
     let mut proposed_names: Vec<(String, String, String, ConflictKind)> = Vec::with_capacity(inputs.len());
     let mut target_counts: HashMap<String, usize> = HashMap::new();
 
+    let last = opts.start.saturating_add(inputs.len().saturating_sub(1) as u32);
+    let width = last.to_string().len();
     for (idx, item) in inputs.iter().enumerate() {
         let (orig_stem, orig_ext) = split_stem_ext(&item.name, item.folder);
-        let mut stem = orig_stem.to_string();
-        if opts.numbering && opts.number_pos == NumberPosition::Replace {
-            let num = opts.start.saturating_add((idx as i64).saturating_mul(opts.step));
-            stem = apply_numbering_pattern(&opts.pattern, orig_stem, num, opts.number_pos);
-        }
+        let mut stem = if opts.name.is_empty() { orig_stem.to_string() } else { opts.name.clone() };
         if !opts.find.is_empty() {
             stem = if opts.match_case {
                 stem.replace(&opts.find, &opts.replace)
@@ -423,22 +237,12 @@ pub fn compute_plan_with_exists(
                 replace_case_insensitive(&stem, &opts.find, &opts.replace)
             };
         }
-        if opts.numbering && opts.number_pos != NumberPosition::Replace {
-            let num = opts.start.saturating_add((idx as i64).saturating_mul(opts.step));
-            stem = apply_numbering_pattern(&opts.pattern, &stem, num, opts.number_pos);
-        }
-        if !opts.prefix.is_empty() || !opts.suffix.is_empty() {
-            stem = format!("{}{}{}", opts.prefix, stem, opts.suffix);
-        }
-        stem = apply_case(&stem, opts.case_mode);
+        stem = numbered(&stem, opts.start.saturating_add(idx as u32), width, opts.number);
+        stem = apply_case(&format!("{}{}{}", opts.prefix, stem, opts.suffix), opts.case_mode);
         let final_name = if item.folder {
             stem
         } else {
-            let ext = if opts.change_ext {
-                opts.new_ext.trim().trim_start_matches('.')
-            } else {
-                orig_ext
-            };
+            let ext = if opts.extension.is_empty() { orig_ext } else { &opts.extension };
             if ext.is_empty() {
                 stem
             } else {
@@ -474,18 +278,9 @@ pub fn compute_plan_with_exists(
         if conflict != ConflictKind::None {
             conflict_count += 1;
         }
-        let (diff_before, diff_changed, diff_after) = if changed {
-            diff_parts(&item.name, &proposed)
-        } else {
-            (proposed.clone(), String::new(), String::new())
-        };
         items.push(PreviewItem {
             path: item.path.clone(),
-            current: item.name.clone(),
             proposed,
-            diff_before,
-            diff_changed,
-            diff_after,
             changed,
             conflict,
         });
@@ -498,87 +293,79 @@ pub fn compute_plan_with_exists(
 }
 
 pub fn execute_batch_rename(pairs: &[(String, String)]) -> Outcome {
-    let mut active: Vec<(String, String)> = Vec::new();
-    for (from, new_name) in pairs {
-        if new_name.is_empty() {
-            continue;
-        }
-        let cur_name = name_of(from);
-        if cur_name == *new_name {
-            continue;
-        }
-        let to = join(&parent_dir(from), new_name);
-        active.push((from.clone(), to));
-    }
-    if active.is_empty() {
-        return Outcome::default();
-    }
+    let active: Vec<(String, String)> = pairs
+        .iter()
+        .filter(|(from, name)| !name.is_empty() && name_of(from) != *name)
+        .map(|(from, name)| (from.clone(), join(&parent_dir(from), name)))
+        .collect();
+    let sources: HashSet<String> = active.iter().map(|(from, _)| norm_key(from)).collect();
+    let (waiting, direct): (Vec<_>, Vec<_>) =
+        active.into_iter().partition(|(_, to)| sources.contains(&norm_key(to)));
 
-    let src_keys: HashSet<String> = active.iter().map(|(f, _)| norm_key(f)).collect();
-    let pid = std::process::id();
-    let mut staged: Vec<Option<String>> = vec![None; active.len()];
-
-    for (idx, (from, to)) in active.iter().enumerate() {
-        let same_ci = norm_key(from) == norm_key(to);
-        let collides = same_ci || src_keys.contains(&norm_key(to));
-        if !collides {
-            continue;
+    let mut done: Vec<Change> = Vec::with_capacity(waiting.len() + direct.len());
+    for (from, to) in &direct {
+        if let Err(error) = system::rename_new(from, to) {
+            return give_back(done, Vec::new(), error);
         }
-        let parent = parent_dir(from);
-        let mut salt = 0u32;
-        let temp = loop {
-            let candidate = join(&parent, &format!(".lynko-ren-{pid}-{idx}-{salt}"));
-            if fs::symlink_metadata(&candidate).is_err() {
-                break candidate;
-            }
-            salt += 1;
-        };
-        if let Err(err) = fs::rename(from, &temp) {
-            for (prev_idx, maybe_tmp) in staged.iter().enumerate() {
-                if let Some(tmp) = maybe_tmp {
-                    let _ = fs::rename(tmp, &active[prev_idx].0);
-                }
-            }
-            return Outcome {
-                changes: Vec::new(),
-                stopped: false,
-                error: Some(err.to_string()),
-            };
-        }
-        staged[idx] = Some(temp);
+        done.push(renamed(from, to));
     }
+    let mut staged: Vec<(String, String, String)> = Vec::with_capacity(waiting.len());
+    for (from, to) in waiting {
+        let step = free_step(&from, staged.len());
+        if let Err(error) = system::rename_new(&from, &step) {
+            return give_back(done, staged, error);
+        }
+        staged.push((from, step, to));
+    }
+    while let Some((from, step, to)) = staged.pop() {
+        if let Err(error) = system::rename_new(&step, &to) {
+            staged.push((from, step, to));
+            return give_back(done, staged, error);
+        }
+        done.push(renamed(&from, &to));
+    }
+    Outcome {
+        changes: done,
+        stopped: false,
+        error: None,
+    }
+}
 
-    let mut changes = Vec::with_capacity(active.len());
-    for (idx, (from, to)) in active.iter().enumerate() {
-        let current_src = staged[idx].as_deref().unwrap_or(from.as_str());
-        match fs::rename(current_src, to) {
-            Ok(()) => {
-                staged[idx] = None;
-                changes.push(Change {
-                    from: from.clone(),
-                    to: to.clone(),
-                    trace: Vec::new(),
-                });
-            }
-            Err(err) => {
-                for (rem_idx, maybe_tmp) in staged.iter().enumerate() {
-                    if let Some(tmp) = maybe_tmp {
-                        let _ = fs::rename(tmp, &active[rem_idx].0);
-                    }
-                }
-                return Outcome {
-                    changes,
-                    stopped: false,
-                    error: Some(err.to_string()),
-                };
-            }
+fn renamed(from: &str, to: &str) -> Change {
+    Change {
+        from: from.to_string(),
+        to: to.to_string(),
+        trace: Vec::new(),
+    }
+}
+
+fn free_step(from: &str, number: usize) -> String {
+    let (parent, process) = (parent_dir(from), std::process::id());
+    (0..)
+        .map(|salt| join(&parent, &format!(".lynko-ren-{process}-{number}-{salt}")))
+        .find(|step| fs::symlink_metadata(step).is_err())
+        .unwrap_or_default()
+}
+
+fn give_back(done: Vec<Change>, staged: Vec<(String, String, String)>, error: std::io::Error) -> Outcome {
+    let steps: Vec<(String, String)> = staged
+        .iter()
+        .map(|(from, step, _)| (step.clone(), from.clone()))
+        .chain(done.iter().map(|change| (change.to.clone(), change.from.clone())))
+        .collect();
+    let mut left: Vec<(String, String)> = steps;
+    loop {
+        let before = left.len();
+        left.retain(|(now, original)| system::rename_new(now, original).is_err());
+        if left.is_empty() || left.len() == before {
+            break;
         }
     }
-
+    let changes = left.iter().map(|(now, original)| renamed(original, now)).collect();
     Outcome {
         changes,
         stopped: false,
-        error: None,
+        error: Some(error.to_string()),
     }
 }
 
@@ -594,75 +381,60 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn numbering_pattern_prefix_suffix_case_and_extension_combine() {
-        let inputs = vec![
-            BatchInput { path: "C:\\Pics\\img_a.JPG".into(), name: "img_a.JPG".into(), folder: false },
-            BatchInput { path: "C:\\Pics\\img_b.JPG".into(), name: "img_b.JPG".into(), folder: false },
-            BatchInput { path: "C:\\Pics\\img_c.JPG".into(), name: "img_c.JPG".into(), folder: false },
-        ];
-        let opts = BatchOptions {
-            numbering: true,
-            pattern: "photo ###".into(),
-            start: 10,
-            step: 5,
-            prefix: "trip_".into(),
-            suffix: "_final".into(),
-            case_mode: CaseMode::Title,
-            change_ext: true,
-            new_ext: "png".into(),
-            ..Default::default()
-        };
-        let plan = compute_plan_with_exists(&inputs, &opts, |_| false);
-        assert_eq!(plan.conflict_count, 0);
-        assert_eq!(plan.changed_count, 3);
-        assert_eq!(plan.items[0].proposed, "Trip_Photo 010_Final.png");
-        assert_eq!(plan.items[1].proposed, "Trip_Photo 015_Final.png");
-        assert_eq!(plan.items[2].proposed, "Trip_Photo 020_Final.png");
+    fn sample(names: &[&str]) -> Vec<BatchInput> {
+        names
+            .iter()
+            .map(|name| BatchInput {
+                path: format!("C:\\Pics\\{name}"),
+                name: name.to_string(),
+                folder: false,
+            })
+            .collect()
+    }
+
+    fn proposed(names: &[&str], opts: &BatchOptions) -> Vec<String> {
+        compute_plan_with_exists(&sample(names), opts, |_| false).items.into_iter().map(|item| item.proposed).collect()
     }
 
     #[test]
-    fn detects_duplicates_invalid_chars_reserved_names_and_too_long() {
-        let inputs = vec![
-            BatchInput { path: "C:\\Test\\a.txt".into(), name: "a.txt".into(), folder: false },
-            BatchInput { path: "C:\\Test\\b.txt".into(), name: "b.txt".into(), folder: false },
-        ];
-
-        let dup_opts = BatchOptions {
-            numbering: true,
-            pattern: "same".into(),
-            start: 1,
-            step: 0,
+    fn names_numbers_and_additions_combine() {
+        let mut opts = BatchOptions {
+            name: "Trip".into(),
+            number: NumberPosition::After,
+            start: 9,
             ..Default::default()
         };
-        let dup_plan = compute_plan_with_exists(&inputs, &dup_opts, |_| false);
-        assert_eq!(dup_plan.conflict_count, 2);
-        assert_eq!(dup_plan.items[0].conflict, ConflictKind::DuplicateInBatch);
-        assert_eq!(dup_plan.items[1].conflict, ConflictKind::DuplicateInBatch);
+        assert_eq!(proposed(&["a.JPG", "b.JPG"], &opts), ["Trip 09.JPG", "Trip 10.JPG"]);
+        opts.number = NumberPosition::Before;
+        opts.prefix = "x_".into();
+        opts.suffix = "_y".into();
+        opts.extension = "png".into();
+        assert_eq!(proposed(&["a.JPG", "b.JPG"], &opts), ["x_09 Trip_y.png", "x_10 Trip_y.png"]);
+        let hash = BatchOptions { name: "C# notes".into(), number: NumberPosition::After, start: 1, ..Default::default() };
+        assert_eq!(proposed(&["a.txt"], &hash), ["C# notes 1.txt"]);
+    }
 
-        let res_opts = BatchOptions {
-            find: "a".into(),
-            replace: "CON".into(),
-            match_case: true,
-            ..Default::default()
-        };
-        let res_plan = compute_plan_with_exists(&inputs, &res_opts, |_| false);
-        assert_eq!(res_plan.items[0].conflict, ConflictKind::ReservedName);
-        assert_eq!(res_plan.items[1].conflict, ConflictKind::None);
+    #[test]
+    fn replaces_with_or_without_matching_case() {
+        let mut opts = BatchOptions { find: "img".into(), replace: "Photo".into(), ..Default::default() };
+        assert_eq!(proposed(&["IMG_1.jpg", "img_2.jpg"], &opts), ["Photo_1.jpg", "Photo_2.jpg"]);
+        opts.match_case = true;
+        assert_eq!(proposed(&["IMG_1.jpg", "img_2.jpg"], &opts), ["IMG_1.jpg", "Photo_2.jpg"]);
+        let title = BatchOptions { case_mode: CaseMode::Title, ..Default::default() };
+        assert_eq!(proposed(&["my TRIP.JPG"], &title), ["My Trip.JPG"]);
+    }
 
-        let bad_opts = BatchOptions {
-            prefix: "bad:name?".into(),
-            ..Default::default()
+    #[test]
+    fn detects_names_that_cannot_be_used() {
+        let found = |opts: &BatchOptions| {
+            compute_plan_with_exists(&sample(&["a.txt", "b.txt"]), opts, |path| path.ends_with("taken a.txt")).items[0].conflict
         };
-        let bad_plan = compute_plan_with_exists(&inputs, &bad_opts, |_| false);
-        assert_eq!(bad_plan.items[0].conflict, ConflictKind::InvalidChars);
-
-        let long_opts = BatchOptions {
-            prefix: "x".repeat(260),
-            ..Default::default()
-        };
-        let long_plan = compute_plan_with_exists(&inputs, &long_opts, |_| false);
-        assert_eq!(long_plan.items[0].conflict, ConflictKind::TooLong);
+        assert_eq!(found(&BatchOptions { name: "same".into(), ..Default::default() }), ConflictKind::DuplicateInBatch);
+        assert_eq!(found(&BatchOptions { find: "a".into(), replace: "CON".into(), ..Default::default() }), ConflictKind::ReservedName);
+        assert_eq!(found(&BatchOptions { prefix: "bad:".into(), ..Default::default() }), ConflictKind::InvalidChars);
+        assert_eq!(found(&BatchOptions { prefix: "x".repeat(260), ..Default::default() }), ConflictKind::TooLong);
+        assert_eq!(found(&BatchOptions { prefix: "taken ".into(), ..Default::default() }), ConflictKind::ExistsOnDisk);
+        assert_eq!(found(&BatchOptions::default()), ConflictKind::None);
     }
 
     #[test]
@@ -702,46 +474,28 @@ mod tests {
     }
 
     #[test]
-    fn numbering_positions_diff_highlights_and_active_summaries() {
-        let inputs = vec![
-            BatchInput { path: "C:\\Pics\\IMG_01.jpg".into(), name: "IMG_01.jpg".into(), folder: false },
-            BatchInput { path: "C:\\Pics\\IMG_02.jpg".into(), name: "IMG_02.jpg".into(), folder: false },
-        ];
-        let opts = BatchOptions {
-            find: "IMG".into(),
-            replace: "Foto".into(),
-            numbering: true,
-            pattern: "##".into(),
-            start: 1,
-            step: 1,
-            number_pos: NumberPosition::Before,
-            ..Default::default()
-        };
-        let plan = compute_plan_with_exists(&inputs, &opts, |_| false);
-        assert_eq!(plan.items[0].proposed, "01 Foto_01.jpg");
-        assert_eq!(plan.items[1].proposed, "02 Foto_02.jpg");
-        assert_eq!(plan.items[0].diff_before, "");
-        assert_eq!(plan.items[0].diff_changed, "01 Foto");
-        assert_eq!(plan.items[0].diff_after, "_01.jpg");
-        assert_eq!(active_flags(&opts), [true, true, false, false, false]);
-        let summaries = active_summaries(&opts, true);
-        assert_eq!(summaries.len(), 2);
-        assert_eq!(summaries[0], (0, "Reemplazar \"IMG\" por \"Foto\"".to_string()));
-        assert_eq!(summaries[1], (1, "Numerar desde 1".to_string()));
-
-        let after_opts = BatchOptions {
-            numbering: true,
-            pattern: "v#".into(),
-            start: 2,
-            step: 2,
-            number_pos: NumberPosition::After,
-            ..Default::default()
-        };
-        let after_plan = compute_plan_with_exists(&inputs, &after_opts, |_| false);
-        assert_eq!(after_plan.items[0].proposed, "IMG_01 v2.jpg");
-        assert_eq!(after_plan.items[1].proposed, "IMG_02 v4.jpg");
-        assert_eq!(after_plan.items[0].diff_before, "IMG_01");
-        assert_eq!(after_plan.items[0].diff_changed, " v2");
-        assert_eq!(after_plan.items[0].diff_after, ".jpg");
+    fn shifting_numbers_never_overwrites_a_file() {
+        let dir = std::env::temp_dir().join(format!("lynko-shift-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let at = |number: usize| dir.join(format!("Photo {number}.txt")).to_string_lossy().into_owned();
+        for number in 1..=3 {
+            let _ = fs::write(at(number), format!("content {number}"));
+        }
+        let pairs: Vec<(String, String)> = (1..=3).map(|n| (at(n), format!("Photo {}.txt", n + 1))).collect();
+        let outcome = execute_batch_rename(&pairs);
+        assert!(outcome.error.is_none());
+        for number in 1..=3 {
+            assert_eq!(fs::read_to_string(at(number + 1)).unwrap_or_default(), format!("content {number}"));
+        }
+        let _ = fs::write(at(1), "someone else");
+        let back: Vec<(String, String)> = (1..=3).rev().map(|n| (at(n + 1), format!("Photo {n}.txt"))).collect();
+        let undone = execute_batch_rename(&back);
+        assert!(undone.error.is_some());
+        assert_eq!(fs::read_to_string(at(1)).unwrap_or_default(), "someone else");
+        for number in 1..=3 {
+            assert_eq!(fs::read_to_string(at(number + 1)).unwrap_or_default(), format!("content {number}"));
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

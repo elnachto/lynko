@@ -54,7 +54,7 @@ export component Tool inherits Rectangle {
         padding-right: root.text == "" ? 0px : 11px;
         spacing: 8px;
         alignment: center;
-        VerticalLayout { alignment: center; Glyph { side: root.side; stroke: root.shade; commands: root.shape; } }
+        if root.shape != "": VerticalLayout { alignment: center; Glyph { side: root.side; stroke: root.shade; commands: root.shape; } }
         if root.text != "": Text { text: root.text; color: root.shade; font-weight: 600; vertical-alignment: center; }
         if root.menu: VerticalLayout { alignment: center; Glyph { side: 13px; stroke: root.shade; commands: "M6 8l4 4 4-4"; } }
     }
@@ -81,8 +81,8 @@ export component Plain inherits Rectangle {
     callback clicked;
     height: 32px * Look.scale;
     border-radius: 8px;
-    opacity: enabled ? 1 : 0.6;
-    background: strong ? (touch.has-hover ? Look.accent.darker(0.1) : Look.accent) : touch.has-hover ? Look.selected : Look.nav;
+    property <color> fill: strong ? Look.accent : Look.nav;
+    background: !enabled ? fill.mix(Look.pane, strong ? 0.35 : 0.5) : touch.has-hover ? (strong ? Look.accent.darker(0.1) : Look.selected) : fill;
     animate background { duration: Look.quick; }
     accessible-role: button;
     accessible-label: label;
@@ -92,7 +92,7 @@ export component Plain inherits Rectangle {
         padding-left: 16px;
         padding-right: 16px;
         alignment: center;
-        Text { text: root.text; color: root.strong ? Look.pane : Look.ink; font-weight: 600; vertical-alignment: center; }
+        Text { text: root.text; color: root.strong ? Look.pane : root.enabled ? Look.ink : Look.ink.mix(Look.pane, 0.45); font-weight: 600; vertical-alignment: center; }
     }
     touch := TouchArea {
         clicked => { Tip.hide(); if (root.enabled) { root.clicked(); } }
@@ -316,65 +316,42 @@ export component Segment inherits Rectangle {
     }
 }
 
-export component CheckToggle inherits Rectangle {
-    in-out property <bool> checked;
-    in property <string> label;
+export component Field inherits Rectangle {
+    in-out property <string> text;
     in property <string> hint;
-    callback toggled(bool);
-    height: row.preferred-height;
+    in property <string> label: hint;
+    in property <bool> enabled: true;
+    in property <bool> centered;
+    in property <bool> wrong;
+    in property <length> reserved;
+    callback edited;
+    callback accepted;
+    callback dismissed;
+    public function take-focus() { input.focus(); }
+    height: 34px * Look.scale;
     border-radius: 8px;
-    background: touch.has-hover ? Look.hover : transparent;
-    animate background { duration: Look.quick; }
-    accessible-role: AccessibleRole.checkbox;
-    accessible-label: label;
-    accessible-checked: checked;
-    accessible-action-default => {
-        root.checked = !root.checked;
-        root.toggled(root.checked);
-    }
-    row := HorizontalLayout {
-        padding-top: 4px;
-        padding-bottom: 4px;
-        padding-left: 4px;
-        padding-right: 8px;
-        spacing: 10px;
-        alignment: start;
-        VerticalLayout {
-            alignment: center;
-            Rectangle {
-                width: 34px * Look.scale;
-                height: 20px * Look.scale;
-                border-radius: 10px * Look.scale;
-                background: root.checked ? Look.accent : Look.line;
-                animate background { duration: Look.quick; }
-                Rectangle {
-                    x: root.checked ? parent.width - self.width - 3px * Look.scale : 3px * Look.scale;
-                    y: (parent.height - self.height) / 2;
-                    width: 14px * Look.scale;
-                    height: 14px * Look.scale;
-                    border-radius: 7px * Look.scale;
-                    background: Look.pane;
-                    animate x { duration: Look.quick; }
-                }
-            }
-        }
-        VerticalLayout {
-            alignment: center;
-            spacing: 1px;
-            Text { text: root.label; color: Look.ink; font-size: Look.small; font-weight: 600; vertical-alignment: center; }
-            if root.hint != "": Text { text: root.hint; color: Look.muted; font-size: 11px * Look.scale; vertical-alignment: center; overflow: elide; }
-        }
-    }
-    touch := TouchArea {
-        clicked => {
-            root.checked = !root.checked;
-            root.toggled(root.checked);
-        }
-    }
-    Reach {
-        chosen => {
-            root.checked = !root.checked;
-            root.toggled(root.checked);
+    border-width: input.has-focus || wrong ? 2px : 1px;
+    border-color: wrong ? Look.danger : input.has-focus ? Look.accent : Look.line;
+    background: Look.window;
+    if root.text == "" && root.hint != "": Text { x: 11px; width: parent.width - 22px - root.reserved; text: root.hint; color: Look.muted.mix(Look.window, 0.7); overflow: elide; }
+    input := TextInput {
+        x: 11px;
+        width: parent.width - 22px - root.reserved;
+        height: 100%;
+        text <=> root.text;
+        enabled: root.enabled;
+        color: root.enabled ? Look.ink : Look.muted.mix(Look.window, 0.5);
+        selection-background-color: Look.accent;
+        selection-foreground-color: Look.pane;
+        vertical-alignment: center;
+        horizontal-alignment: root.centered ? center : left;
+        single-line: true;
+        accessible-label: root.label;
+        edited => { root.edited(); }
+        accepted => { root.accepted(); }
+        key-pressed(event) => {
+            if (event.text == Key.Escape) { root.dismissed(); return accept; }
+            return reject;
         }
     }
 }
@@ -505,7 +482,7 @@ export component NameBox inherits Rectangle {
     property <bool> finished;
     border-radius: 5px;
     border-width: 2px;
-    border-color: wrong ? #d13b3b : Look.accent;
+    border-color: wrong ? Look.danger : Look.accent;
     background: Look.pane;
     input := TextInput {
         x: 7px;

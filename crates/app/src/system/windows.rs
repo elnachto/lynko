@@ -338,21 +338,22 @@ impl MenuRegistryWatch {
         let gen_bg = std::sync::Arc::clone(&gen);
         std::thread::spawn(move || {
             let stop = HANDLE(stop_raw as *mut _);
-            let specs: [(HKEY, &str); 3] = [
-                (HKEY_CURRENT_USER, "Software\\Classes"),
-                (HKEY_LOCAL_MACHINE, "SOFTWARE\\Classes"),
-                (
-                    HKEY_CURRENT_USER,
-                    "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages",
-                ),
-            ];
+            let places = ["*", "AllFilesystemObjects", "Directory", "Drive", "Folder", "PackagedCom\\Package"];
+            let mut specs: Vec<(HKEY, String)> = places
+                .iter()
+                .flat_map(|place| [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].map(|root| (root, format!("Software\\Classes\\{place}"))))
+                .collect();
+            specs.push((
+                HKEY_CURRENT_USER,
+                "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages".to_string(),
+            ));
             let mut keys: Vec<HKEY> = Vec::new();
             let mut events: Vec<HANDLE> = vec![stop];
             let flags = REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET;
             for (root, sub) in specs {
                 let mut hkey = HKEY::default();
                 let open = unsafe {
-                    RegOpenKeyExW(root, &HSTRING::from(sub), Some(0), KEY_NOTIFY, &mut hkey)
+                    RegOpenKeyExW(root, &HSTRING::from(sub.as_str()), Some(0), KEY_NOTIFY, &mut hkey)
                 };
                 if open.is_err() {
                     continue;
@@ -611,6 +612,19 @@ unsafe fn pixels_limited(bitmap: HBITMAP, max_side: i32) -> Option<Picture> {
         height: height as u32,
         rgba,
     })
+}
+
+pub fn thumbnail(path: &str, max_dim: u32) -> Option<Picture> {
+    let side = max_dim.clamp(64, 2048) as i32;
+    unsafe {
+        let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
+        let bitmap = factory
+            .GetImage(SIZE { cx: side, cy: side }, SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY)
+            .ok()?;
+        let picture = pixels_limited(bitmap, 4096);
+        let _ = DeleteObject(bitmap.into());
+        picture
+    }
 }
 
 pub fn preview_image(path: &str, max_dim: u32) -> Option<Picture> {
@@ -3046,4 +3060,16 @@ pub fn game_art(art_path: Option<&str>, exe_path: Option<&str>, size: u32) -> Op
         }
     }
     None
+}
+
+pub fn rename_new(from: &str, to: &str) -> std::io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+    let long = |path: &str| {
+        if path.len() > 240 && path.as_bytes().get(1) == Some(&b':') {
+            HSTRING::from(format!("\\\\?\\{path}"))
+        } else {
+            HSTRING::from(path)
+        }
+    };
+    unsafe { MoveFileExW(&long(from), &long(to), MOVE_FILE_FLAGS(0)) }.map_err(std::io::Error::from)
 }
