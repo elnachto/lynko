@@ -270,6 +270,7 @@ export component Swatch inherits Rectangle {
 export component Segment inherits Rectangle {
     in property <[string]> texts;
     in property <[string]> shapes;
+    in property <[bool]> marks;
     in property <int> current;
     callback picked(int);
     height: 40px * Look.scale;
@@ -300,9 +301,81 @@ export component Segment inherits Rectangle {
             spacing: 6px;
             if root.shapes.length > i: VerticalLayout { alignment: center; Glyph { side: 15px; commands: root.shapes[i]; } }
             Text { text: text; color: Look.ink; font-size: Look.small; font-weight: 600; vertical-alignment: center; overflow: elide; }
+            if root.marks.length > i && root.marks[i]: VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 6px * Look.scale;
+                    height: 6px * Look.scale;
+                    border-radius: 3px * Look.scale;
+                    background: Look.accent;
+                }
+            }
         }
         TouchArea { clicked => { root.picked(i); } }
         Reach { chosen => { root.picked(i); } }
+    }
+}
+
+export component CheckToggle inherits Rectangle {
+    in-out property <bool> checked;
+    in property <string> label;
+    in property <string> hint;
+    callback toggled(bool);
+    height: row.preferred-height;
+    border-radius: 8px;
+    background: touch.has-hover ? Look.hover : transparent;
+    animate background { duration: Look.quick; }
+    accessible-role: AccessibleRole.checkbox;
+    accessible-label: label;
+    accessible-checked: checked;
+    accessible-action-default => {
+        root.checked = !root.checked;
+        root.toggled(root.checked);
+    }
+    row := HorizontalLayout {
+        padding-top: 4px;
+        padding-bottom: 4px;
+        padding-left: 4px;
+        padding-right: 8px;
+        spacing: 10px;
+        alignment: start;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 34px * Look.scale;
+                height: 20px * Look.scale;
+                border-radius: 10px * Look.scale;
+                background: root.checked ? Look.accent : Look.line;
+                animate background { duration: Look.quick; }
+                Rectangle {
+                    x: root.checked ? parent.width - self.width - 3px * Look.scale : 3px * Look.scale;
+                    y: (parent.height - self.height) / 2;
+                    width: 14px * Look.scale;
+                    height: 14px * Look.scale;
+                    border-radius: 7px * Look.scale;
+                    background: Look.pane;
+                    animate x { duration: Look.quick; }
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 1px;
+            Text { text: root.label; color: Look.ink; font-size: Look.small; font-weight: 600; vertical-alignment: center; }
+            if root.hint != "": Text { text: root.hint; color: Look.muted; font-size: 11px * Look.scale; vertical-alignment: center; overflow: elide; }
+        }
+    }
+    touch := TouchArea {
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+    Reach {
+        chosen => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
     }
 }
 

@@ -8,6 +8,12 @@ pub struct WindowPos {
     pub y: i32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowSize {
+    pub width: i32,
+    pub height: i32,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -29,6 +35,8 @@ pub struct Settings {
     pub compress_level: String,
     pub progress_details: BTreeMap<String, bool>,
     pub window_positions: BTreeMap<String, WindowPos>,
+    pub window_sizes: BTreeMap<String, WindowSize>,
+    pub batch_rename_tab: i32,
     pub games_view: i32,
     pub games_sort: i32,
     pub games_descending: bool,
@@ -56,6 +64,8 @@ impl Default for Settings {
             compress_level: "normal".to_string(),
             progress_details: BTreeMap::new(),
             window_positions: BTreeMap::new(),
+            window_sizes: BTreeMap::new(),
+            batch_rename_tab: 0,
             games_view: 1,
             games_sort: 3,
             games_descending: true,

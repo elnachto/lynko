@@ -3,7 +3,7 @@ mod views;
 
 use crate::address;
 use crate::archive::{self, ArchiveFormat, CompressLevel, JobControl, ZipOutcome, ZipProgress};
-use crate::batch_rename::{self, BatchInput, BatchOptions, CaseMode, ConflictKind};
+use crate::batch_rename::{self, BatchInput, BatchOptions, CaseMode, ConflictKind, NumberPosition};
 use crate::engine::{Ask, Engine};
 use crate::extract::{self, ConflictChoice, ExtractMode, ExtractOutcome, ExtractProgress};
 use crate::folder::{self, Entry, Sort, State};
@@ -14,11 +14,11 @@ use crate::names::{Name, Names};
 use crate::pictures::{self, Key, Pictures};
 use crate::quicklook::{self, PreviewContent};
 use crate::saves::{self, BackupKind, BackupOutcome, BackupRecord, GameSaveStore, SaveConfidence, SaveFolder};
-use crate::settings::{self, Settings, WindowPos};
+use crate::settings::{self, Settings, WindowPos, WindowSize};
 use crate::system::{self, Drive, Picture, TaskbarState};
 use crate::theme::{self, Themes, Tone};
 use crate::work::{self, Change, Job, Outcome};
-use crate::{AppEntry, AppWindow, BatchRenameRow, BatchRenameWindow, CodeLine, CodeSpan, CompressOptionsWindow, CompressProgressWindow, DriveInfo, ExtractConflictWindow, ExtractPasswordWindow, ExtractRatioWindow, Fact, GameMenuState, Item, Line, Look, Nav, PanelAction, Place, PreviewRow, QuickLookWindow, SaveMenuState, Say, ShellEntry, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
+use crate::{AppEntry, AppWindow, BatchActionChip, BatchRenameRow, BatchRenameWindow, CodeLine, CodeSpan, CompressOptionsWindow, CompressProgressWindow, DriveInfo, ExtractConflictWindow, ExtractPasswordWindow, ExtractRatioWindow, Fact, GameMenuState, Item, Line, Look, Nav, PanelAction, Place, PreviewRow, QuickLookWindow, SaveMenuState, Say, ShellEntry, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
 use slint::platform::{Key as Pressed, WindowEvent};
 use slint::{Color, ComponentHandle, Image, Model, ModelNotify, ModelRc, ModelTracker, VecModel};
 use std::cell::{Cell, RefCell};
@@ -332,6 +332,7 @@ struct QuickLookState {
 struct BatchRenameState {
     window: BatchRenameWindow,
     inputs: Vec<BatchInput>,
+    placed: bool,
 }
 
 struct CachedMenuIcon {
@@ -7912,19 +7913,32 @@ impl Explorer {
             &format!("Rename {count} items"),
             &format!("Cambiar nombre a {count} elementos"),
         );
+        let saved_tab = self.settings.borrow().batch_rename_tab.clamp(0, 4);
+        let saved_size = self.settings.borrow().window_sizes.get("batch_rename").copied();
         dialog.set_heading(heading.into());
+        dialog.set_active_tab(saved_tab);
         dialog.set_find_text(Default::default());
         dialog.set_replace_text(Default::default());
         dialog.set_match_case(false);
         dialog.set_numbering(false);
-        dialog.set_pattern_text("Photo ###".into());
+        dialog.set_pattern_text(Default::default());
         dialog.set_start_text("1".into());
         dialog.set_step_text("1".into());
+        dialog.set_number_pos(0);
         dialog.set_prefix_text(Default::default());
         dialog.set_suffix_text(Default::default());
         dialog.set_case_mode(0);
         dialog.set_change_ext(false);
         dialog.set_ext_text(Default::default());
+        dialog.on_tab_picked(|tab| {
+            current(|explorer| {
+                explorer.settings.borrow_mut().batch_rename_tab = tab.clamp(0, 4);
+                explorer.save_soon();
+            });
+        });
+        dialog.on_clear_action(|action| {
+            current(|explorer| explorer.clear_batch_rename_action(action));
+        });
         dialog.on_options_changed(|| {
             current(|explorer| explorer.update_batch_rename_preview());
         });
@@ -7938,13 +7952,31 @@ impl Explorer {
             current(|explorer| explorer.close_batch_rename());
             slint::CloseRequestResponse::HideWindow
         });
+        #[cfg(target_os = "windows")]
+        {
+            use slint::winit_030::winit::event::WindowEvent as WinitEvent;
+            use slint::winit_030::{EventResult, WinitWindowAccessor};
+            dialog.window().on_winit_window_event(|_, event| {
+                match event {
+                    WinitEvent::Moved(_) | WinitEvent::Resized(_) => {
+                        current(|explorer| explorer.save_batch_rename_bounds());
+                    }
+                    _ => {}
+                }
+                EventResult::Propagate
+            });
+        }
+        if let Some(sz) = saved_size {
+            let areas = system::monitor_work_areas();
+            let max_w = areas.iter().map(|a| a.2).max().unwrap_or(1600).max(600);
+            let max_h = areas.iter().map(|a| a.3).max().unwrap_or(1000).max(480);
+            let w = sz.width.clamp(580, max_w) as u32;
+            let h = sz.height.clamp(460, max_h) as u32;
+            dialog.window().set_size(slint::PhysicalSize::new(w, h));
+        }
         if dialog.show().is_err() {
             return;
         }
-        let child_hwnd = window_hwnd(dialog.window());
-        system::set_window_owner(child_hwnd, self.owner());
-        self.place_child_window(child_hwnd, "batch_rename", 0);
-        system::bring_to_front(child_hwnd);
         let inputs: Vec<BatchInput> = marked
             .into_iter()
             .filter(|e| e.state == State::Here)
@@ -7957,7 +7989,92 @@ impl Explorer {
         *self.batch_rename_win.borrow_mut() = Some(BatchRenameState {
             window: dialog,
             inputs,
+            placed: false,
         });
+        self.update_batch_rename_preview();
+        self.position_batch_rename_window(true);
+        let _ = slint::invoke_from_event_loop(|| {
+            current(|explorer| explorer.position_batch_rename_window(true));
+        });
+        slint::Timer::single_shot(Duration::from_millis(30), || {
+            current(|explorer| explorer.position_batch_rename_window(false));
+        });
+    }
+
+    fn position_batch_rename_window(&self, force: bool) {
+        let owner = self.owner();
+        let mut slot = self.batch_rename_win.borrow_mut();
+        let Some(state) = slot.as_mut() else { return };
+        if state.placed && !force {
+            return;
+        }
+        let child_hwnd = window_hwnd(state.window.window());
+        if child_hwnd == 0 {
+            return;
+        }
+        system::set_window_owner(child_hwnd, owner);
+        self.place_child_window(child_hwnd, "batch_rename", 0);
+        system::bring_to_front(child_hwnd);
+        state.window.invoke_focus_keys();
+        state.placed = true;
+    }
+
+    fn save_batch_rename_bounds(&self) {
+        let rect = {
+            let slot = self.batch_rename_win.borrow();
+            let Some(state) = slot.as_ref() else { return };
+            if !state.placed {
+                return;
+            }
+            system::window_rect(window_hwnd(state.window.window()))
+        };
+        if let Some((x, y, w, h)) = rect {
+            if w >= 400 && h >= 320 {
+                let mut settings = self.settings.borrow_mut();
+                settings
+                    .window_positions
+                    .insert("batch_rename".to_string(), WindowPos { x, y });
+                settings
+                    .window_sizes
+                    .insert("batch_rename".to_string(), WindowSize { width: w, height: h });
+                drop(settings);
+                self.save_soon();
+            }
+        }
+    }
+
+    fn clear_batch_rename_action(&self, action: i32) {
+        {
+            let slot = self.batch_rename_win.borrow();
+            let Some(state) = slot.as_ref() else { return };
+            let win = &state.window;
+            match action {
+                0 => {
+                    win.set_find_text(Default::default());
+                    win.set_replace_text(Default::default());
+                    win.set_match_case(false);
+                }
+                1 => {
+                    win.set_numbering(false);
+                    win.set_pattern_text(Default::default());
+                    win.set_start_text("1".into());
+                    win.set_step_text("1".into());
+                    win.set_number_pos(0);
+                }
+                2 => {
+                    win.set_prefix_text(Default::default());
+                    win.set_suffix_text(Default::default());
+                }
+                3 => {
+                    win.set_case_mode(0);
+                }
+                4 => {
+                    win.set_change_ext(false);
+                    win.set_ext_text(Default::default());
+                }
+                _ => return,
+            }
+        }
         self.update_batch_rename_preview();
     }
 
@@ -7972,6 +8089,7 @@ impl Explorer {
             pattern: win.get_pattern_text().to_string(),
             start,
             step,
+            number_pos: NumberPosition::from_index(win.get_number_pos()),
             prefix: win.get_prefix_text().to_string(),
             suffix: win.get_suffix_text().to_string(),
             case_mode: CaseMode::from_index(win.get_case_mode()),
@@ -7985,46 +8103,50 @@ impl Explorer {
         let Some(state) = slot.as_ref() else { return };
         let opts = Self::batch_rename_options(&state.window);
         let plan = batch_rename::compute_plan(&state.inputs, &opts);
+        let flags = batch_rename::active_flags(&opts);
+        let chips: Vec<BatchActionChip> = batch_rename::active_summaries(&opts, self.spanish)
+            .into_iter()
+            .map(|(action, label)| BatchActionChip {
+                action,
+                label: label.into(),
+            })
+            .collect();
         let rows: Vec<BatchRenameRow> = plan
             .items
             .iter()
             .map(|item| {
                 let conflict = match item.conflict {
                     ConflictKind::None => String::new(),
-                    ConflictKind::Empty => self.say("Invalid name", "Nombre inválido"),
-                    ConflictKind::InvalidChars => self.say("Invalid char", "Carácter inválido"),
-                    ConflictKind::ReservedName => self.say("Reserved name", "Nombre reservado"),
-                    ConflictKind::TooLong => self.say("Too long", "Muy largo"),
-                    ConflictKind::DuplicateInBatch => self.say("Duplicate", "Duplicado"),
-                    ConflictKind::ExistsOnDisk => self.say("Already exists", "Ya existe"),
+                    ConflictKind::Empty => self.say("Name is empty or invalid", "Nombre vacío o inválido"),
+                    ConflictKind::InvalidChars => self.say("Contains invalid characters", "Contiene caracteres inválidos"),
+                    ConflictKind::ReservedName => self.say("Reserved by Windows", "Reservado por Windows"),
+                    ConflictKind::TooLong => self.say("Name is too long", "Nombre demasiado largo"),
+                    ConflictKind::DuplicateInBatch => self.say("Duplicate name", "Nombre duplicado"),
+                    ConflictKind::ExistsOnDisk => self.say("Already exists", "Ya existe en la carpeta"),
                 };
                 BatchRenameRow {
                     current: item.current.as_str().into(),
                     proposed: item.proposed.as_str().into(),
+                    diff_before: item.diff_before.as_str().into(),
+                    diff_changed: item.diff_changed.as_str().into(),
+                    diff_after: item.diff_after.as_str().into(),
                     changed: item.changed,
                     conflict: conflict.into(),
                 }
             })
             .collect();
-        let summary = if plan.conflict_count > 0 {
-            if plan.conflict_count == 1 {
-                self.say("1 conflict — fix it before applying", "1 conflicto — corrígelo antes de aplicar")
-            } else {
-                self.say(
-                    &format!("{} conflicts — fix them before applying", plan.conflict_count),
-                    &format!("{} conflictos — corrígelos antes de aplicar", plan.conflict_count),
-                )
-            }
-        } else if plan.changed_count == 0 {
-            self.say("No names changed yet", "Aún no hay cambios")
-        } else if plan.changed_count == 1 {
-            self.say("1 item will be renamed", "Se renombrará 1 elemento")
+        let total = plan.items.len();
+        let summary = if self.spanish {
+            let change_word = if plan.changed_count == 1 { "cambia" } else { "cambian" };
+            let conflict_word = if plan.conflict_count == 1 { "conflicto" } else { "conflictos" };
+            format!("{} de {total} {change_word}, {} {conflict_word}", plan.changed_count, plan.conflict_count)
         } else {
-            self.say(
-                &format!("{} items will be renamed", plan.changed_count),
-                &format!("Se renombrarán {} elementos", plan.changed_count),
-            )
+            let change_word = if plan.changed_count == 1 { "changes" } else { "change" };
+            let conflict_word = if plan.conflict_count == 1 { "conflict" } else { "conflicts" };
+            format!("{} of {total} {change_word}, {} {conflict_word}", plan.changed_count, plan.conflict_count)
         };
+        state.window.set_active_marks(model(flags.to_vec()));
+        state.window.set_active_chips(model(chips));
         state.window.set_rows(model(rows));
         state.window.set_changed_count(plan.changed_count as i32);
         state.window.set_conflict_count(plan.conflict_count as i32);
@@ -8053,8 +8175,16 @@ impl Explorer {
     }
 
     fn close_batch_rename(&self) {
+        self.save_batch_rename_bounds();
         if let Some(state) = self.batch_rename_win.borrow_mut().take() {
             let _ = state.window.hide();
+        }
+        let owner = self.owner();
+        if owner != 0 {
+            system::bring_to_front(owner);
+        }
+        if let Some(main) = self.window.upgrade() {
+            main.invoke_focus_keys();
         }
     }
 

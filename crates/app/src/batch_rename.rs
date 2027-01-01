@@ -23,6 +23,24 @@ impl CaseMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NumberPosition {
+    #[default]
+    Replace,
+    Before,
+    After,
+}
+
+impl NumberPosition {
+    pub fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => Self::Before,
+            2 => Self::After,
+            _ => Self::Replace,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BatchOptions {
     pub find: String,
@@ -32,6 +50,7 @@ pub struct BatchOptions {
     pub pattern: String,
     pub start: i64,
     pub step: i64,
+    pub number_pos: NumberPosition,
     pub prefix: String,
     pub suffix: String,
     pub case_mode: CaseMode,
@@ -62,6 +81,9 @@ pub struct PreviewItem {
     pub path: String,
     pub current: String,
     pub proposed: String,
+    pub diff_before: String,
+    pub diff_changed: String,
+    pub diff_after: String,
     pub changed: bool,
     pub conflict: ConflictKind,
 }
@@ -71,6 +93,121 @@ pub struct BatchPlan {
     pub items: Vec<PreviewItem>,
     pub changed_count: usize,
     pub conflict_count: usize,
+}
+
+pub fn diff_parts(current: &str, proposed: &str) -> (String, String, String) {
+    if current == proposed {
+        return (proposed.to_string(), String::new(), String::new());
+    }
+    let cur: Vec<char> = current.chars().collect();
+    let prop: Vec<char> = proposed.chars().collect();
+    let mut prefix = 0usize;
+    while prefix < cur.len() && prefix < prop.len() && cur[prefix] == prop[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < cur.len() - prefix
+        && suffix < prop.len() - prefix
+        && cur[cur.len() - 1 - suffix] == prop[prop.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let before: String = prop[..prefix].iter().collect();
+    let changed: String = prop[prefix..prop.len() - suffix].iter().collect();
+    let after: String = prop[prop.len() - suffix..].iter().collect();
+    (before, changed, after)
+}
+
+pub fn active_flags(opts: &BatchOptions) -> [bool; 5] {
+    [
+        !opts.find.is_empty(),
+        opts.numbering,
+        !opts.prefix.is_empty() || !opts.suffix.is_empty(),
+        opts.case_mode != CaseMode::Unchanged,
+        opts.change_ext,
+    ]
+}
+
+pub fn active_summaries(opts: &BatchOptions, spanish: bool) -> Vec<(i32, String)> {
+    let mut out = Vec::new();
+    if !opts.find.is_empty() {
+        let label = if opts.replace.is_empty() {
+            if spanish {
+                format!("Quitar \"{}\"", opts.find)
+            } else {
+                format!("Remove \"{}\"", opts.find)
+            }
+        } else if spanish {
+            format!("Reemplazar \"{}\" por \"{}\"", opts.find, opts.replace)
+        } else {
+            format!("Replace \"{}\" with \"{}\"", opts.find, opts.replace)
+        };
+        out.push((0, label));
+    }
+    if opts.numbering {
+        let label = if spanish {
+            if opts.step != 1 {
+                format!("Numerar desde {} (paso {})", opts.start, opts.step)
+            } else {
+                format!("Numerar desde {}", opts.start)
+            }
+        } else if opts.step != 1 {
+            format!("Number from {} (step {})", opts.start, opts.step)
+        } else {
+            format!("Number from {}", opts.start)
+        };
+        out.push((1, label));
+    }
+    if !opts.prefix.is_empty() || !opts.suffix.is_empty() {
+        let label = match (opts.prefix.is_empty(), opts.suffix.is_empty()) {
+            (false, true) => {
+                if spanish {
+                    format!("Agregar \"{}\" antes", opts.prefix)
+                } else {
+                    format!("Add \"{}\" before", opts.prefix)
+                }
+            }
+            (true, false) => {
+                if spanish {
+                    format!("Agregar \"{}\" después", opts.suffix)
+                } else {
+                    format!("Add \"{}\" after", opts.suffix)
+                }
+            }
+            (false, false) => {
+                if spanish {
+                    format!("Agregar \"{}\" y \"{}\"", opts.prefix, opts.suffix)
+                } else {
+                    format!("Add \"{}\" and \"{}\"", opts.prefix, opts.suffix)
+                }
+            }
+            (true, true) => String::new(),
+        };
+        if !label.is_empty() {
+            out.push((2, label));
+        }
+    }
+    if opts.case_mode != CaseMode::Unchanged {
+        let label = match opts.case_mode {
+            CaseMode::Lower => if spanish { "Minúsculas" } else { "Lowercase" },
+            CaseMode::Upper => if spanish { "Mayúsculas" } else { "Uppercase" },
+            CaseMode::Title => if spanish { "Tipo título" } else { "Title case" },
+            CaseMode::Unchanged => "",
+        };
+        out.push((3, label.to_string()));
+    }
+    if opts.change_ext {
+        let ext = opts.new_ext.trim().trim_start_matches('.');
+        let label = if ext.is_empty() {
+            if spanish { "Quitar extensión".to_string() } else { "Remove extension".to_string() }
+        } else if spanish {
+            format!("Extensión .{ext}")
+        } else {
+            format!("Extension .{ext}")
+        };
+        out.push((4, label));
+    }
+    out
 }
 
 fn parent_dir(path: &str) -> String {
@@ -129,27 +266,66 @@ fn format_number(value: i64, width: usize) -> String {
     }
 }
 
-fn apply_numbering_pattern(pattern: &str, original_stem: &str, number: i64) -> String {
-    if pattern.is_empty() {
-        return format!("{original_stem}_{}", format_number(number, 3));
-    }
-    let expanded = pattern.replace("{name}", original_stem);
-    if let Some(start) = expanded.find('#') {
+fn expand_hash_pattern(pattern: &str, number: i64) -> String {
+    if let Some(start) = pattern.find('#') {
         let mut end = start;
-        let bytes = expanded.as_bytes();
+        let bytes = pattern.as_bytes();
         while end < bytes.len() && bytes[end] == b'#' {
             end += 1;
         }
         let width = end - start;
         let formatted = format_number(number, width);
-        let mut out = String::with_capacity(expanded.len() + 8);
-        out.push_str(&expanded[..start]);
+        let mut out = String::with_capacity(pattern.len() + 8);
+        out.push_str(&pattern[..start]);
         out.push_str(&formatted);
-        out.push_str(&expanded[end..]);
+        out.push_str(&pattern[end..]);
         out
     } else {
-        let sep = if expanded.ends_with([' ', '_', '-']) { "" } else { " " };
-        format!("{expanded}{sep}{number}")
+        let sep = if pattern.ends_with([' ', '_', '-']) { "" } else { " " };
+        format!("{pattern}{sep}{number}")
+    }
+}
+
+fn apply_numbering_pattern(
+    pattern: &str,
+    original_stem: &str,
+    number: i64,
+    pos: NumberPosition,
+) -> String {
+    match pos {
+        NumberPosition::Replace => {
+            if pattern.is_empty() {
+                return format!("{original_stem}_{}", format_number(number, 3));
+            }
+            let expanded = pattern.replace("{name}", original_stem);
+            expand_hash_pattern(&expanded, number)
+        }
+        NumberPosition::Before => {
+            if pattern.is_empty() {
+                format!("{number} {original_stem}")
+            } else {
+                let piece = expand_hash_pattern(pattern, number);
+                let sep = if piece.ends_with([' ', '_', '-']) || original_stem.starts_with([' ', '_', '-']) {
+                    ""
+                } else {
+                    " "
+                };
+                format!("{piece}{sep}{original_stem}")
+            }
+        }
+        NumberPosition::After => {
+            if pattern.is_empty() {
+                format!("{original_stem} {number}")
+            } else {
+                let piece = expand_hash_pattern(pattern, number);
+                let sep = if original_stem.ends_with([' ', '_', '-']) || piece.starts_with([' ', '_', '-']) {
+                    ""
+                } else {
+                    " "
+                };
+                format!("{original_stem}{sep}{piece}")
+            }
+        }
     }
 }
 
@@ -235,18 +411,21 @@ pub fn compute_plan_with_exists(
 
     for (idx, item) in inputs.iter().enumerate() {
         let (orig_stem, orig_ext) = split_stem_ext(&item.name, item.folder);
-        let mut stem = if opts.numbering {
+        let mut stem = orig_stem.to_string();
+        if opts.numbering && opts.number_pos == NumberPosition::Replace {
             let num = opts.start.saturating_add((idx as i64).saturating_mul(opts.step));
-            apply_numbering_pattern(&opts.pattern, orig_stem, num)
-        } else {
-            orig_stem.to_string()
-        };
+            stem = apply_numbering_pattern(&opts.pattern, orig_stem, num, opts.number_pos);
+        }
         if !opts.find.is_empty() {
             stem = if opts.match_case {
                 stem.replace(&opts.find, &opts.replace)
             } else {
                 replace_case_insensitive(&stem, &opts.find, &opts.replace)
             };
+        }
+        if opts.numbering && opts.number_pos != NumberPosition::Replace {
+            let num = opts.start.saturating_add((idx as i64).saturating_mul(opts.step));
+            stem = apply_numbering_pattern(&opts.pattern, &stem, num, opts.number_pos);
         }
         if !opts.prefix.is_empty() || !opts.suffix.is_empty() {
             stem = format!("{}{}{}", opts.prefix, stem, opts.suffix);
@@ -295,10 +474,18 @@ pub fn compute_plan_with_exists(
         if conflict != ConflictKind::None {
             conflict_count += 1;
         }
+        let (diff_before, diff_changed, diff_after) = if changed {
+            diff_parts(&item.name, &proposed)
+        } else {
+            (proposed.clone(), String::new(), String::new())
+        };
         items.push(PreviewItem {
             path: item.path.clone(),
             current: item.name.clone(),
             proposed,
+            diff_before,
+            diff_changed,
+            diff_after,
             changed,
             conflict,
         });
@@ -512,5 +699,49 @@ mod tests {
         assert_eq!(fs::read(&c).unwrap_or_default(), b"content-three");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn numbering_positions_diff_highlights_and_active_summaries() {
+        let inputs = vec![
+            BatchInput { path: "C:\\Pics\\IMG_01.jpg".into(), name: "IMG_01.jpg".into(), folder: false },
+            BatchInput { path: "C:\\Pics\\IMG_02.jpg".into(), name: "IMG_02.jpg".into(), folder: false },
+        ];
+        let opts = BatchOptions {
+            find: "IMG".into(),
+            replace: "Foto".into(),
+            numbering: true,
+            pattern: "##".into(),
+            start: 1,
+            step: 1,
+            number_pos: NumberPosition::Before,
+            ..Default::default()
+        };
+        let plan = compute_plan_with_exists(&inputs, &opts, |_| false);
+        assert_eq!(plan.items[0].proposed, "01 Foto_01.jpg");
+        assert_eq!(plan.items[1].proposed, "02 Foto_02.jpg");
+        assert_eq!(plan.items[0].diff_before, "");
+        assert_eq!(plan.items[0].diff_changed, "01 Foto");
+        assert_eq!(plan.items[0].diff_after, "_01.jpg");
+        assert_eq!(active_flags(&opts), [true, true, false, false, false]);
+        let summaries = active_summaries(&opts, true);
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0], (0, "Reemplazar \"IMG\" por \"Foto\"".to_string()));
+        assert_eq!(summaries[1], (1, "Numerar desde 1".to_string()));
+
+        let after_opts = BatchOptions {
+            numbering: true,
+            pattern: "v#".into(),
+            start: 2,
+            step: 2,
+            number_pos: NumberPosition::After,
+            ..Default::default()
+        };
+        let after_plan = compute_plan_with_exists(&inputs, &after_opts, |_| false);
+        assert_eq!(after_plan.items[0].proposed, "IMG_01 v2.jpg");
+        assert_eq!(after_plan.items[1].proposed, "IMG_02 v4.jpg");
+        assert_eq!(after_plan.items[0].diff_before, "IMG_01");
+        assert_eq!(after_plan.items[0].diff_changed, " v2");
+        assert_eq!(after_plan.items[0].diff_after, ".jpg");
     }
 }

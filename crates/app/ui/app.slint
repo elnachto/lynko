@@ -1,6 +1,6 @@
 import { ScrollView, Slider, Palette } from "std-widgets.slint";
 import { Look, Nav, Say, Shape, Tip } from "look.slint";
-import { Caption, Keys, NameBox, Reach, TabInfo, TabView, Glyph, Tool, Plain, Block, Blocks, Choice, Swatch, Segment, Heading, GroupTitle, ShortcutBadge } from "parts.slint";
+import { Caption, CheckToggle, Keys, NameBox, Reach, TabInfo, TabView, Glyph, Tool, Plain, Block, Blocks, Choice, Swatch, Segment, Heading, GroupTitle, ShortcutBadge } from "parts.slint";
 import "fonts/Figtree-400.ttf";
 import "fonts/Figtree-500.ttf";
 import "fonts/Figtree-600.ttf";
@@ -25,7 +25,8 @@ export struct SaveMenuState { kind: int, path: string, date: string, probable: b
 export struct CodeSpan { text: string, tone: int }
 export struct CodeLine { number: string, spans: [CodeSpan] }
 export struct PreviewRow { name: string, detail: string, is-dir: bool }
-export struct BatchRenameRow { current: string, proposed: string, changed: bool, conflict: string }
+export struct BatchRenameRow { current: string, proposed: string, diff-before: string, diff-changed: string, diff-after: string, changed: bool, conflict: string }
+export struct BatchActionChip { action: int, label: string }
 export struct Item { name: string, icon: image, modified: string, kind: string, size: string, extra: string, marked: bool, faded: bool, gone: bool, hidden: bool, shortcut: bool }
 export struct DriveInfo { name: string, icon: image, format: string, free: string, used: float, system: bool }
 export { Block }
@@ -3565,15 +3566,82 @@ export component QuickLookWindow inherits Window {
     }
 }
 
+component BatchField inherits VerticalLayout {
+    in property <string> label;
+    in property <string> placeholder;
+    in property <string> hint;
+    in-out property <string> text;
+    in property <bool> enabled: true;
+    callback edited;
+    callback submitted;
+    callback cancelled;
+    alignment: start;
+    spacing: 4px;
+    if root.label != "": Text {
+        text: root.label;
+        color: Look.ink;
+        font-size: Look.small;
+        font-weight: 600;
+    }
+    Rectangle {
+        height: 32px * Look.scale;
+        border-radius: 7px;
+        border-width: input.has-focus ? 1.5px : 1px;
+        border-color: input.has-focus ? Look.accent : Look.line;
+        background: Look.window;
+        opacity: root.enabled ? 1.0 : 0.55;
+        if root.text == "" && root.placeholder != "": Text {
+            x: 10px;
+            width: parent.width - 20px;
+            height: 100%;
+            text: root.placeholder;
+            color: Look.muted.with-alpha(0.75);
+            font-size: Look.small;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        input := TextInput {
+            x: 10px;
+            width: parent.width - 20px;
+            height: 100%;
+            text <=> root.text;
+            color: Look.ink;
+            selection-background-color: Look.accent;
+            selection-foreground-color: Look.pane;
+            font-size: Look.small;
+            vertical-alignment: center;
+            single-line: true;
+            enabled: root.enabled;
+            accessible-label: root.label;
+            edited => { root.edited(); }
+            accepted => { root.submitted(); }
+            key-pressed(event) => {
+                if (event.text == Key.Escape) { root.cancelled(); return accept; }
+                return reject;
+            }
+        }
+    }
+    if root.hint != "": Text {
+        text: root.hint;
+        color: Look.muted;
+        font-size: 11px * Look.scale;
+        wrap: word-wrap;
+    }
+}
+
 export component BatchRenameWindow inherits Window {
     in property <string> heading;
+    in-out property <int> active-tab;
+    in property <[bool]> active-marks;
+    in property <[BatchActionChip]> active-chips;
     in-out property <string> find-text;
     in-out property <string> replace-text;
     in-out property <bool> match-case;
     in-out property <bool> numbering;
-    in-out property <string> pattern-text: "Photo ###";
+    in-out property <string> pattern-text;
     in-out property <string> start-text: "1";
     in-out property <string> step-text: "1";
+    in-out property <int> number-pos;
     in-out property <string> prefix-text;
     in-out property <string> suffix-text;
     in-out property <int> case-mode;
@@ -3583,21 +3651,28 @@ export component BatchRenameWindow inherits Window {
     in property <int> changed-count;
     in property <int> conflict-count;
     in property <string> summary-text;
+    callback tab-picked(int);
+    callback clear-action(int);
     callback options-changed;
     callback apply;
     callback dismiss;
+    public function focus-keys() { keys.focus(); }
 
     title: Say.t("Batch rename", "Cambiar nombre en lote");
     no-frame: true;
     default-font-family: "Figtree";
     default-font-size: Look.body;
     background: Look.window;
-    width: 760px * Look.scale;
-    height: 620px * Look.scale;
+    min-width: 580px * Look.scale;
+    min-height: 460px * Look.scale;
+    preferred-width: 780px * Look.scale;
+    preferred-height: 620px * Look.scale;
+    resize-border-width: 5px;
 
-    FocusScope {
+    keys := FocusScope {
         width: 100%;
         height: 100%;
+        init => { self.focus(); }
         key-pressed(event) => {
             if (event.text == Key.Escape) { root.dismiss(); return accept; }
             if (event.text == Key.Return && root.conflict-count == 0 && root.changed-count > 0) {
@@ -3638,266 +3713,292 @@ export component BatchRenameWindow inherits Window {
                     vertical-stretch: 1;
                     padding-left: 14px;
                     padding-right: 14px;
-                    padding-bottom: 12px;
+                    padding-bottom: 14px;
                     spacing: 10px;
+
+                    Segment {
+                        height: 36px * Look.scale;
+                        background: Look.nav;
+                        texts: [
+                            Say.t("Replace", "Reemplazar"),
+                            Say.t("Number", "Numerar"),
+                            Say.t("Add text", "Agregar texto"),
+                            Say.t("Case", "Mayúsculas"),
+                            Say.t("Extension", "Extensión"),
+                        ];
+                        marks: root.active-marks;
+                        current: root.active-tab;
+                        picked(i) => {
+                            root.active-tab = i;
+                            root.tab-picked(i);
+                            keys.focus();
+                        }
+                    }
+
                     Rectangle {
+                        vertical-stretch: 0;
                         border-radius: 12px;
                         border-width: 1px;
                         border-color: Look.line;
                         background: Look.pane;
                         VerticalLayout {
-                            padding: 12px;
-                            spacing: 8px;
-                            HorizontalLayout {
-                                spacing: 8px;
-                                Text { width: 88px * Look.scale; text: Say.t("Find", "Buscar"); color: Look.muted; font-size: Look.small; vertical-alignment: center; }
-                                Rectangle {
-                                    horizontal-stretch: 1;
-                                    height: 28px * Look.scale;
-                                    border-radius: 6px;
-                                    border-width: 1px;
-                                    border-color: Look.line;
-                                    background: Look.window;
-                                    TextInput {
-                                        x: 8px;
-                                        width: parent.width - 16px;
-                                        height: 100%;
+                            padding: 14px;
+                            spacing: 10px;
+                            alignment: start;
+
+                            if root.active-tab == 0: VerticalLayout {
+                                spacing: 10px;
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    BatchField {
+                                        horizontal-stretch: 1;
+                                        label: Say.t("Find", "Buscar");
+                                        placeholder: Say.t("Text to find", "Texto a buscar");
+                                        hint: Say.t("Leave empty to skip replacing", "Déjalo vacío para no reemplazar");
                                         text <=> root.find-text;
-                                        color: Look.ink;
-                                        font-size: Look.small;
-                                        vertical-alignment: center;
-                                        single-line: true;
                                         edited => { root.options-changed(); }
+                                        submitted => { if (root.conflict-count == 0 && root.changed-count > 0) { root.apply(); } }
+                                        cancelled => { root.dismiss(); }
                                     }
-                                }
-                                Text { text: Say.t("Replace", "Reemplazar"); color: Look.muted; font-size: Look.small; vertical-alignment: center; }
-                                Rectangle {
-                                    horizontal-stretch: 1;
-                                    height: 28px * Look.scale;
-                                    border-radius: 6px;
-                                    border-width: 1px;
-                                    border-color: Look.line;
-                                    background: Look.window;
-                                    TextInput {
-                                        x: 8px;
-                                        width: parent.width - 16px;
-                                        height: 100%;
+                                    BatchField {
+                                        horizontal-stretch: 1;
+                                        label: Say.t("Replace with", "Reemplazar por");
+                                        placeholder: Say.t("New text (empty removes it)", "Nuevo texto (vacío lo quita)");
+                                        hint: Say.t("Replaces every match in the file name", "Reemplaza cada coincidencia en el nombre");
                                         text <=> root.replace-text;
-                                        color: Look.ink;
-                                        font-size: Look.small;
-                                        vertical-alignment: center;
-                                        single-line: true;
                                         edited => { root.options-changed(); }
+                                        submitted => { if (root.conflict-count == 0 && root.changed-count > 0) { root.apply(); } }
+                                        cancelled => { root.dismiss(); }
                                     }
                                 }
-                                Rectangle {
-                                    height: 28px * Look.scale;
-                                    width: mc-row.preferred-width;
-                                    border-radius: 6px;
-                                    background: root.match-case ? Look.selected : Look.nav;
-                                    mc-row := HorizontalLayout {
-                                        padding-left: 8px;
-                                        padding-right: 8px;
-                                        Text {
-                                            text: Say.t("Match case", "Mayús./minús.");
-                                            color: root.match-case ? Look.accent : Look.ink;
-                                            font-size: Look.small;
-                                            font-weight: root.match-case ? 600 : 400;
-                                            vertical-alignment: center;
-                                        }
-                                    }
-                                    TouchArea { clicked => { root.match-case = !root.match-case; root.options-changed(); } }
+                                CheckToggle {
+                                    checked <=> root.match-case;
+                                    label: Say.t("Match case", "Distinguir mayúsculas y minúsculas");
+                                    toggled(_) => { root.options-changed(); }
                                 }
                             }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                Rectangle {
-                                    width: 88px * Look.scale;
-                                    height: 28px * Look.scale;
-                                    border-radius: 6px;
-                                    background: root.numbering ? Look.selected : Look.nav;
-                                    HorizontalLayout {
-                                        padding-left: 8px;
-                                        padding-right: 8px;
-                                        alignment: center;
-                                        Text {
-                                            text: Say.t("Numbering", "Numerar");
-                                            color: root.numbering ? Look.accent : Look.ink;
-                                            font-size: Look.small;
-                                            font-weight: root.numbering ? 600 : 400;
-                                            vertical-alignment: center;
+
+                            if root.active-tab == 1: VerticalLayout {
+                                spacing: 10px;
+                                CheckToggle {
+                                    checked <=> root.numbering;
+                                    label: Say.t("Add numbering", "Activar numeración");
+                                    toggled(_) => { root.options-changed(); }
+                                }
+                                BatchField {
+                                    label: Say.t("Pattern", "Patrón");
+                                    placeholder: Say.t("Example: Photo ###", "Ejemplo: Foto ###");
+                                    hint: Say.t("# is replaced by the number, ## for 01, 02...", "# se reemplaza por el número, ## para 01, 02...");
+                                    text <=> root.pattern-text;
+                                    edited => {
+                                        if (!root.numbering && root.pattern-text != "") {
+                                            root.numbering = true;
                                         }
+                                        root.options-changed();
                                     }
-                                    TouchArea { clicked => { root.numbering = !root.numbering; root.options-changed(); } }
+                                    submitted => { if (root.conflict-count == 0 && root.changed-count > 0) { root.apply(); } }
+                                    cancelled => { root.dismiss(); }
                                 }
-                                Rectangle {
-                                    horizontal-stretch: 2;
-                                    height: 28px * Look.scale;
-                                    border-radius: 6px;
-                                    border-width: 1px;
-                                    border-color: Look.line;
-                                    background: Look.window;
-                                    opacity: root.numbering ? 1.0 : 0.55;
-                                    TextInput {
-                                        x: 8px;
-                                        width: parent.width - 16px;
-                                        height: 100%;
-                                        text <=> root.pattern-text;
-                                        color: Look.ink;
-                                        font-size: Look.small;
-                                        vertical-alignment: center;
-                                        single-line: true;
-                                        enabled: root.numbering;
-                                        edited => { root.options-changed(); }
-                                    }
-                                }
-                                Text { text: Say.t("Start", "Inicio"); color: Look.muted; font-size: Look.small; vertical-alignment: center; }
-                                Rectangle {
-                                    width: 58px * Look.scale;
-                                    height: 28px * Look.scale;
-                                    border-radius: 6px;
-                                    border-width: 1px;
-                                    border-color: Look.line;
-                                    background: Look.window;
-                                    opacity: root.numbering ? 1.0 : 0.55;
-                                    TextInput {
-                                        x: 8px;
-                                        width: parent.width - 16px;
-                                        height: 100%;
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    BatchField {
+                                        width: 110px * Look.scale;
+                                        label: Say.t("Start", "Inicio");
+                                        placeholder: "1";
+                                        hint: Say.t("First number", "Primer número");
                                         text <=> root.start-text;
-                                        color: Look.ink;
-                                        font-size: Look.small;
-                                        vertical-alignment: center;
-                                        single-line: true;
                                         enabled: root.numbering;
                                         edited => { root.options-changed(); }
+                                        submitted => { if (root.conflict-count == 0 && root.changed-count > 0) { root.apply(); } }
+                                        cancelled => { root.dismiss(); }
                                     }
-                                }
-                                Text { text: Say.t("Step", "Paso"); color: Look.muted; font-size: Look.small; vertical-alignment: center; }
-                                Rectangle {
-                                    width: 58px * Look.scale;
-                                    height: 28px * Look.scale;
-                                    border-radius: 6px;
-                                    border-width: 1px;
-                                    border-color: Look.line;
-                                    background: Look.window;
-                                    opacity: root.numbering ? 1.0 : 0.55;
-                                    TextInput {
-                                        x: 8px;
-                                        width: parent.width - 16px;
-                                        height: 100%;
+                                    BatchField {
+                                        width: 110px * Look.scale;
+                                        label: Say.t("Step", "Paso");
+                                        placeholder: "1";
+                                        hint: Say.t("Increment", "Incremento");
                                         text <=> root.step-text;
-                                        color: Look.ink;
-                                        font-size: Look.small;
-                                        vertical-alignment: center;
-                                        single-line: true;
                                         enabled: root.numbering;
                                         edited => { root.options-changed(); }
+                                        submitted => { if (root.conflict-count == 0 && root.changed-count > 0) { root.apply(); } }
+                                        cancelled => { root.dismiss(); }
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: start;
+                                        spacing: 4px;
+                                        Text {
+                                            text: Say.t("Position", "Posición");
+                                            color: Look.ink;
+                                            font-size: Look.small;
+                                            font-weight: 600;
+                                        }
+                                        Segment {
+                                            height: 32px * Look.scale;
+                                            opacity: root.numbering ? 1.0 : 0.55;
+                                            texts: [
+                                                Say.t("Replace name", "Reemplazar nombre"),
+                                                Say.t("Before", "Antes"),
+                                                Say.t("After", "Después"),
+                                            ];
+                                            current: root.number-pos;
+                                            picked(i) => {
+                                                root.number-pos = i;
+                                                if (!root.numbering) { root.numbering = true; }
+                                                root.options-changed();
+                                            }
+                                        }
+                                        Text {
+                                            text: Say.t("Where the number goes in each name", "Dónde se coloca el número en cada nombre");
+                                            color: Look.muted;
+                                            font-size: 11px * Look.scale;
+                                        }
                                     }
                                 }
                             }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                Text { width: 88px * Look.scale; text: Say.t("Add text", "Añadir texto"); color: Look.muted; font-size: Look.small; vertical-alignment: center; }
-                                Text { text: Say.t("Before", "Antes"); color: Look.muted; font-size: Look.small; vertical-alignment: center; }
-                                Rectangle {
+
+                            if root.active-tab == 2: HorizontalLayout {
+                                spacing: 12px;
+                                BatchField {
                                     horizontal-stretch: 1;
-                                    height: 28px * Look.scale;
-                                    border-radius: 6px;
-                                    border-width: 1px;
-                                    border-color: Look.line;
-                                    background: Look.window;
-                                    TextInput {
-                                        x: 8px;
-                                        width: parent.width - 16px;
-                                        height: 100%;
-                                        text <=> root.prefix-text;
-                                        color: Look.ink;
-                                        font-size: Look.small;
-                                        vertical-alignment: center;
-                                        single-line: true;
-                                        edited => { root.options-changed(); }
-                                    }
+                                    label: Say.t("Before name", "Antes del nombre");
+                                    placeholder: Say.t("Example: 2026_", "Ejemplo: 2026_");
+                                    hint: Say.t("Added at the start of every name", "Se agrega al inicio de cada nombre");
+                                    text <=> root.prefix-text;
+                                    edited => { root.options-changed(); }
+                                    submitted => { if (root.conflict-count == 0 && root.changed-count > 0) { root.apply(); } }
+                                    cancelled => { root.dismiss(); }
                                 }
-                                Text { text: Say.t("After", "Después"); color: Look.muted; font-size: Look.small; vertical-alignment: center; }
-                                Rectangle {
+                                BatchField {
                                     horizontal-stretch: 1;
-                                    height: 28px * Look.scale;
-                                    border-radius: 6px;
-                                    border-width: 1px;
-                                    border-color: Look.line;
-                                    background: Look.window;
-                                    TextInput {
-                                        x: 8px;
-                                        width: parent.width - 16px;
-                                        height: 100%;
-                                        text <=> root.suffix-text;
-                                        color: Look.ink;
-                                        font-size: Look.small;
-                                        vertical-alignment: center;
-                                        single-line: true;
-                                        edited => { root.options-changed(); }
-                                    }
+                                    label: Say.t("After name", "Después del nombre");
+                                    placeholder: Say.t("Example: _final", "Ejemplo: _final");
+                                    hint: Say.t("Added right before the extension", "Se agrega justo antes de la extensión");
+                                    text <=> root.suffix-text;
+                                    edited => { root.options-changed(); }
+                                    submitted => { if (root.conflict-count == 0 && root.changed-count > 0) { root.apply(); } }
+                                    cancelled => { root.dismiss(); }
                                 }
                             }
-                            HorizontalLayout {
+
+                            if root.active-tab == 3: VerticalLayout {
                                 spacing: 8px;
-                                Text { width: 88px * Look.scale; text: Say.t("Case", "Mayúsculas"); color: Look.muted; font-size: Look.small; vertical-alignment: center; }
-                                for label[idx] in [
-                                    Say.t("Keep", "Igual"),
-                                    Say.t("lower", "minús."),
-                                    Say.t("UPPER", "MAYÚS."),
-                                    Say.t("Title", "Título"),
-                                ]: Rectangle {
-                                    height: 26px * Look.scale;
-                                    width: cm-lbl.preferred-width + 16px;
-                                    border-radius: 6px;
-                                    background: root.case-mode == idx ? Look.selected : Look.nav;
-                                    cm-lbl := Text {
-                                        text: label;
-                                        color: root.case-mode == idx ? Look.accent : Look.ink;
-                                        font-size: Look.small;
-                                        font-weight: root.case-mode == idx ? 600 : 400;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
-                                    TouchArea { clicked => { root.case-mode = idx; root.options-changed(); } }
+                                Text {
+                                    text: Say.t("Letter case", "Formato de letras");
+                                    color: Look.ink;
+                                    font-size: Look.small;
+                                    font-weight: 600;
                                 }
-                                Rectangle { horizontal-stretch: 1; }
-                                Rectangle {
-                                    height: 26px * Look.scale;
-                                    width: ext-btn.preferred-width + 16px;
-                                    border-radius: 6px;
-                                    background: root.change-ext ? Look.selected : Look.nav;
-                                    ext-btn := Text {
-                                        text: Say.t("Change ext", "Cambiar ext.");
-                                        color: root.change-ext ? Look.accent : Look.ink;
-                                        font-size: Look.small;
-                                        font-weight: root.change-ext ? 600 : 400;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
+                                Segment {
+                                    height: 34px * Look.scale;
+                                    texts: [
+                                        Say.t("Keep", "Sin cambios"),
+                                        Say.t("lowercase", "minúsculas"),
+                                        Say.t("UPPERCASE", "MAYÚSCULAS"),
+                                        Say.t("Title Case", "Tipo Título"),
+                                    ];
+                                    current: root.case-mode;
+                                    picked(i) => {
+                                        root.case-mode = i;
+                                        root.options-changed();
                                     }
-                                    TouchArea { clicked => { root.change-ext = !root.change-ext; root.options-changed(); } }
                                 }
-                                Rectangle {
-                                    width: 74px * Look.scale;
-                                    height: 26px * Look.scale;
-                                    border-radius: 6px;
-                                    border-width: 1px;
-                                    border-color: Look.line;
-                                    background: Look.window;
-                                    opacity: root.change-ext ? 1.0 : 0.55;
-                                    TextInput {
-                                        x: 8px;
-                                        width: parent.width - 16px;
-                                        height: 100%;
-                                        text <=> root.ext-text;
+                                Text {
+                                    text: Say.t("Changes letter case of the name without altering the extension", "Cambia las mayúsculas del nombre sin modificar la extensión");
+                                    color: Look.muted;
+                                    font-size: 11px * Look.scale;
+                                }
+                            }
+
+                            if root.active-tab == 4: VerticalLayout {
+                                spacing: 10px;
+                                CheckToggle {
+                                    checked <=> root.change-ext;
+                                    label: Say.t("Change file extension", "Cambiar extensión del archivo");
+                                    toggled(_) => { root.options-changed(); }
+                                }
+                                BatchField {
+                                    label: Say.t("New extension", "Nueva extensión");
+                                    placeholder: Say.t("Example: jpg", "Ejemplo: jpg");
+                                    hint: Say.t("Without the dot; applies to files only, folders stay untouched", "Sin el punto; solo aplica a archivos, las carpetas no cambian");
+                                    text <=> root.ext-text;
+                                    enabled: root.change-ext;
+                                    edited => {
+                                        if (!root.change-ext && root.ext-text != "") {
+                                            root.change-ext = true;
+                                        }
+                                        root.options-changed();
+                                    }
+                                    submitted => { if (root.conflict-count == 0 && root.changed-count > 0) { root.apply(); } }
+                                    cancelled => { root.dismiss(); }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        height: 28px * Look.scale;
+                        if root.active-chips.length == 0: Text {
+                            text: Say.t("Choose an action above to preview changes", "Elige una acción arriba para ver los cambios");
+                            color: Look.muted;
+                            font-size: Look.small;
+                            vertical-alignment: center;
+                        }
+                        for chip[idx] in root.active-chips: HorizontalLayout {
+                            spacing: 6px;
+                            if idx > 0: Text {
+                                text: "·";
+                                color: Look.muted;
+                                font-size: Look.small;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            Rectangle {
+                                height: 26px * Look.scale;
+                                width: chip-row.preferred-width;
+                                border-radius: 13px * Look.scale;
+                                background: chip-touch.has-hover ? Look.nav : Look.selected;
+                                animate background { duration: Look.quick; }
+                                chip-touch := TouchArea {
+                                    clicked => {
+                                        root.active-tab = chip.action;
+                                        root.tab-picked(chip.action);
+                                    }
+                                }
+                                chip-row := HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 4px;
+                                    spacing: 4px;
+                                    alignment: center;
+                                    Text {
+                                        text: chip.label;
                                         color: Look.ink;
-                                        font-size: Look.small;
+                                        font-size: 11px * Look.scale;
+                                        font-weight: 600;
                                         vertical-alignment: center;
-                                        single-line: true;
-                                        enabled: root.change-ext;
-                                        edited => { root.options-changed(); }
+                                    }
+                                    Rectangle {
+                                        width: 18px * Look.scale;
+                                        height: 18px * Look.scale;
+                                        border-radius: 9px * Look.scale;
+                                        background: x-touch.has-hover ? Look.window : transparent;
+                                        accessible-role: button;
+                                        accessible-label: Say.t("Clear", "Quitar") + " " + chip.label;
+                                        accessible-action-default => { root.clear-action(chip.action); }
+                                        Glyph {
+                                            side: 10px;
+                                            stroke: Look.muted;
+                                            commands: Shape.close;
+                                        }
+                                        x-touch := TouchArea {
+                                            clicked => { root.clear-action(chip.action); keys.focus(); }
+                                        }
+                                        Reach {
+                                            radius: 9px * Look.scale;
+                                            chosen => { root.clear-action(chip.action); keys.focus(); }
+                                        }
                                     }
                                 }
                             }
@@ -3913,13 +4014,13 @@ export component BatchRenameWindow inherits Window {
                         clip: true;
                         VerticalLayout {
                             HorizontalLayout {
-                                height: 28px * Look.scale;
-                                padding-left: 12px;
-                                padding-right: 12px;
-                                spacing: 10px;
-                                Text { text: Say.t("Current name", "Nombre actual"); color: Look.muted; font-size: Look.small; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                                Text { text: Say.t("New name", "Nuevo nombre"); color: Look.muted; font-size: Look.small; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                                Text { width: 110px * Look.scale; text: Say.t("Status", "Estado"); color: Look.muted; font-size: Look.small; font-weight: 600; vertical-alignment: center; horizontal-alignment: right; }
+                                height: 30px * Look.scale;
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                spacing: 12px;
+                                Text { preferred-width: 0px; horizontal-stretch: 1; text: Say.t("Current name", "Nombre actual"); color: Look.muted; font-size: Look.small; font-weight: 600; vertical-alignment: center; }
+                                Text { preferred-width: 0px; horizontal-stretch: 1; text: Say.t("New name", "Nuevo nombre"); color: Look.muted; font-size: Look.small; font-weight: 600; vertical-alignment: center; }
+                                Text { width: 140px * Look.scale; text: Say.t("Status", "Estado"); color: Look.muted; font-size: Look.small; font-weight: 600; vertical-alignment: center; horizontal-alignment: right; }
                             }
                             Rectangle { height: 1px; background: Look.line; }
                             ScrollView {
@@ -3938,29 +4039,80 @@ export component BatchRenameWindow inherits Window {
                                         HorizontalLayout {
                                             padding-left: 8px;
                                             padding-right: 8px;
-                                            spacing: 10px;
+                                            spacing: 12px;
                                             Text {
+                                                preferred-width: 0px;
+                                                horizontal-stretch: 1;
                                                 text: row.current;
-                                                color: Look.muted;
+                                                color: row.conflict != "" ? Look.danger : Look.muted;
+                                                opacity: row.changed || row.conflict != "" ? 1.0 : 0.6;
                                                 font-size: Look.small;
                                                 vertical-alignment: center;
                                                 overflow: elide;
+                                            }
+                                            Rectangle {
+                                                preferred-width: 0px;
                                                 horizontal-stretch: 1;
+                                                clip: true;
+                                                if row.conflict != "": Text {
+                                                    width: 100%;
+                                                    height: 100%;
+                                                    text: row.proposed;
+                                                    color: Look.danger;
+                                                    font-size: Look.small;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                                if row.conflict == "" && !row.changed: Text {
+                                                    width: 100%;
+                                                    height: 100%;
+                                                    text: row.proposed;
+                                                    color: Look.muted;
+                                                    opacity: 0.6;
+                                                    font-size: Look.small;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                                if row.conflict == "" && row.changed && row.diff-changed == "": Text {
+                                                    width: 100%;
+                                                    height: 100%;
+                                                    text: row.proposed;
+                                                    color: Look.accent;
+                                                    font-size: Look.small;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                                if row.conflict == "" && row.changed && row.diff-changed != "": HorizontalLayout {
+                                                    alignment: start;
+                                                    spacing: 0px;
+                                                    if row.diff-before != "": Text {
+                                                        text: row.diff-before;
+                                                        color: Look.ink;
+                                                        font-size: Look.small;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    Text {
+                                                        text: row.diff-changed;
+                                                        color: Look.accent;
+                                                        font-size: Look.small;
+                                                        font-weight: 700;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    if row.diff-after != "": Text {
+                                                        text: row.diff-after;
+                                                        color: Look.ink;
+                                                        font-size: Look.small;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
                                             }
                                             Text {
-                                                text: row.proposed;
-                                                color: row.conflict != "" ? Look.danger : (row.changed ? Look.ink : Look.muted);
-                                                font-size: Look.small;
-                                                font-weight: row.changed ? 600 : 400;
-                                                vertical-alignment: center;
-                                                overflow: elide;
-                                                horizontal-stretch: 1;
-                                            }
-                                            Text {
-                                                width: 110px * Look.scale;
+                                                width: 140px * Look.scale;
                                                 text: row.conflict;
                                                 color: Look.danger;
-                                                font-size: 10px * Look.scale;
+                                                font-size: 11px * Look.scale;
                                                 font-weight: 600;
                                                 vertical-alignment: center;
                                                 horizontal-alignment: right;
@@ -3979,6 +4131,7 @@ export component BatchRenameWindow inherits Window {
                             text: root.summary-text;
                             color: root.conflict-count > 0 ? Look.danger : Look.muted;
                             font-size: Look.small;
+                            font-weight: root.conflict-count > 0 ? 600 : 400;
                             vertical-alignment: center;
                             horizontal-stretch: 1;
                             overflow: elide;
