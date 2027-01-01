@@ -28,6 +28,9 @@ export struct GameCard {
 }
 export struct SaveEntry { path: string, confidence: string, method: string, probable: bool }
 export struct BackupItem { path: string, kind: string, date: string, size: string, files: string }
+export struct CodeSpan { text: string, tone: int }
+export struct CodeLine { number: string, spans: [CodeSpan] }
+export struct PreviewRow { name: string, detail: string, is-dir: bool }
 export struct Item { name: string, icon: image, modified: string, kind: string, size: string, marked: bool, faded: bool, gone: bool, hidden: bool, shortcut: bool }
 export struct DriveInfo { name: string, icon: image, format: string, free: string, used: float, system: bool }
 export { Block }
@@ -246,6 +249,7 @@ export component AppWindow inherits Window {
     callback set-game-launcher(int);
     callback game-action(string, string);
     callback mod-backup-selected;
+    callback quick-look;
 
     property <length> cell-width: view == 0 ? 196px : view == 1 ? 148px : view == 2 ? 112px * Look.scale : 236px * Look.scale;
     property <length> cell-height: view < 3 ? icon-side + 24px + 34px * Look.scale : view == 3 ? 32px * Look.scale : Look.row;
@@ -674,6 +678,7 @@ export component AppWindow inherits Window {
             if (event.text == Key.Home && root.count > 0) { root.move-to(0, event.modifiers.shift); return accept; }
             if (event.text == Key.End && root.count > 0) { root.move-to(root.count - 1, event.modifiers.shift); return accept; }
             if (event.text == Key.Return && root.selected >= 0) { root.open(root.selected); return accept; }
+            if (event.text == " " && root.selected >= 0 && !root.at-home && !root.show-games && !root.show-space) { root.quick-look(); return accept; }
             if (event.text == Key.Escape) {
                 if (root.filter != "") { root.filter = ""; root.filtered(""); } else { root.choose(-1); }
                 return accept;
@@ -3668,6 +3673,308 @@ export component GameSavesWindow inherits Window {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+export component QuickLookWindow inherits Window {
+    in property <string> item-name;
+    in property <string> counter-text;
+    in property <string> footer-info;
+    in property <int> preview-mode;
+    in property <image> preview-image;
+    in property <float> image-width;
+    in property <float> image-height;
+    in-out property <float> zoom: 1.0;
+    in property <[CodeLine]> code-lines;
+    in property <string> summary-text;
+    in property <string> folder-size-text;
+    in property <[PreviewRow]> list-rows;
+    in property <image> fallback-icon;
+    in property <bool> has-fallback-icon;
+    in property <string> fallback-kind;
+    in property <string> fallback-size;
+    in property <string> fallback-modified;
+    in property <bool> can-prev;
+    in property <bool> can-next;
+    callback navigate(int);
+    callback open-current;
+    callback dismiss;
+
+    title: root.item-name;
+    no-frame: true;
+    default-font-family: "Figtree";
+    default-font-size: Look.body;
+    background: Look.window;
+    width: 780px * Look.scale;
+    height: 580px * Look.scale;
+
+    FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if (event.text == Key.Escape || event.text == " ") { root.dismiss(); return accept; }
+            if (event.text == Key.Return) { root.open-current(); return accept; }
+            if (event.text == Key.LeftArrow || event.text == Key.UpArrow) { root.navigate(-1); return accept; }
+            if (event.text == Key.RightArrow || event.text == Key.DownArrow) { root.navigate(1); return accept; }
+            return reject;
+        }
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Look.window;
+            border-width: 1px;
+            border-color: Look.line;
+            VerticalLayout {
+                Rectangle {
+                    height: 36px;
+                    WindowMoveArea {
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 52px;
+                            spacing: 8px;
+                            alignment: start;
+                            Text {
+                                text: root.item-name;
+                                color: Look.ink;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                            if root.counter-text != "": Text {
+                                text: root.counter-text;
+                                color: Look.muted;
+                                font-size: Look.small;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    Caption { x: parent.width - 46px; y: 0px; height: 34px; shape: Shape.close; danger: true; label: Say.t("Close", "Cerrar"); clicked => { root.dismiss(); } }
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        padding-bottom: 10px;
+                        Rectangle {
+                            vertical-stretch: 1;
+                            border-radius: 12px;
+                            border-width: 1px;
+                            border-color: Look.line;
+                            background: Look.pane;
+                            clip: true;
+
+                            if root.preview-mode == 0: VerticalLayout {
+                                alignment: center;
+                                Text {
+                                    text: Say.t("Loading preview...", "Cargando vista previa...");
+                                    color: Look.muted;
+                                    horizontal-alignment: center;
+                                }
+                            }
+
+                            if root.preview-mode == 1: img-stage := Rectangle {
+                                width: 100%;
+                                height: 100%;
+                                property <float> fit-scale: min(
+                                    (self.width / 1px - 24) / max(1, root.image-width),
+                                    (self.height / 1px - 24) / max(1, root.image-height)
+                                );
+                                property <float> shown-scale: min(1.0, self.fit-scale) * root.zoom;
+                                property <length> img-w: max(16px, root.image-width * self.shown-scale * 1px);
+                                property <length> img-h: max(16px, root.image-height * self.shown-scale * 1px);
+                                img-scroll := ScrollView {
+                                    width: 100%;
+                                    height: 100%;
+                                    content-width: max(self.width, img-stage.img-w + 24px);
+                                    content-height: max(self.height, img-stage.img-h + 24px);
+                                    Image {
+                                        x: max(12px, (img-scroll.content-width - img-stage.img-w) / 2);
+                                        y: max(12px, (img-scroll.content-height - img-stage.img-h) / 2);
+                                        width: img-stage.img-w;
+                                        height: img-stage.img-h;
+                                        source: root.preview-image;
+                                        image-fit: contain;
+                                    }
+                                }
+                                TouchArea {
+                                    width: 100%;
+                                    height: 100%;
+                                    scroll-event(ev) => {
+                                        if (ev.delta-y > 0px) {
+                                            root.zoom = min(4.0, root.zoom * 1.15);
+                                            return accept;
+                                        }
+                                        if (ev.delta-y < 0px) {
+                                            root.zoom = max(0.25, root.zoom / 1.15);
+                                            return accept;
+                                        }
+                                        return reject;
+                                    }
+                                }
+                            }
+
+                            if root.preview-mode == 2: ScrollView {
+                                width: 100%;
+                                height: 100%;
+                                content-width: max(self.width, code-box.preferred-width);
+                                content-height: code-box.preferred-height;
+                                code-box := VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 1px;
+                                    alignment: start;
+                                    for line in root.code-lines: HorizontalLayout {
+                                        spacing: 10px;
+                                        alignment: start;
+                                        Text {
+                                            width: 40px * Look.scale;
+                                            text: line.number;
+                                            color: Look.muted;
+                                            font-family: "Consolas";
+                                            font-size: 12px * Look.scale;
+                                            horizontal-alignment: right;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 0px;
+                                            alignment: start;
+                                            for sp in line.spans: Text {
+                                                text: sp.text;
+                                                font-family: "Consolas";
+                                                font-size: 12px * Look.scale;
+                                                color: sp.tone == 1 ? Look.accent
+                                                    : sp.tone == 2 ? Look.muted
+                                                    : sp.tone == 3 ? (Look.dark ? #8fd9a8 : #1d7a42)
+                                                    : sp.tone == 4 ? (Look.dark ? #e3b378 : #a05a10)
+                                                    : Look.ink;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.preview-mode == 3 || root.preview-mode == 4: VerticalLayout {
+                                width: 100%;
+                                height: 100%;
+                                padding: 14px;
+                                spacing: 10px;
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text {
+                                        text: root.summary-text;
+                                        color: Look.ink;
+                                        font-weight: 600;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    if root.folder-size-text != "": Text {
+                                        text: root.folder-size-text;
+                                        color: Look.muted;
+                                        font-size: Look.small;
+                                    }
+                                }
+                                Rectangle { height: 1px; background: Look.line; }
+                                ScrollView {
+                                    vertical-stretch: 1;
+                                    content-width: self.width;
+                                    content-height: list-box.preferred-height;
+                                    list-box := VerticalLayout {
+                                        width: 100%;
+                                        spacing: 2px;
+                                        alignment: start;
+                                        for row in root.list-rows: Rectangle {
+                                            height: 28px * Look.scale;
+                                            border-radius: 6px;
+                                            HorizontalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 8px;
+                                                spacing: 8px;
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    Glyph {
+                                                        side: 14px;
+                                                        stroke: row.is-dir ? Look.accent : Look.muted;
+                                                        commands: row.is-dir ? Shape.folder : Shape.open;
+                                                    }
+                                                }
+                                                Text {
+                                                    text: row.name;
+                                                    color: Look.ink;
+                                                    font-size: Look.small;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                    horizontal-stretch: 1;
+                                                }
+                                                Text {
+                                                    text: row.detail;
+                                                    color: Look.muted;
+                                                    font-size: Look.small;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.preview-mode == 6: VerticalLayout {
+                                alignment: center;
+                                spacing: 10px;
+                                padding: 24px;
+                                HorizontalLayout {
+                                    alignment: center;
+                                    if root.has-fallback-icon: Image {
+                                        width: 96px;
+                                        height: 96px;
+                                        source: root.fallback-icon;
+                                        image-fit: contain;
+                                    }
+                                }
+                                Text {
+                                    text: root.item-name;
+                                    color: Look.ink;
+                                    font-size: Look.title;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: root.fallback-kind;
+                                    color: Look.muted;
+                                    horizontal-alignment: center;
+                                }
+                                HorizontalLayout {
+                                    alignment: center;
+                                    spacing: 16px;
+                                    if root.fallback-size != "": Text { text: root.fallback-size; color: Look.ink; font-size: Look.small; }
+                                    if root.fallback-modified != "": Text { text: root.fallback-modified; color: Look.muted; font-size: Look.small; }
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    padding-bottom: 12px;
+                    spacing: 8px;
+                    Plain { text: "←"; enabled: root.can-prev; clicked => { root.navigate(-1); } }
+                    Plain { text: "→"; enabled: root.can-next; clicked => { root.navigate(1); } }
+                    if root.preview-mode == 1: Plain { text: "-"; clicked => { root.zoom = max(0.25, root.zoom / 1.25); } }
+                    if root.preview-mode == 1: Plain { text: Say.t("Fit", "Ajustar"); clicked => { root.zoom = 1.0; } }
+                    if root.preview-mode == 1: Plain { text: "+"; clicked => { root.zoom = min(4.0, root.zoom * 1.25); } }
+                    Text {
+                        text: root.footer-info;
+                        color: Look.muted;
+                        font-size: Look.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    Plain { text: Say.t("Open", "Abrir"); strong: true; clicked => { root.open-current(); } }
                 }
             }
         }

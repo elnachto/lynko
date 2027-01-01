@@ -11,12 +11,13 @@ use crate::guard;
 use crate::layout::{self, Group};
 use crate::names::{Name, Names};
 use crate::pictures::{self, Key, Pictures};
+use crate::quicklook::{self, PreviewContent};
 use crate::saves::{self, BackupKind, BackupOutcome, GameSaveStore, SaveConfidence, SaveFolder};
 use crate::settings::{self, Settings, WindowPos};
 use crate::system::{self, Drive, Picture, TaskbarState};
 use crate::theme::{self, Themes, Tone};
 use crate::work::{self, Change, Job, Outcome};
-use crate::{AppEntry, AppWindow, BackupItem, CompressOptionsWindow, CompressProgressWindow, DriveInfo, ExtractConflictWindow, ExtractPasswordWindow, ExtractRatioWindow, Fact, GameCard, GameSavesWindow, Item, Line, Look, Nav, Place, SaveEntry, Say, Shape, ShellEntry, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
+use crate::{AppEntry, AppWindow, BackupItem, CodeLine, CodeSpan, CompressOptionsWindow, CompressProgressWindow, DriveInfo, ExtractConflictWindow, ExtractPasswordWindow, ExtractRatioWindow, Fact, GameCard, GameSavesWindow, Item, Line, Look, Nav, Place, PreviewRow, QuickLookWindow, SaveEntry, Say, Shape, ShellEntry, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
 use slint::platform::{Key as Pressed, WindowEvent};
 use slint::{Color, ComponentHandle, Image, Model, ModelNotify, ModelRc, ModelTracker, VecModel};
 use std::cell::{Cell, RefCell};
@@ -310,6 +311,16 @@ struct GameSavesState {
     restore_path: Option<String>,
 }
 
+struct QuickLookState {
+    window: QuickLookWindow,
+    row: usize,
+    entry: Entry,
+    turn: u64,
+    folder_size_stop: Arc<AtomicBool>,
+    host: Option<system::PreviewHost>,
+    host_timeout: slint::Timer,
+}
+
 struct CachedMenuIcon {
     image: Image,
     outlined: bool,
@@ -346,6 +357,7 @@ struct Explorer {
     game_saves: RefCell<BTreeMap<String, Vec<SaveFolder>>>,
     game_saves_turn: Cell<u64>,
     game_saves_win: RefCell<Option<GameSavesState>>,
+    quick_look_win: RefCell<Option<QuickLookState>>,
     space_opened: Cell<bool>,
     size_stop: RefCell<Arc<AtomicBool>>,
     measuring: Cell<bool>,
@@ -4810,6 +4822,364 @@ impl Explorer {
         }
     }
 
+    fn quick_look(&self) {
+        if self.quick_look_win.borrow().is_some() {
+            self.close_quick_look();
+            return;
+        }
+        let Some(main) = self.window.upgrade() else { return };
+        let sel = main.get_selected();
+        if sel < 0 {
+            return;
+        }
+        let row = sel as usize;
+        let Some(entry) = self.items.entry(row) else { return };
+        if entry.state != State::Here {
+            return;
+        }
+        let Ok(ql) = QuickLookWindow::new() else { return };
+        sync_child_look(&main, &ql.global::<Look>(), &ql.global::<Say>());
+        ql.on_navigate(|delta| {
+            current(|explorer| explorer.quick_look_navigate(delta));
+        });
+        ql.on_open_current(|| {
+            current(|explorer| explorer.quick_look_open());
+        });
+        ql.on_dismiss(|| {
+            current(|explorer| explorer.close_quick_look());
+        });
+        ql.window().on_close_requested(|| {
+            current(|explorer| explorer.close_quick_look());
+            slint::CloseRequestResponse::HideWindow
+        });
+        if ql.show().is_err() {
+            return;
+        }
+        let child_hwnd = window_hwnd(ql.window());
+        system::set_window_owner(child_hwnd, self.owner());
+        self.place_child_window(child_hwnd, "quick_look_center", 0);
+        {
+            use slint::winit_030::winit::event::WindowEvent as WinitEvent;
+            use slint::winit_030::{EventResult, WinitWindowAccessor};
+            ql.window().on_winit_window_event(|_, event| {
+                if matches!(event, WinitEvent::Resized(_) | WinitEvent::ScaleFactorChanged { .. }) {
+                    current(|explorer| {
+                        if let Some(state) = explorer.quick_look_win.borrow().as_ref() {
+                            if let Some(host) = state.host.as_ref() {
+                                host.resize(explorer.quick_look_preview_rect(&state.window));
+                            }
+                        }
+                    });
+                }
+                EventResult::Propagate
+            });
+        }
+        system::bring_to_front(child_hwnd);
+        *self.quick_look_win.borrow_mut() = Some(QuickLookState {
+            window: ql,
+            row,
+            entry,
+            turn: 0,
+            folder_size_stop: Arc::new(AtomicBool::new(false)),
+            host: None,
+            host_timeout: slint::Timer::default(),
+        });
+        self.load_quick_look_row(row);
+    }
+
+    fn quick_look_navigate(&self, delta: i32) {
+        let total = self.items.order.borrow().len();
+        if total == 0 {
+            return;
+        }
+        let cur = self
+            .quick_look_win
+            .borrow()
+            .as_ref()
+            .map_or(0, |s| s.row);
+        let next = (cur as isize + delta as isize).clamp(0, (total - 1) as isize) as usize;
+        if next == cur {
+            return;
+        }
+        self.choose(next as i32);
+        self.load_quick_look_row(next);
+    }
+
+    fn quick_look_open(&self) {
+        let row = self.quick_look_win.borrow().as_ref().map(|s| s.row);
+        self.close_quick_look();
+        if let Some(r) = row {
+            self.open(r as i32);
+        }
+    }
+
+    fn close_quick_look(&self) {
+        if let Some(mut state) = self.quick_look_win.borrow_mut().take() {
+            state.folder_size_stop.store(true, Ordering::Relaxed);
+            state.host_timeout.stop();
+            if let Some(host) = state.host.take() {
+                host.stop();
+            }
+            let _ = state.window.hide();
+        }
+        let owner = self.owner();
+        if owner != 0 {
+            system::bring_to_front(owner);
+        }
+    }
+
+    fn quick_look_preview_rect(&self, win: &QuickLookWindow) -> (i32, i32, i32, i32) {
+        let dpr = win.window().scale_factor().max(1.0);
+        let look_scale = win.global::<Look>().get_scale().max(0.5);
+        let phys = win.window().size();
+        let pad_x = (15.0 * dpr).round() as i32;
+        let top = (37.0 * dpr).round() as i32;
+        let bottom = (58.0 * look_scale * dpr).round() as i32;
+        let w = (phys.width as i32 - pad_x * 2).max(16);
+        let h = (phys.height as i32 - top - bottom).max(16);
+        (pad_x, top, w, h)
+    }
+
+    fn load_quick_look_row(&self, row: usize) {
+        let Some(entry) = self.items.entry(row) else {
+            self.close_quick_look();
+            return;
+        };
+        let total = self.items.order.borrow().len();
+        let (turn, max_img_px, fallback_px, spanish) = {
+            let mut slot = self.quick_look_win.borrow_mut();
+            let Some(state) = slot.as_mut() else { return };
+            state.folder_size_stop.store(true, Ordering::Relaxed);
+            state.host_timeout.stop();
+            if let Some(host) = state.host.take() {
+                host.stop();
+            }
+            state.row = row;
+            state.entry = entry.clone();
+            state.turn = state.turn.wrapping_add(1).max(1);
+            let win = &state.window;
+            win.set_item_name(entry.name.as_str().into());
+            win.set_counter_text(format!("{} / {total}", row + 1).into());
+            win.set_footer_info(Default::default());
+            win.set_can_prev(row > 0);
+            win.set_can_next(row + 1 < total);
+            win.set_zoom(1.0);
+            win.set_preview_mode(0);
+            win.set_code_lines(model(Vec::new()));
+            win.set_list_rows(model(Vec::new()));
+            win.set_summary_text(Default::default());
+            win.set_folder_size_text(Default::default());
+            let dpr = win.window().scale_factor().max(1.0);
+            let max_img = (1400.0 * dpr).round().clamp(800.0, 2048.0) as u32;
+            let fallback_px = (96.0 * dpr).round().clamp(64.0, 256.0) as u32;
+            (state.turn, max_img, fallback_px, self.spanish)
+        };
+        let path = entry.path.clone();
+        let is_dir = entry.folder;
+        let size = entry.size;
+        let modified = entry.modified;
+        let kind_label = String::new();
+        std::thread::spawn(move || {
+            system::prepare_thread();
+            let content = quicklook::load_preview(
+                &path,
+                is_dir,
+                size,
+                modified,
+                &kind_label,
+                max_img_px,
+                fallback_px,
+                spanish,
+            );
+            system::finish_thread();
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| explorer.quick_look_content_ready(turn, content));
+            });
+        });
+    }
+
+    fn quick_look_content_ready(&self, turn: u64, content: PreviewContent) {
+        let mut launch_folder_size: Option<(String, Arc<AtomicBool>)> = None;
+        let mut launch_shell_handler: Option<(isize, (i32, i32, i32, i32), String)> = None;
+        {
+            let mut slot = self.quick_look_win.borrow_mut();
+            let Some(state) = slot.as_mut() else { return };
+            if state.turn != turn {
+                return;
+            }
+            let win = &state.window;
+            match content {
+                PreviewContent::Image { picture, info } => {
+                    win.set_image_width(picture.width as f32);
+                    win.set_image_height(picture.height as f32);
+                    win.set_preview_image(to_image(picture));
+                    win.set_footer_info(info.into());
+                    win.set_preview_mode(1);
+                }
+                PreviewContent::Text { lines, note } => {
+                    let rows: Vec<CodeLine> = lines
+                        .into_iter()
+                        .map(|l| CodeLine {
+                            number: l.number.into(),
+                            spans: model(
+                                l.spans
+                                    .into_iter()
+                                    .map(|s| CodeSpan {
+                                        text: s.text.into(),
+                                        tone: s.tone,
+                                    })
+                                    .collect(),
+                            ),
+                        })
+                        .collect();
+                    win.set_code_lines(model(rows));
+                    win.set_footer_info(note.into());
+                    win.set_preview_mode(2);
+                }
+                PreviewContent::Folder { count_text, items } => {
+                    let rows: Vec<PreviewRow> = items
+                        .into_iter()
+                        .map(|it| PreviewRow {
+                            name: it.name.into(),
+                            detail: it.detail.into(),
+                            is_dir: it.is_dir,
+                        })
+                        .collect();
+                    win.set_summary_text(count_text.into());
+                    win.set_folder_size_text(self.say("Calculating...", "Calculando...").into());
+                    win.set_list_rows(model(rows));
+                    win.set_preview_mode(3);
+                    let stop = Arc::new(AtomicBool::new(false));
+                    state.folder_size_stop = Arc::clone(&stop);
+                    launch_folder_size = Some((state.entry.path.clone(), stop));
+                }
+                PreviewContent::Archive { summary, items } => {
+                    let rows: Vec<PreviewRow> = items
+                        .into_iter()
+                        .map(|it| PreviewRow {
+                            name: it.name.into(),
+                            detail: it.detail.into(),
+                            is_dir: it.is_dir,
+                        })
+                        .collect();
+                    win.set_summary_text(summary.into());
+                    win.set_list_rows(model(rows));
+                    win.set_preview_mode(4);
+                }
+                PreviewContent::ShellHandler => {
+                    let hwnd = window_hwnd(win.window());
+                    let rect = self.quick_look_preview_rect(win);
+                    launch_shell_handler = Some((hwnd, rect, state.entry.path.clone()));
+                }
+                PreviewContent::Fallback {
+                    icon,
+                    kind,
+                    size,
+                    modified,
+                } => {
+                    if let Some(pic) = icon {
+                        win.set_fallback_icon(to_image(pic));
+                        win.set_has_fallback_icon(true);
+                    } else {
+                        win.set_fallback_icon(Image::default());
+                        win.set_has_fallback_icon(false);
+                    }
+                    win.set_fallback_kind(kind.into());
+                    win.set_fallback_size(size.into());
+                    win.set_fallback_modified(modified.into());
+                    win.set_preview_mode(6);
+                }
+            }
+        }
+        if let Some((path, stop)) = launch_folder_size {
+            std::thread::spawn(move || {
+                if let Some(bytes) = games::measure_folder_size(std::path::Path::new(&path), &stop) {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        current(|explorer| {
+                            if let Some(state) = explorer.quick_look_win.borrow().as_ref() {
+                                if state.turn == turn {
+                                    state
+                                        .window
+                                        .set_folder_size_text(folder::size(bytes, explorer.spanish).into());
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+        }
+        if let Some((hwnd, rect, path)) = launch_shell_handler {
+            let started = system::PreviewHost::start(hwnd, rect, &path, move |ok| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    current(|explorer| explorer.quick_look_shell_ready(turn, ok));
+                });
+            });
+            if let Some(host) = started {
+                if let Some(state) = self.quick_look_win.borrow_mut().as_mut() {
+                    if state.turn == turn {
+                        state.host = Some(host);
+                        state.host_timeout.start(
+                            slint::TimerMode::SingleShot,
+                            Duration::from_millis(2500),
+                            move || {
+                                current(|explorer| explorer.quick_look_shell_ready(turn, false));
+                            },
+                        );
+                    } else {
+                        host.stop();
+                    }
+                } else {
+                    host.stop();
+                }
+            } else {
+                self.quick_look_shell_ready(turn, false);
+            }
+        }
+    }
+
+    fn quick_look_shell_ready(&self, turn: u64, ok: bool) {
+        let fallback_req = {
+            let mut slot = self.quick_look_win.borrow_mut();
+            let Some(state) = slot.as_mut() else { return };
+            if state.turn != turn {
+                return;
+            }
+            state.host_timeout.stop();
+            if ok {
+                state.window.set_preview_mode(5);
+                return;
+            }
+            if let Some(host) = state.host.take() {
+                host.stop();
+            }
+            let dpr = state.window.window().scale_factor().max(1.0);
+            let icon_px = (96.0 * dpr).round().clamp(64.0, 256.0) as u32;
+            (
+                state.entry.path.clone(),
+                state.entry.size,
+                state.entry.modified,
+                String::new(),
+                icon_px,
+                self.spanish,
+            )
+        };
+        std::thread::spawn(move || {
+            system::prepare_thread();
+            let fb = quicklook::load_fallback(
+                &fallback_req.0,
+                fallback_req.1,
+                fallback_req.2,
+                &fallback_req.3,
+                fallback_req.4,
+                fallback_req.5,
+            );
+            system::finish_thread();
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| explorer.quick_look_content_ready(turn, fb));
+            });
+        });
+    }
+
     fn spawn_backup_progress(
         &self,
         dest: String,
@@ -6050,6 +6420,9 @@ impl Explorer {
         if let Some(state) = self.game_saves_win.borrow().as_ref() {
             sync_child_look(&window, &state.window.global::<Look>(), &state.window.global::<Say>());
         }
+        if let Some(state) = self.quick_look_win.borrow().as_ref() {
+            sync_child_look(&window, &state.window.global::<Look>(), &state.window.global::<Say>());
+        }
     }
 
     fn save(&self) {
@@ -6805,6 +7178,9 @@ impl Explorer {
         if let Some(state) = self.game_saves_win.borrow().as_ref() {
             sync_child_look(&window, &state.window.global::<Look>(), &state.window.global::<Say>());
         }
+        if let Some(state) = self.quick_look_win.borrow().as_ref() {
+            sync_child_look(&window, &state.window.global::<Look>(), &state.window.global::<Say>());
+        }
     }
 
     fn awake(&self) {
@@ -7535,6 +7911,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         game_saves: RefCell::default(),
         game_saves_turn: Cell::new(0),
         game_saves_win: RefCell::default(),
+        quick_look_win: RefCell::default(),
         space_opened: Cell::new(false),
         size_stop: RefCell::new(Arc::new(AtomicBool::new(false))),
         measuring: Cell::new(false),
@@ -7638,6 +8015,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     watch(&window);
     let result = slint::run_event_loop();
     explorer.stop_games_work();
+    explorer.close_quick_look();
     explorer.close_game_saves();
     explorer.close_extract_dialog();
     explorer.close_all_compress_jobs();
@@ -7901,6 +8279,7 @@ fn connect(window: &AppWindow) {
     window.on_set_game_launcher(|idx| with(|e| e.set_game_launcher(idx)));
     window.on_game_action(|id, action| with(|e| e.game_action(&id, &action)));
     window.on_mod_backup_selected(|| with(|e| e.mod_backup_selected()));
+    window.on_quick_look(|| with(|e| e.quick_look()));
     window.on_set_view(|i| {
         with(|e| {
             if e.mode() != 0 {

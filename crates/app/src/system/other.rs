@@ -143,6 +143,31 @@ pub fn picture(_path: &str, _size: u32, _thumbnail: bool) -> Option<Picture> {
     None
 }
 
+pub fn preview_image(_path: &str, _max_dim: u32) -> Option<Picture> {
+    None
+}
+
+pub fn preview_handler_clsid(_path: &str) -> Option<String> {
+    None
+}
+
+pub struct PreviewHost;
+
+impl PreviewHost {
+    pub fn start(
+        _parent_hwnd: isize,
+        _rect: (i32, i32, i32, i32),
+        _path: &str,
+        _on_result: impl FnOnce(bool) + Send + 'static,
+    ) -> Option<Self> {
+        None
+    }
+
+    pub fn resize(&self, _rect: (i32, i32, i32, i32)) {}
+
+    pub fn stop(self) {}
+}
+
 pub fn kind(_extension: &str) -> Option<String> {
     None
 }

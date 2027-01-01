@@ -119,6 +119,225 @@ pub fn detect_archive(path: &Path) -> Option<ArchiveFormat> {
     None
 }
 
+#[derive(Clone, Debug)]
+pub struct ArchivePreviewEntry {
+    pub name: String,
+    pub size: u64,
+    pub is_dir: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ArchivePreview {
+    pub entries: Vec<ArchivePreviewEntry>,
+    pub total_entries: usize,
+    pub total_bytes: u64,
+    pub truncated: bool,
+}
+
+pub fn list_archive_entries(path: &Path, limit: usize) -> Option<ArchivePreview> {
+    let format = detect_archive(path)?;
+    match format {
+        ArchiveFormat::Zip => list_zip_preview(path, limit),
+        ArchiveFormat::SevenZ => list_7z_preview(path, limit),
+        ArchiveFormat::Tar => list_tar_preview(path, false, limit),
+        ArchiveFormat::TarGz => list_tar_preview(path, true, limit),
+    }
+}
+
+fn list_zip_preview(path: &Path, limit: usize) -> Option<ArchivePreview> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let (cd_offset, cd_size, _) = locate_zip_cd(&mut file, file_len).ok()?;
+    if cd_size > 64 * 1024 * 1024 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(cd_offset)).ok()?;
+    let mut cd = vec![0u8; cd_size as usize];
+    file.read_exact(&mut cd).ok()?;
+    let mut pos = 0usize;
+    let mut entries = Vec::new();
+    let mut total_entries = 0usize;
+    let mut total_bytes = 0u64;
+    let mut truncated = false;
+    while pos + 46 <= cd.len() {
+        if &cd[pos..pos + 4] != b"PK\x01\x02" {
+            break;
+        }
+        let version_made = read_u16_le(&cd, pos + 4).unwrap_or(0);
+        let flags = read_u16_le(&cd, pos + 8).unwrap_or(0);
+        let mut compressed = u64::from(read_u32_le(&cd, pos + 20).unwrap_or(0));
+        let mut uncompressed = u64::from(read_u32_le(&cd, pos + 24).unwrap_or(0));
+        let name_len = read_u16_le(&cd, pos + 28).unwrap_or(0) as usize;
+        let extra_len = read_u16_le(&cd, pos + 30).unwrap_or(0) as usize;
+        let comment_len = read_u16_le(&cd, pos + 32).unwrap_or(0) as usize;
+        let external_attr = read_u32_le(&cd, pos + 38).unwrap_or(0);
+        let mut local_offset = u64::from(read_u32_le(&cd, pos + 42).unwrap_or(0));
+        let header_end = pos + 46 + name_len + extra_len + comment_len;
+        if header_end > cd.len() {
+            break;
+        }
+        let name_bytes = &cd[pos + 46..pos + 46 + name_len];
+        let extra_bytes = &cd[pos + 46 + name_len..pos + 46 + name_len + extra_len];
+        pos = header_end;
+        let raw_name = if (flags & (1 << 11)) != 0 {
+            String::from_utf8_lossy(name_bytes).into_owned()
+        } else {
+            system::decode_oem_bytes(name_bytes)
+        };
+        let mut extra_mtime = None;
+        parse_zip_extra(extra_bytes, &mut uncompressed, &mut compressed, &mut local_offset, &mut extra_mtime);
+        let unix_mode = if (version_made >> 8) == 3 {
+            (external_attr >> 16) & 0o170000
+        } else {
+            0
+        };
+        let is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\') || unix_mode == 0o040000;
+        total_entries += 1;
+        if !is_dir {
+            total_bytes = total_bytes.saturating_add(uncompressed);
+        }
+        if entries.len() < limit {
+            entries.push(ArchivePreviewEntry {
+                name: raw_name.trim_end_matches(['/', '\\']).to_string(),
+                size: uncompressed,
+                is_dir,
+            });
+        } else {
+            truncated = true;
+        }
+    }
+    Some(ArchivePreview {
+        entries,
+        total_entries,
+        total_bytes,
+        truncated,
+    })
+}
+
+fn list_7z_preview(path: &Path, limit: usize) -> Option<ArchivePreview> {
+    let file = File::open(path).ok()?;
+    let reader = ArchiveReader::new_with_memory_limit(file, Password::empty(), SEVENZ_MEM_LIMIT_KB).ok()?;
+    let files = &reader.archive().files;
+    let mut entries = Vec::with_capacity(files.len().min(limit));
+    let mut total_bytes = 0u64;
+    for entry in files {
+        if !entry.is_directory() {
+            total_bytes = total_bytes.saturating_add(entry.size);
+        }
+        if entries.len() < limit {
+            entries.push(ArchivePreviewEntry {
+                name: entry.name.trim_end_matches(['/', '\\']).to_string(),
+                size: entry.size,
+                is_dir: entry.is_directory(),
+            });
+        }
+    }
+    Some(ArchivePreview {
+        truncated: files.len() > limit,
+        total_entries: files.len(),
+        total_bytes,
+        entries,
+    })
+}
+
+fn list_tar_preview(path: &Path, gzip: bool, limit: usize) -> Option<ArchivePreview> {
+    let file = File::open(path).ok()?;
+    let mut reader: Box<dyn Read> = if gzip {
+        Box::new(GzDecoder::new(BufReader::new(file)))
+    } else {
+        Box::new(BufReader::new(file))
+    };
+    let mut entries = Vec::new();
+    let mut total_entries = 0usize;
+    let mut total_bytes = 0u64;
+    let mut truncated = false;
+    let mut pax_path: Option<String> = None;
+    let mut pax_size: Option<u64> = None;
+    let mut gnu_long: Option<String> = None;
+    let mut hdr = [0u8; 512];
+    let mut scratch = vec![0u8; 65536];
+    let mut stream_read = 0u64;
+    let max_stream_scan = if gzip { 16 * 1024 * 1024 } else { 256 * 1024 * 1024 };
+    loop {
+        let n = read_full_or_eof(&mut reader, &mut hdr).ok()?;
+        if n < 512 || hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        stream_read += 512;
+        let size = pax_size.take().or_else(|| parse_tar_octal(&hdr[124..136])).unwrap_or(0);
+        let typeflag = hdr[156];
+        let mut name = parse_tar_cstr(&hdr[0..100]);
+        let prefix = parse_tar_cstr(&hdr[345..500]);
+        if !prefix.is_empty() {
+            name = format!("{prefix}/{name}");
+        }
+        if let Some(long) = gnu_long.take() {
+            name = long;
+        }
+        if let Some(pax) = pax_path.take() {
+            name = pax;
+        }
+        let pad = (512 - (size % 512)) % 512;
+        let skip_len = size.saturating_add(pad);
+        if typeflag == b'x' || typeflag == b'L' {
+            if size > 0 && size <= 65536 {
+                let mut data = vec![0u8; size as usize];
+                if reader.read_exact(&mut data).is_ok() {
+                    if typeflag == b'x' {
+                        let mut dummy_mtime = None;
+                        parse_pax_records(&data, &mut pax_path, &mut pax_size, &mut dummy_mtime);
+                    } else {
+                        gnu_long = Some(String::from_utf8_lossy(&data).trim_end_matches('\0').to_string());
+                    }
+                    if pad > 0 {
+                        let mut pad_buf = [0u8; 512];
+                        let _ = reader.read_exact(&mut pad_buf[..pad as usize]);
+                    }
+                    stream_read += skip_len;
+                    continue;
+                }
+            }
+            break;
+        }
+        let is_dir = typeflag == b'5' || name.ends_with('/');
+        total_entries += 1;
+        if !is_dir {
+            total_bytes = total_bytes.saturating_add(size);
+        }
+        if entries.len() < limit {
+            entries.push(ArchivePreviewEntry {
+                name: name.trim_end_matches(['/', '\\']).to_string(),
+                size,
+                is_dir,
+            });
+        } else {
+            truncated = true;
+            if gzip {
+                break;
+            }
+        }
+        if stream_read.saturating_add(skip_len) > max_stream_scan {
+            truncated = true;
+            break;
+        }
+        let mut rem = skip_len;
+        while rem > 0 {
+            let chunk = (rem as usize).min(scratch.len());
+            if reader.read_exact(&mut scratch[..chunk]).is_err() {
+                break;
+            }
+            rem -= chunk as u64;
+        }
+        stream_read += skip_len;
+    }
+    Some(ArchivePreview {
+        entries,
+        total_entries,
+        total_bytes,
+        truncated,
+    })
+}
+
 fn read_full_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {

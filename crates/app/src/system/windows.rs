@@ -21,8 +21,9 @@ use windows::Win32::Storage::FileSystem::{
     FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IDataObject, IPersistFile,
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
+    CLSIDFromString, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IDataObject,
+    IPersistFile, IStream, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+    STGM_READ, STGM_SHARE_DENY_NONE,
 };
 use windows::Win32::System::Diagnostics::Debug::{MiniDumpNormal, MiniDumpWriteDump};
 use windows::Win32::System::Threading::{
@@ -41,27 +42,33 @@ use windows::Win32::System::Time::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetDoubleClickTime};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::PropertiesSystem::{
+    IInitializeWithFile, IInitializeWithStream,
+};
 use windows::Win32::UI::Shell::{
-    AssocQueryStringW, BHID_DataObject, FileOpenDialog, IFileOpenDialog, IShellItem,
-    IShellItemImageFactory, IShellLinkW, ITaskbarList3, SHAssocEnumHandlers,
+    AssocQueryStringW, BHID_DataObject, FileOpenDialog, IFileOpenDialog, IInitializeWithItem,
+    IPreviewHandler, IShellItem, IShellItemImageFactory, IShellLinkW, ITaskbarList3,
+    SHAssocEnumHandlers,
     SHCreateItemFromIDList, SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists,
     SHDefExtractIconW, SHGetFileInfoW, SHGetKnownFolderPath, SHLoadIndirectString,
     SHOpenWithDialog, SHParseDisplayName, SHSimpleIDListFromPath, ShellExecuteW, ShellLink,
-    TaskbarList, ASSOCF_NONE, ASSOCSTR, ASSOCSTR_FRIENDLYAPPNAME, ASSOC_FILTER_RECOMMENDED,
-    FOLDERID_LocalAppDataLow, FOLDERID_ProgramData, FOLDERID_SavedGames, FOS_FORCEFILESYSTEM,
-    FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
-    KF_FLAG_DEFAULT, OAIF_EXEC, OAIF_HIDE_REGISTRATION, OPENASINFO, SHFILEINFOW, SHGFI_ATTRIBUTES,
-    SHGFI_DISPLAYNAME, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES, SIGDN_FILESYSPATH,
-    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SLGP_RAWPATH, TBPF_ERROR,
-    TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED,
+    TaskbarList, ASSOCF_INIT_DEFAULTTOSTAR, ASSOCF_NONE, ASSOCSTR, ASSOCSTR_FRIENDLYAPPNAME,
+    ASSOCSTR_SHELLEXTENSION, ASSOC_FILTER_RECOMMENDED, FOLDERID_LocalAppDataLow,
+    FOLDERID_ProgramData, FOLDERID_SavedGames, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+    FOS_PICKFOLDERS, KF_FLAG_DEFAULT, OAIF_EXEC, OAIF_HIDE_REGISTRATION, OPENASINFO, SHFILEINFOW,
+    SHGFI_ATTRIBUTES, SHGFI_DISPLAYNAME, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES,
+    SIGDN_FILESYSPATH, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
+    SIIGBF_THUMBNAILONLY, SLGP_RAWPATH, TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS,
+    TBPF_NORMAL, TBPF_PAUSED,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, DispatchMessageW, DrawIconEx, GetIconInfo, GetMessageW, GetWindowRect,
-    PeekMessageW, PostThreadMessageW, PrivateExtractIconsW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, SystemParametersInfoW, TranslateMessage, DI_NORMAL,
-    GWLP_HWNDPARENT, HICON, ICONINFO, MSG, PM_NOREMOVE, PM_REMOVE, SPI_GETCLIENTAREAANIMATION,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    WM_NULL,
+    CreateWindowExW, DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx, GetIconInfo,
+    GetMessageW, GetWindowRect, MoveWindow, PeekMessageW, PostThreadMessageW, PrivateExtractIconsW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, DI_NORMAL, GWLP_HWNDPARENT, HICON, ICONINFO, MSG, PM_NOREMOVE, PM_REMOVE,
+    SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WM_APP, WM_NULL, WS_CHILD,
+    WS_CLIPCHILDREN, WS_VISIBLE,
 };
 
 const REMOVABLE: u32 = 2;
@@ -545,6 +552,10 @@ pub fn picture(path: &str, size: u32, thumbnail: bool) -> Option<Picture> {
 }
 
 pub(super) unsafe fn pixels(bitmap: HBITMAP) -> Option<Picture> {
+    pixels_limited(bitmap, 1024)
+}
+
+unsafe fn pixels_limited(bitmap: HBITMAP, max_side: i32) -> Option<Picture> {
     let mut shape: BITMAP = zeroed();
     let read = GetObjectW(
         bitmap.into(),
@@ -552,7 +563,7 @@ pub(super) unsafe fn pixels(bitmap: HBITMAP) -> Option<Picture> {
         Some(&mut shape as *mut BITMAP as *mut _),
     );
     let (width, height) = (shape.bmWidth, shape.bmHeight.abs());
-    if read == 0 || width <= 0 || height <= 0 || width > 1024 || height > 1024 {
+    if read == 0 || width <= 0 || height <= 0 || width > max_side || height > max_side {
         return None;
     }
     let mut header: BITMAPINFO = zeroed();
@@ -591,6 +602,299 @@ pub(super) unsafe fn pixels(bitmap: HBITMAP) -> Option<Picture> {
         height: height as u32,
         rgba,
     })
+}
+
+pub fn preview_image(path: &str, max_dim: u32) -> Option<Picture> {
+    let side = max_dim.clamp(64, 2048) as i32;
+    unsafe {
+        let name = HSTRING::from(path);
+        let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&name, None).ok()?;
+        let bitmap = factory
+            .GetImage(SIZE { cx: side, cy: side }, SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY)
+            .or_else(|_| factory.GetImage(SIZE { cx: side, cy: side }, SIIGBF_RESIZETOFIT))
+            .ok()?;
+        let pic = pixels_limited(bitmap, 4096);
+        let _ = DeleteObject(bitmap.into());
+        pic
+    }
+}
+
+#[link(name = "shlwapi")]
+extern "system" {
+    fn SHCreateStreamOnFileEx(
+        file: *const u16,
+        mode: u32,
+        attributes: u32,
+        create: i32,
+        template: *mut core::ffi::c_void,
+        stream: *mut *mut core::ffi::c_void,
+    ) -> i32;
+}
+
+pub fn preview_handler_clsid(path: &str) -> Option<String> {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e.to_ascii_lowercase()))?;
+    const PREV_IID: &str = "{8895b1c6-b41f-4c1c-a562-0d564250836f}";
+    let ext_h = HSTRING::from(&ext);
+    let iid_h = HSTRING::from(PREV_IID);
+    let mut len = 0u32;
+    let _ = unsafe {
+        AssocQueryStringW(
+            ASSOCF_INIT_DEFAULTTOSTAR,
+            ASSOCSTR_SHELLEXTENSION,
+            &ext_h,
+            &iid_h,
+            None,
+            &mut len,
+        )
+    };
+    if len > 1 && len < 128 {
+        let mut buf = vec![0u16; len as usize];
+        let hr = unsafe {
+            AssocQueryStringW(
+                ASSOCF_INIT_DEFAULTTOSTAR,
+                ASSOCSTR_SHELLEXTENSION,
+                &ext_h,
+                &iid_h,
+                Some(PWSTR(buf.as_mut_ptr())),
+                &mut len,
+            )
+        };
+        if hr.is_ok() {
+            let s = text(&buf).trim().to_string();
+            if s.starts_with('{') && s.ends_with('}') {
+                return Some(s);
+            }
+        }
+    }
+    let direct = format!("{ext}\\ShellEx\\{PREV_IID}");
+    if let Some(s) = reg_string(HKEY_CLASSES_ROOT, &direct, None) {
+        let t = s.trim().to_string();
+        if t.starts_with('{') && t.ends_with('}') {
+            return Some(t);
+        }
+    }
+    if let Some(prog_id) = reg_string(HKEY_CLASSES_ROOT, &ext, None) {
+        let sub = format!("{}\\ShellEx\\{PREV_IID}", prog_id.trim());
+        if let Some(s) = reg_string(HKEY_CLASSES_ROOT, &sub, None) {
+            let t = s.trim().to_string();
+            if t.starts_with('{') && t.ends_with('}') {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
+
+pub struct PreviewHost {
+    host_hwnd: isize,
+    thread_id: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+const PREVIEW_RESIZE_MSG: u32 = WM_APP + 11;
+const PREVIEW_QUIT_MSG: u32 = WM_APP + 12;
+
+impl PreviewHost {
+    pub fn start(
+        parent_hwnd: isize,
+        rect: (i32, i32, i32, i32),
+        path: &str,
+        on_result: impl FnOnce(bool) + Send + 'static,
+    ) -> Option<Self> {
+        if parent_hwnd == 0 {
+            return None;
+        }
+        let clsid_str = preview_handler_clsid(path)?;
+        let (x, y, w, h) = rect;
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("Static"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+                x,
+                y,
+                w.max(1),
+                h.max(1),
+                Some(HWND(parent_hwnd as *mut _)),
+                None,
+                None,
+                None,
+            )
+            .ok()?
+        };
+        let host_raw = host.0 as isize;
+        let thread_id = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tid_clone = std::sync::Arc::clone(&thread_id);
+        let cancel_clone = std::sync::Arc::clone(&cancelled);
+        let file_path = path.to_string();
+        std::thread::spawn(move || {
+            let tid = unsafe { GetCurrentThreadId() };
+            tid_clone.store(tid, std::sync::atomic::Ordering::Release);
+            unsafe {
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            }
+            if cancel_clone.load(std::sync::atomic::Ordering::Acquire) {
+                on_result(false);
+                return;
+            }
+            let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+            let handler: Option<IPreviewHandler> = (|| unsafe {
+                let clsid_h = HSTRING::from(&clsid_str);
+                let clsid = CLSIDFromString(&clsid_h).ok()?;
+                let ph: IPreviewHandler = CoCreateInstance(&clsid, None, CLSCTX_LOCAL_SERVER)
+                    .or_else(|_| CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER))
+                    .ok()?;
+                let initialized = init_preview_handler(&ph, &file_path);
+                if !initialized || cancel_clone.load(std::sync::atomic::Ordering::Acquire) {
+                    let _ = ph.Unload();
+                    return None;
+                }
+                let rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: w.max(1),
+                    bottom: h.max(1),
+                };
+                if ph.SetWindow(HWND(host_raw as *mut _), &rc).is_err() {
+                    let _ = ph.Unload();
+                    return None;
+                }
+                if cancel_clone.load(std::sync::atomic::Ordering::Acquire) {
+                    let _ = ph.Unload();
+                    return None;
+                }
+                if ph.DoPreview().is_err() {
+                    let _ = ph.Unload();
+                    return None;
+                }
+                Some(ph)
+            })();
+            let Some(handler) = handler else {
+                on_result(false);
+                if com_ok {
+                    unsafe { CoUninitialize() };
+                }
+                return;
+            };
+            if cancel_clone.load(std::sync::atomic::Ordering::Acquire) {
+                unsafe {
+                    let _ = handler.Unload();
+                    drop(handler);
+                    if com_ok {
+                        CoUninitialize();
+                    }
+                }
+                on_result(false);
+                return;
+            }
+            on_result(true);
+            let mut msg = MSG::default();
+            unsafe {
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    if msg.message == PREVIEW_QUIT_MSG
+                        || cancel_clone.load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    if msg.message == PREVIEW_RESIZE_MSG {
+                        let nw = (msg.wParam.0 as i32).max(1);
+                        let nh = (msg.lParam.0 as i32).max(1);
+                        let rc = RECT {
+                            left: 0,
+                            top: 0,
+                            right: nw,
+                            bottom: nh,
+                        };
+                        let _ = handler.SetRect(&rc);
+                        continue;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                let _ = handler.Unload();
+                drop(handler);
+                if com_ok {
+                    CoUninitialize();
+                }
+            }
+        });
+        Some(Self {
+            host_hwnd: host_raw,
+            thread_id,
+            cancelled,
+        })
+    }
+
+    pub fn resize(&self, rect: (i32, i32, i32, i32)) {
+        let (x, y, w, h) = rect;
+        unsafe {
+            let _ = MoveWindow(HWND(self.host_hwnd as *mut _), x, y, w.max(1), h.max(1), true);
+            let tid = self.thread_id.load(std::sync::atomic::Ordering::Acquire);
+            if tid != 0 {
+                let _ = PostThreadMessageW(
+                    tid,
+                    PREVIEW_RESIZE_MSG,
+                    WPARAM(w.max(1) as usize),
+                    LPARAM(h.max(1) as isize),
+                );
+            }
+        }
+    }
+
+    pub fn stop(self) {
+        self.cancelled.store(true, std::sync::atomic::Ordering::Release);
+        unsafe {
+            let hwnd = HWND(self.host_hwnd as *mut _);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let tid = self.thread_id.load(std::sync::atomic::Ordering::Acquire);
+            if tid != 0 {
+                let _ = PostThreadMessageW(tid, PREVIEW_QUIT_MSG, WPARAM(0), LPARAM(0));
+            }
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+unsafe fn init_preview_handler(handler: &IPreviewHandler, path: &str) -> bool {
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    if let Ok(with_stream) = handler.cast::<IInitializeWithStream>() {
+        let mut raw_stream: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hr = SHCreateStreamOnFileEx(
+            wide.as_ptr(),
+            (STGM_READ | STGM_SHARE_DENY_NONE).0,
+            0,
+            0,
+            std::ptr::null_mut(),
+            &mut raw_stream,
+        );
+        if hr >= 0 && !raw_stream.is_null() {
+            let stream = IStream::from_raw(raw_stream);
+            if with_stream.Initialize(&stream, STGM_READ.0).is_ok() {
+                return true;
+            }
+        }
+    }
+    if let Ok(with_file) = handler.cast::<IInitializeWithFile>() {
+        let hpath = HSTRING::from(path);
+        if with_file.Initialize(&hpath, STGM_READ.0).is_ok() {
+            return true;
+        }
+    }
+    if let Ok(with_item) = handler.cast::<IInitializeWithItem>() {
+        let hpath = HSTRING::from(path);
+        if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&hpath, None) {
+            if with_item.Initialize(&item, STGM_READ.0).is_ok() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn association(extension: &str, wanted: ASSOCSTR) -> Option<String> {
