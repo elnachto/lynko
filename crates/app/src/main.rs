@@ -12,6 +12,7 @@ mod guard;
 mod layout;
 mod names;
 mod pictures;
+mod saves;
 mod settings;
 mod system;
 mod theme;

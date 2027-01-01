@@ -478,6 +478,10 @@ fn parse_vdf(input: &str) -> VdfValue {
     VdfValue::Map(parse_vdf_map(&tokens, &mut pos))
 }
 
+pub(crate) fn steam_root_dir() -> Option<PathBuf> {
+    steam_root()
+}
+
 fn steam_root() -> Option<PathBuf> {
     let candidates = [
         (RegHive::CurrentUser, "Software\\Valve\\Steam", "SteamPath"),

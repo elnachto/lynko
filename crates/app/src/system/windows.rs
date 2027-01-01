@@ -48,7 +48,8 @@ use windows::Win32::UI::Shell::{
     SHDefExtractIconW, SHGetFileInfoW, SHGetKnownFolderPath, SHLoadIndirectString,
     SHOpenWithDialog, SHParseDisplayName, SHSimpleIDListFromPath, ShellExecuteW, ShellLink,
     TaskbarList, ASSOCF_NONE, ASSOCSTR, ASSOCSTR_FRIENDLYAPPNAME, ASSOC_FILTER_RECOMMENDED,
-    FOLDERID_ProgramData, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+    FOLDERID_LocalAppDataLow, FOLDERID_ProgramData, FOLDERID_SavedGames, FOS_FORCEFILESYSTEM,
+    FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
     KF_FLAG_DEFAULT, OAIF_EXEC, OAIF_HIDE_REGISTRATION, OPENASINFO, SHFILEINFOW, SHGFI_ATTRIBUTES,
     SHGFI_DISPLAYNAME, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES, SIGDN_FILESYSPATH,
     SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SLGP_RAWPATH, TBPF_ERROR,
@@ -1730,8 +1731,21 @@ fn hive_key(hive: RegHive) -> HKEY {
 }
 
 pub fn program_data_dir() -> Option<std::path::PathBuf> {
+    known_folder_path(&FOLDERID_ProgramData)
+        .or_else(|| std::env::var_os("ProgramData").map(std::path::PathBuf::from))
+}
+
+pub fn saved_games_dir() -> Option<std::path::PathBuf> {
+    known_folder_path(&FOLDERID_SavedGames)
+}
+
+pub fn local_low_dir() -> Option<std::path::PathBuf> {
+    known_folder_path(&FOLDERID_LocalAppDataLow)
+}
+
+fn known_folder_path(id: &windows::core::GUID) -> Option<std::path::PathBuf> {
     unsafe {
-        if let Ok(raw) = SHGetKnownFolderPath(&FOLDERID_ProgramData, KF_FLAG_DEFAULT, None) {
+        if let Ok(raw) = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) {
             let text = raw.to_string().ok();
             CoTaskMemFree(Some(raw.0 as *const _));
             if let Some(path) = text.filter(|s| !s.is_empty()) {
@@ -1739,7 +1753,101 @@ pub fn program_data_dir() -> Option<std::path::PathBuf> {
             }
         }
     }
-    std::env::var_os("ProgramData").map(std::path::PathBuf::from)
+    None
+}
+
+#[link(name = "version")]
+extern "system" {
+    fn GetFileVersionInfoSizeW(filename: *const u16, handle: *mut u32) -> u32;
+    fn GetFileVersionInfoW(filename: *const u16, handle: u32, len: u32, data: *mut core::ffi::c_void) -> i32;
+    fn VerQueryValueW(
+        block: *const core::ffi::c_void,
+        sub_block: *const u16,
+        buffer: *mut *mut core::ffi::c_void,
+        len: *mut u32,
+    ) -> i32;
+}
+
+pub fn exe_version_info(path: &str) -> (Option<String>, Option<String>) {
+    if path.trim().is_empty() {
+        return (None, None);
+    }
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut handle = 0u32;
+    let size = unsafe { GetFileVersionInfoSizeW(wide.as_ptr(), &mut handle) };
+    if size == 0 || size > 4 * 1024 * 1024 {
+        return (None, None);
+    }
+    let mut buf = vec![0u8; size as usize];
+    let ok = unsafe {
+        GetFileVersionInfoW(
+            wide.as_ptr(),
+            0,
+            size,
+            buf.as_mut_ptr() as *mut core::ffi::c_void,
+        )
+    };
+    if ok == 0 {
+        return (None, None);
+    }
+    let query_str = |sub: &str| -> Option<String> {
+        let sub_w: Vec<u16> = sub.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        let found = unsafe {
+            VerQueryValueW(
+                buf.as_ptr() as *const core::ffi::c_void,
+                sub_w.as_ptr(),
+                &mut ptr,
+                &mut len,
+            )
+        };
+        if found == 0 || ptr.is_null() || len == 0 {
+            return None;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(ptr as *const u16, len as usize) };
+        let s = text(slice).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    };
+    let mut langs: Vec<(u16, u16)> = Vec::new();
+    let trans_w: Vec<u16> = "\\VarFileInfo\\Translation"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut trans_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mut trans_len = 0u32;
+    let got_trans = unsafe {
+        VerQueryValueW(
+            buf.as_ptr() as *const core::ffi::c_void,
+            trans_w.as_ptr(),
+            &mut trans_ptr,
+            &mut trans_len,
+        )
+    };
+    if got_trans != 0 && !trans_ptr.is_null() && trans_len >= 4 {
+        let count = (trans_len as usize) / 4;
+        let pairs = unsafe { std::slice::from_raw_parts(trans_ptr as *const [u16; 2], count) };
+        for pair in pairs {
+            langs.push((pair[0], pair[1]));
+        }
+    }
+    langs.push((0x0409, 0x04B0));
+    langs.push((0x0409, 0x04E4));
+    langs.push((0x0000, 0x04B0));
+    let mut company = None;
+    let mut product = None;
+    for (lang, cp) in langs {
+        if company.is_none() {
+            company = query_str(&format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\CompanyName"));
+        }
+        if product.is_none() {
+            product = query_str(&format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\ProductName"));
+        }
+        if company.is_some() && product.is_some() {
+            break;
+        }
+    }
+    (company, product)
 }
 
 pub fn reg_read_string(hive: RegHive, subkey: &str, value: &str) -> Option<String> {

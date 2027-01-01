@@ -191,6 +191,18 @@ pub fn program_data_dir() -> Option<std::path::PathBuf> {
     None
 }
 
+pub fn saved_games_dir() -> Option<std::path::PathBuf> {
+    None
+}
+
+pub fn local_low_dir() -> Option<std::path::PathBuf> {
+    None
+}
+
+pub fn exe_version_info(_path: &str) -> (Option<String>, Option<String>) {
+    (None, None)
+}
+
 pub fn reg_read_string(_hive: super::RegHive, _subkey: &str, _value: &str) -> Option<String> {
     None
 }

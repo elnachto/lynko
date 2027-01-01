@@ -11,11 +11,12 @@ use crate::guard;
 use crate::layout::{self, Group};
 use crate::names::{Name, Names};
 use crate::pictures::{self, Key, Pictures};
+use crate::saves::{self, BackupKind, BackupOutcome, GameSaveStore, SaveConfidence, SaveFolder};
 use crate::settings::{self, Settings, WindowPos};
 use crate::system::{self, Drive, Picture, TaskbarState};
 use crate::theme::{self, Themes, Tone};
 use crate::work::{self, Change, Job, Outcome};
-use crate::{AppEntry, AppWindow, CompressOptionsWindow, CompressProgressWindow, DriveInfo, ExtractConflictWindow, ExtractPasswordWindow, ExtractRatioWindow, Fact, GameCard, Item, Line, Look, Nav, Place, Say, Shape, ShellEntry, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
+use crate::{AppEntry, AppWindow, BackupItem, CompressOptionsWindow, CompressProgressWindow, DriveInfo, ExtractConflictWindow, ExtractPasswordWindow, ExtractRatioWindow, Fact, GameCard, GameSavesWindow, Item, Line, Look, Nav, Place, SaveEntry, Say, Shape, ShellEntry, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
 use slint::platform::{Key as Pressed, WindowEvent};
 use slint::{Color, ComponentHandle, Image, Model, ModelNotify, ModelRc, ModelTracker, VecModel};
 use std::cell::{Cell, RefCell};
@@ -300,6 +301,15 @@ enum ExtractDialogState {
     },
 }
 
+struct GameSavesState {
+    window: GameSavesWindow,
+    game: GameEntry,
+    mod_targets: Vec<String>,
+    mod_calc_stop: Arc<AtomicBool>,
+    mod_include_whole: bool,
+    restore_path: Option<String>,
+}
+
 struct CachedMenuIcon {
     image: Image,
     outlined: bool,
@@ -332,6 +342,10 @@ struct Explorer {
     game_launcher: RefCell<String>,
     game_icons: RefCell<HashMap<(String, u32), Option<Image>>>,
     game_icons_pending: RefCell<HashSet<(String, u32)>>,
+    save_store: RefCell<GameSaveStore>,
+    game_saves: RefCell<BTreeMap<String, Vec<SaveFolder>>>,
+    game_saves_turn: Cell<u64>,
+    game_saves_win: RefCell<Option<GameSavesState>>,
     space_opened: Cell<bool>,
     size_stop: RefCell<Arc<AtomicBool>>,
     measuring: Cell<bool>,
@@ -4088,6 +4102,33 @@ impl Explorer {
             self.show_games();
         }
         self.start_game_sizes(turn);
+        self.refresh_game_saves();
+    }
+
+    fn refresh_game_saves(&self) {
+        let turn = self.game_saves_turn.get().wrapping_add(1);
+        self.game_saves_turn.set(turn);
+        let list = self.games.borrow().clone();
+        let store = self.save_store.borrow().clone();
+        std::thread::spawn(move || {
+            let found = saves::discover_all_saves(&list, &store);
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| explorer.game_saves_ready(turn, found));
+            });
+        });
+    }
+
+    fn game_saves_ready(&self, turn: u64, found: BTreeMap<String, Vec<SaveFolder>>) {
+        if turn != self.game_saves_turn.get() {
+            return;
+        }
+        *self.game_saves.borrow_mut() = found;
+        if self.location() == GAMES {
+            self.show_games();
+        }
+        if self.game_saves_win.borrow().is_some() {
+            self.refresh_game_saves_window();
+        }
     }
 
     fn start_game_sizes(&self, turn: u64) {
@@ -4246,6 +4287,11 @@ impl Explorer {
                     available: g.available,
                     can_play: g.launch_target.is_some(),
                     has_mods: g.mods_path.is_some(),
+                    has_saves: self
+                        .game_saves
+                        .borrow()
+                        .get(&g.id)
+                        .is_some_and(|list| !list.is_empty()),
                     minecraft: g.minecraft,
                     has_worlds: g.worlds_path.is_some(),
                     has_resource_packs: g.resource_packs_path.is_some(),
@@ -4352,8 +4398,646 @@ impl Explorer {
                     system::properties(&[game.install_path], self.owner());
                 }
             }
+            "saves" => {
+                if game.available {
+                    self.open_game_saves(game, false);
+                }
+            }
+            "backup-saves" => {
+                if game.available {
+                    let folders: Vec<String> = self
+                        .game_saves
+                        .borrow()
+                        .get(&game.id)
+                        .map(|list| list.iter().map(|s| s.path.clone()).collect())
+                        .unwrap_or_default();
+                    if folders.is_empty() {
+                        self.open_game_saves(game, false);
+                    } else {
+                        self.start_backup_job(game, BackupKind::Saves, folders);
+                    }
+                }
+            }
+            "backup-mods" => {
+                if game.available {
+                    self.open_game_saves(game, true);
+                }
+            }
             _ => {}
         }
+    }
+
+    fn game_for_selection(&self, marked: &[Entry], location: &str) -> Option<GameEntry> {
+        let probe = if marked.len() == 1 && marked[0].folder && marked[0].state == State::Here {
+            marked[0].path.as_str()
+        } else if marked.is_empty() && !virtual_place(location) {
+            location
+        } else {
+            return None;
+        };
+        let norm = probe.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase();
+        if norm.is_empty() {
+            return None;
+        }
+        self.games.borrow().iter().find(|g| {
+            let install = g.install_path.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase();
+            let mods = g
+                .mods_path
+                .as_deref()
+                .map(|m| m.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase());
+            install == norm || mods.as_deref() == Some(norm.as_str())
+        }).cloned()
+    }
+
+    fn mod_backup_selected(&self) {
+        let marked = self.items.marked_entries();
+        let location = self.location();
+        if let Some(game) = self.game_for_selection(&marked, &location) {
+            self.open_game_saves(game, true);
+        }
+    }
+
+    fn open_game_saves(&self, game: GameEntry, start_mod_confirm: bool) {
+        self.close_game_saves();
+        let Some(main) = self.window.upgrade() else { return };
+        let Ok(dialog) = GameSavesWindow::new() else { return };
+        sync_child_look(&main, &dialog.global::<Look>(), &dialog.global::<Say>());
+        let mod_targets = saves::detect_mod_backup_targets(&game);
+        dialog.set_game_name(game.name.as_str().into());
+        dialog.set_mod_has_detected(!mod_targets.is_empty());
+        dialog.set_mod_include_whole(false);
+        dialog.set_mod_confirm_open(false);
+        dialog.set_mod_calculating(false);
+        dialog.set_restore_confirm_path(Default::default());
+        dialog.set_restore_confirm_label(Default::default());
+        dialog.on_open_folder(|path| {
+            current(|explorer| {
+                explorer.go(&path, STEP, 0.0);
+                if let Some(w) = explorer.window.upgrade() {
+                    let hwnd = window_hwnd(w.window());
+                    if hwnd != 0 {
+                        system::bring_to_front(hwnd);
+                    }
+                }
+            });
+        });
+        dialog.on_confirm_save(|path| { current(|explorer| explorer.game_saves_confirm(&path)); });
+        dialog.on_remove_save(|path| { current(|explorer| explorer.game_saves_remove(&path)); });
+        dialog.on_add_save_folder(|| { current(|explorer| explorer.game_saves_add()); });
+        dialog.on_backup_saves(|| { current(|explorer| explorer.game_saves_backup_saves()); });
+        dialog.on_prepare_mod_backup(|| { current(|explorer| explorer.game_saves_prepare_mod()); });
+        dialog.on_toggle_mod_whole(|whole| { current(|explorer| explorer.game_saves_toggle_mod_whole(whole)); });
+        dialog.on_start_mod_backup(|| { current(|explorer| explorer.game_saves_start_mod()); });
+        dialog.on_cancel_mod_backup(|| { current(|explorer| explorer.game_saves_cancel_mod()); });
+        dialog.on_ask_restore(|path, date| { current(|explorer| explorer.game_saves_ask_restore(&path, &date)); });
+        dialog.on_confirm_restore(|| { current(|explorer| explorer.game_saves_confirm_restore()); });
+        dialog.on_cancel_restore(|| { current(|explorer| explorer.game_saves_cancel_restore()); });
+        dialog.on_dismiss(|| { current(|explorer| explorer.close_game_saves()); });
+        dialog.window().on_close_requested(|| {
+            current(|explorer| explorer.close_game_saves());
+            slint::CloseRequestResponse::HideWindow
+        });
+        if dialog.show().is_err() {
+            return;
+        }
+        let child_hwnd = window_hwnd(dialog.window());
+        system::set_window_owner(child_hwnd, self.owner());
+        self.place_child_window(child_hwnd, "game_saves", 0);
+        system::bring_to_front(child_hwnd);
+        *self.game_saves_win.borrow_mut() = Some(GameSavesState {
+            window: dialog,
+            game,
+            mod_targets,
+            mod_calc_stop: Arc::new(AtomicBool::new(false)),
+            mod_include_whole: false,
+            restore_path: None,
+        });
+        self.refresh_game_saves_window();
+        if start_mod_confirm {
+            self.game_saves_prepare_mod();
+        }
+    }
+
+    fn refresh_game_saves_window(&self) {
+        let Some(state) = self.game_saves_win.borrow().as_ref().map(|s| {
+            (s.window.as_weak(), s.game.clone(), s.mod_targets.clone())
+        }) else {
+            return;
+        };
+        let Some(dialog) = state.0.upgrade() else { return };
+        let game = state.1;
+        let mod_targets = state.2;
+        let list = self
+            .game_saves
+            .borrow()
+            .get(&game.id)
+            .cloned()
+            .unwrap_or_else(|| saves::discover_saves(&game, &self.save_store.borrow()));
+        let entries: Vec<SaveEntry> = list
+            .iter()
+            .map(|s| {
+                let conf = match s.confidence {
+                    SaveConfidence::Certain => self.say("Certain", "Cierta"),
+                    SaveConfidence::Probable => self.say("Probable", "Probable"),
+                    SaveConfidence::Confirmed => self.say("Confirmed", "Confirmada"),
+                    SaveConfidence::Manual => self.say("Manual", "Manual"),
+                };
+                SaveEntry {
+                    path: s.path.as_str().into(),
+                    confidence: conf.into(),
+                    method: s.method.as_str().into(),
+                    probable: s.confidence == SaveConfidence::Probable,
+                }
+            })
+            .collect();
+        dialog.set_save_folders(model(entries));
+
+        let mod_summary = if mod_targets.is_empty() {
+            self.say(
+                "No mod or loader folders detected in this game yet.",
+                "No se detectaron carpetas de mods ni cargadores en este juego.",
+            )
+        } else {
+            let names: Vec<String> = mod_targets
+                .iter()
+                .map(|p| {
+                    p.strip_prefix(&game.install_path)
+                        .map(|r| r.trim_start_matches(['\\', '/']).to_string())
+                        .filter(|r| !r.is_empty())
+                        .unwrap_or_else(|| p.clone())
+                })
+                .collect();
+            self.say(
+                &format!("Mod folders: {}", names.join(", ")),
+                &format!("Carpetas de mods: {}", names.join(", ")),
+            )
+        };
+        dialog.set_mod_summary(mod_summary.into());
+
+        let records = saves::list_backups(&game.id, None);
+        let items: Vec<BackupItem> = records
+            .into_iter()
+            .map(|rec| {
+                let kind = match rec.manifest.kind {
+                    BackupKind::Saves => self.say("Saves", "Partidas"),
+                    BackupKind::Mods => self.say("Mods", "Mods"),
+                };
+                let files = if rec.manifest.total_files == 1 {
+                    self.say("1 file", "1 archivo")
+                } else {
+                    self.say(
+                        &format!("{} files", rec.manifest.total_files),
+                        &format!("{} archivos", rec.manifest.total_files),
+                    )
+                };
+                BackupItem {
+                    path: rec.dir.to_string_lossy().into_owned().into(),
+                    kind: kind.into(),
+                    date: saves::format_backup_date(rec.manifest.created_unix).into(),
+                    size: folder::size(rec.manifest.total_bytes, self.spanish).into(),
+                    files: files.into(),
+                }
+            })
+            .collect();
+        dialog.set_backups(model(items));
+    }
+
+    fn game_saves_confirm(&self, path: &str) {
+        let game_id = match self.game_saves_win.borrow().as_ref() {
+            Some(state) => state.game.id.clone(),
+            None => return,
+        };
+        self.save_store.borrow_mut().confirm(&game_id, path);
+        self.refresh_single_game_saves(&game_id);
+    }
+
+    fn game_saves_remove(&self, path: &str) {
+        let game_id = match self.game_saves_win.borrow().as_ref() {
+            Some(state) => state.game.id.clone(),
+            None => return,
+        };
+        self.save_store.borrow_mut().remove(&game_id, path);
+        self.refresh_single_game_saves(&game_id);
+    }
+
+    fn game_saves_add(&self) {
+        let (game_id, initial, owner) = match self.game_saves_win.borrow().as_ref() {
+            Some(state) => {
+                let hwnd = window_hwnd(state.window.window());
+                (
+                    state.game.id.clone(),
+                    state.game.install_path.clone(),
+                    if hwnd != 0 { hwnd } else { self.owner() },
+                )
+            }
+            None => return,
+        };
+        system::pick_folder(&initial, owner, move |picked| {
+            if let Some(folder) = picked {
+                let _ = slint::invoke_from_event_loop(move || {
+                    current(|explorer| {
+                        explorer.save_store.borrow_mut().add_manual(&game_id, &folder);
+                        explorer.refresh_single_game_saves(&game_id);
+                    });
+                });
+            }
+        });
+    }
+
+    fn refresh_single_game_saves(&self, game_id: &str) {
+        let game = self.games.borrow().iter().find(|g| g.id == game_id).cloned();
+        let Some(game) = game else { return };
+        let list = saves::discover_saves(&game, &self.save_store.borrow());
+        if list.is_empty() {
+            self.game_saves.borrow_mut().remove(game_id);
+        } else {
+            self.game_saves.borrow_mut().insert(game_id.to_string(), list);
+        }
+        if self.location() == GAMES {
+            self.show_games();
+        }
+        self.refresh_game_saves_window();
+    }
+
+    fn game_saves_backup_saves(&self) {
+        let game = match self.game_saves_win.borrow().as_ref() {
+            Some(state) => state.game.clone(),
+            None => return,
+        };
+        let folders: Vec<String> = self
+            .game_saves
+            .borrow()
+            .get(&game.id)
+            .map(|list| list.iter().map(|s| s.path.clone()).collect())
+            .unwrap_or_default();
+        if !folders.is_empty() {
+            self.start_backup_job(game, BackupKind::Saves, folders);
+        }
+    }
+
+    fn game_saves_prepare_mod(&self) {
+        let (targets, stop) = {
+            let mut slot = self.game_saves_win.borrow_mut();
+            let Some(state) = slot.as_mut() else { return };
+            state.mod_calc_stop.store(true, Ordering::Relaxed);
+            let stop = Arc::new(AtomicBool::new(false));
+            state.mod_calc_stop = Arc::clone(&stop);
+            state.window.set_mod_confirm_open(true);
+            state.window.set_mod_calculating(true);
+            let targets = if state.mod_include_whole {
+                vec![state.game.install_path.clone()]
+            } else {
+                state.mod_targets.clone()
+            };
+            (targets, stop)
+        };
+        if targets.is_empty() {
+            if let Some(state) = self.game_saves_win.borrow().as_ref() {
+                state.window.set_mod_calculating(false);
+                state.window.set_mod_size_text(
+                    self.say(
+                        "No mod folders were detected. Check the option below if you want to back up the whole game folder.",
+                        "No se detectaron carpetas de mods. Marca la opción de abajo si quieres respaldar toda la carpeta del juego.",
+                    )
+                    .into(),
+                );
+            }
+            return;
+        }
+        let count = targets.len();
+        std::thread::spawn(move || {
+            let (bytes, files) = saves::measure_paths_size(&targets, &stop);
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| {
+                    if let Some(state) = explorer.game_saves_win.borrow().as_ref() {
+                        state.window.set_mod_calculating(false);
+                        let sz = folder::size(bytes, explorer.spanish);
+                        let text = if state.mod_include_whole {
+                            explorer.say(
+                                &format!("Whole game folder: {sz} ({files} files)."),
+                                &format!("Carpeta completa del juego: {sz} ({files} archivos)."),
+                            )
+                        } else if count == 1 {
+                            explorer.say(
+                                &format!("1 mod folder: {sz} ({files} files)."),
+                                &format!("1 carpeta de mods: {sz} ({files} archivos)."),
+                            )
+                        } else {
+                            explorer.say(
+                                &format!("{count} mod folders: {sz} ({files} files)."),
+                                &format!("{count} carpetas de mods: {sz} ({files} archivos)."),
+                            )
+                        };
+                        state.window.set_mod_size_text(text.into());
+                    }
+                });
+            });
+        });
+    }
+
+    fn game_saves_toggle_mod_whole(&self, whole: bool) {
+        if let Some(state) = self.game_saves_win.borrow_mut().as_mut() {
+            state.mod_include_whole = whole;
+        }
+        self.game_saves_prepare_mod();
+    }
+
+    fn game_saves_start_mod(&self) {
+        let (game, targets) = {
+            let mut slot = self.game_saves_win.borrow_mut();
+            let Some(state) = slot.as_mut() else { return };
+            state.mod_calc_stop.store(true, Ordering::Relaxed);
+            state.window.set_mod_confirm_open(false);
+            let targets = if state.mod_include_whole {
+                vec![state.game.install_path.clone()]
+            } else {
+                state.mod_targets.clone()
+            };
+            (state.game.clone(), targets)
+        };
+        if !targets.is_empty() {
+            self.start_backup_job(game, BackupKind::Mods, targets);
+        }
+    }
+
+    fn game_saves_cancel_mod(&self) {
+        if let Some(state) = self.game_saves_win.borrow_mut().as_mut() {
+            state.mod_calc_stop.store(true, Ordering::Relaxed);
+            state.window.set_mod_confirm_open(false);
+            state.window.set_mod_calculating(false);
+        }
+    }
+
+    fn game_saves_ask_restore(&self, path: &str, date: &str) {
+        if let Some(state) = self.game_saves_win.borrow_mut().as_mut() {
+            state.restore_path = Some(path.to_string());
+            state.window.set_restore_confirm_path(path.into());
+            let label = self.say(
+                &format!("Restore backup from {date}? Current files will be moved to the Recycle Bin first so this can be undone."),
+                &format!("¿Restaurar el respaldo del {date}? Los archivos actuales se moverán primero a la Papelera para poder deshacerlo."),
+            );
+            state.window.set_restore_confirm_label(label.into());
+        }
+    }
+
+    fn game_saves_cancel_restore(&self) {
+        if let Some(state) = self.game_saves_win.borrow_mut().as_mut() {
+            state.restore_path = None;
+            state.window.set_restore_confirm_path(Default::default());
+            state.window.set_restore_confirm_label(Default::default());
+        }
+    }
+
+    fn game_saves_confirm_restore(&self) {
+        let (game, backup_path) = {
+            let mut slot = self.game_saves_win.borrow_mut();
+            let Some(state) = slot.as_mut() else { return };
+            let Some(path) = state.restore_path.take() else { return };
+            state.window.set_restore_confirm_path(Default::default());
+            state.window.set_restore_confirm_label(Default::default());
+            (state.game.clone(), path)
+        };
+        self.start_restore_job(game, backup_path);
+    }
+
+    fn close_game_saves(&self) {
+        if let Some(state) = self.game_saves_win.borrow_mut().take() {
+            state.mod_calc_stop.store(true, Ordering::Relaxed);
+            let _ = state.window.hide();
+        }
+    }
+
+    fn spawn_backup_progress(
+        &self,
+        dest: String,
+        heading: String,
+        full_heading: String,
+    ) -> Option<(u64, Arc<JobControl>)> {
+        let main = self.window.upgrade()?;
+        let progress_win = CompressProgressWindow::new().ok()?;
+        sync_child_look(&main, &progress_win.global::<Look>(), &progress_win.global::<Say>());
+        let id = self.compress_next_id.get() + 1;
+        self.compress_next_id.set(id);
+        let details_open = self.settings.borrow().progress_details.get("backup").copied().unwrap_or(false);
+        progress_win.set_extracting(true);
+        progress_win.set_heading(heading.clone().into());
+        progress_win.set_full_heading(full_heading.clone().into());
+        progress_win.set_calculating(true);
+        progress_win.set_paused(false);
+        progress_win.set_finished(false);
+        progress_win.set_failed(false);
+        progress_win.set_cancelling(false);
+        progress_win.set_details_open(details_open);
+        progress_win.set_progress(0.0);
+        progress_win.set_percent_text(Default::default());
+        progress_win.set_bytes_text(Default::default());
+        progress_win.set_items_text(Default::default());
+        progress_win.set_speed_text(Default::default());
+        progress_win.set_eta_text(Default::default());
+        progress_win.set_elapsed_text(format_elapsed(Duration::ZERO, self.spanish).into());
+        progress_win.set_ratio_text(Default::default());
+        progress_win.set_current_file(Default::default());
+        progress_win.set_full_current_file(Default::default());
+        progress_win.set_summary_text(Default::default());
+        progress_win.set_error_text(Default::default());
+        progress_win.set_graph_line_commands(Default::default());
+        progress_win.set_graph_fill_commands(Default::default());
+        progress_win.set_graph_peak_text(Default::default());
+        progress_win.on_toggle_pause(move || { current(|explorer| explorer.toggle_pause_compress(id)); });
+        progress_win.on_toggle_details(move |open| { current(|explorer| explorer.toggle_details_compress(id, open)); });
+        progress_win.on_open_folder(move || { current(|explorer| explorer.open_progress_folder(id)); });
+        progress_win.on_cancel(move || { current(|explorer| explorer.cancel_compress(id)); });
+        progress_win.on_dismiss(move || { current(|explorer| explorer.dismiss_compress(id)); });
+        progress_win.window().on_close_requested(move || {
+            current(|explorer| explorer.close_compress_requested(id));
+            slint::CloseRequestResponse::KeepWindowShown
+        });
+        if progress_win.show().is_err() {
+            return None;
+        }
+        let child_hwnd = window_hwnd(progress_win.window());
+        system::set_window_owner(child_hwnd, self.owner());
+        let cascade = self.compress_jobs.borrow().len();
+        self.place_child_window(child_hwnd, "backup", cascade);
+        attach_progress_window_events(progress_win.window(), id);
+        let control = JobControl::new();
+        let elapsed_timer = slint::Timer::default();
+        elapsed_timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
+            current(|explorer| explorer.tick_compress_elapsed(id));
+        });
+        self.compress_jobs.borrow_mut().insert(
+            id,
+            CompressJobState {
+                window: progress_win,
+                kind: "backup",
+                extracting: true,
+                dest,
+                target_path: None,
+                base_heading: heading,
+                full_heading,
+                control: Arc::clone(&control),
+                active_elapsed: Duration::ZERO,
+                resumed_at: Some(Instant::now()),
+                samples: VecDeque::new(),
+                speed_history: VecDeque::new(),
+                avg_speed_ema: None,
+                eta_ema: None,
+                eta_samples: 0,
+                last_done: 0,
+                last_total: 0,
+                last_written: 0,
+                calculating: true,
+                paused: false,
+                finished: false,
+                failed: false,
+                hovered: false,
+                placed: false,
+                user_moved: false,
+                auto_close: slint::Timer::default(),
+                elapsed_timer,
+            },
+        );
+        slint::Timer::single_shot(Duration::from_millis(80), move || {
+            current(|explorer| {
+                if let Some(job) = explorer.compress_jobs.borrow_mut().get_mut(&id) {
+                    job.placed = true;
+                }
+            });
+        });
+        self.update_taskbar_progress();
+        Some((id, control))
+    }
+
+    fn start_backup_job(&self, game: GameEntry, kind: BackupKind, folders: Vec<String>) {
+        let short_name = middle_elide(&game.name, 26);
+        let heading = match kind {
+            BackupKind::Saves => self.say(
+                &format!("Backing up saves for {short_name}"),
+                &format!("Respaldando partidas de {short_name}"),
+            ),
+            BackupKind::Mods => self.say(
+                &format!("Backing up mods for {short_name}"),
+                &format!("Respaldando mods de {short_name}"),
+            ),
+        };
+        let full_heading = match kind {
+            BackupKind::Saves => self.say(
+                &format!("Backing up saves for {}", game.name),
+                &format!("Respaldando partidas de {}", game.name),
+            ),
+            BackupKind::Mods => self.say(
+                &format!("Backing up mods for {}", game.name),
+                &format!("Respaldando mods de {}", game.name),
+            ),
+        };
+        let dest_dir = saves::backups_base_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let Some((id, control)) = self.spawn_backup_progress(dest_dir, heading, full_heading) else { return };
+        let spanish = self.spanish;
+        let game_id = game.id;
+        let game_name = game.name;
+        std::thread::spawn(move || {
+            let outcome = saves::create_backup(
+                &game_id,
+                &game_name,
+                kind,
+                &folders,
+                control,
+                move |progress| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        current(|explorer| explorer.compress_progress(id, progress, spanish));
+                    });
+                },
+            );
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| explorer.backup_job_done(id, false, outcome));
+            });
+        });
+    }
+
+    fn start_restore_job(&self, game: GameEntry, backup_path: String) {
+        let short_name = middle_elide(&game.name, 26);
+        let heading = self.say(
+            &format!("Restoring backup for {short_name}"),
+            &format!("Restaurando respaldo de {short_name}"),
+        );
+        let full_heading = self.say(
+            &format!("Restoring backup for {}", game.name),
+            &format!("Restaurando respaldo de {}", game.name),
+        );
+        let Some((id, control)) = self.spawn_backup_progress(game.install_path.clone(), heading, full_heading) else {
+            return;
+        };
+        let spanish = self.spanish;
+        std::thread::spawn(move || {
+            system::prepare_thread();
+            let outcome = saves::restore_backup(
+                std::path::Path::new(&backup_path),
+                control,
+                move |progress| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        current(|explorer| explorer.compress_progress(id, progress, spanish));
+                    });
+                },
+            );
+            system::finish_thread();
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| explorer.backup_job_done(id, true, outcome));
+            });
+        });
+    }
+
+    fn backup_job_done(&self, id: u64, restoring: bool, outcome: BackupOutcome) {
+        if outcome.cancelled {
+            self.dismiss_compress(id);
+            self.tell(self.say("Cancelled", "Cancelado"));
+            return;
+        }
+        if let Some(error) = outcome.error {
+            if let Some(job) = self.compress_jobs.borrow_mut().get_mut(&id) {
+                job.elapsed_timer.stop();
+                job.failed = true;
+                job.paused = false;
+                job.window.set_failed(true);
+                job.window.set_paused(false);
+                job.window.set_error_text(error.as_str().into());
+            }
+            self.update_taskbar_progress();
+            self.tell(error);
+            return;
+        }
+        if let Some(ref p) = outcome.path {
+            if let Some(job) = self.compress_jobs.borrow_mut().get_mut(&id) {
+                job.dest = p.clone();
+            }
+        }
+        let _ = self.finish_progress_window(
+            id,
+            outcome.path.clone(),
+            outcome.bytes,
+            outcome.bytes,
+            outcome.files,
+        );
+        if self.game_saves_win.borrow().is_some() {
+            self.refresh_game_saves_window();
+        }
+        let mut msg = if restoring {
+            self.say("Backup restored", "Respaldo restaurado")
+        } else {
+            self.say("Backup created", "Respaldo creado")
+        };
+        if !outcome.skipped.is_empty() {
+            let note = self.say(
+                &format!("{} skipped", outcome.skipped.len()),
+                &format!("{} omitidos", outcome.skipped.len()),
+            );
+            msg = format!("{msg} ({note})");
+        }
+        self.tell(msg);
     }
 
     fn sidebar(&self) -> Vec<String> {
@@ -5215,6 +5899,7 @@ impl Explorer {
         let open_with_ok = self.mode() != 1 && open_with_extension(&marked).is_some();
         window.set_can_open_with(open_with_ok);
         window.set_can_choose_app(open_with_ok && marked.len() == 1);
+        window.set_can_mod_backup(self.game_for_selection(&marked, &location).is_some());
         let can_extract = self.extract_selection().is_some();
         window.set_can_extract(can_extract);
         if can_extract {
@@ -5361,6 +6046,9 @@ impl Explorer {
                 sync_child_look(&window, &dialog.global::<Look>(), &dialog.global::<Say>());
             }
             None => {}
+        }
+        if let Some(state) = self.game_saves_win.borrow().as_ref() {
+            sync_child_look(&window, &state.window.global::<Look>(), &state.window.global::<Say>());
         }
     }
 
@@ -6114,6 +6802,9 @@ impl Explorer {
             }
             None => {}
         }
+        if let Some(state) = self.game_saves_win.borrow().as_ref() {
+            sync_child_look(&window, &state.window.global::<Look>(), &state.window.global::<Say>());
+        }
     }
 
     fn awake(&self) {
@@ -6840,6 +7531,10 @@ pub fn run() -> Result<(), slint::PlatformError> {
         game_launcher: RefCell::default(),
         game_icons: RefCell::default(),
         game_icons_pending: RefCell::default(),
+        save_store: RefCell::new(GameSaveStore::load()),
+        game_saves: RefCell::default(),
+        game_saves_turn: Cell::new(0),
+        game_saves_win: RefCell::default(),
         space_opened: Cell::new(false),
         size_stop: RefCell::new(Arc::new(AtomicBool::new(false))),
         measuring: Cell::new(false),
@@ -6943,6 +7638,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     watch(&window);
     let result = slint::run_event_loop();
     explorer.stop_games_work();
+    explorer.close_game_saves();
     explorer.close_extract_dialog();
     explorer.close_all_compress_jobs();
     explorer.close_compress_options();
@@ -7204,6 +7900,7 @@ fn connect(window: &AppWindow) {
     window.on_set_game_sort(|sort| with(|e| e.set_game_sort(sort)));
     window.on_set_game_launcher(|idx| with(|e| e.set_game_launcher(idx)));
     window.on_game_action(|id, action| with(|e| e.game_action(&id, &action)));
+    window.on_mod_backup_selected(|| with(|e| e.mod_backup_selected()));
     window.on_set_view(|i| {
         with(|e| {
             if e.mode() != 0 {

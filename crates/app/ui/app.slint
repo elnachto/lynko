@@ -20,11 +20,14 @@ export struct GameCard {
     available: bool,
     can-play: bool,
     has-mods: bool,
+    has-saves: bool,
     minecraft: bool,
     has-worlds: bool,
     has-resource-packs: bool,
     has-shaders: bool,
 }
+export struct SaveEntry { path: string, confidence: string, method: string, probable: bool }
+export struct BackupItem { path: string, kind: string, date: string, size: string, files: string }
 export struct Item { name: string, icon: image, modified: string, kind: string, size: string, marked: bool, faded: bool, gone: bool, hidden: bool, shortcut: bool }
 export struct DriveInfo { name: string, icon: image, format: string, free: string, used: float, system: bool }
 export { Block }
@@ -238,9 +241,11 @@ export component AppWindow inherits Window {
     callback invoke-shell(int);
     callback toggle-pin(string);
     callback more-options(float, float);
+    in-out property <bool> can-mod-backup;
     callback set-game-sort(int);
     callback set-game-launcher(int);
     callback game-action(string, string);
+    callback mod-backup-selected;
 
     property <length> cell-width: view == 0 ? 196px : view == 1 ? 148px : view == 2 ? 112px * Look.scale : 236px * Look.scale;
     property <length> cell-height: view < 3 ? icon-side + 24px + 34px * Look.scale : view == 3 ? 32px * Look.scale : Look.row;
@@ -1320,6 +1325,25 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                         Rectangle {
+                                            visible: card.available && card.has-saves;
+                                            width: self.visible ? saves-row.preferred-width : 0px;
+                                            height: 24px * Look.scale;
+                                            border-radius: 6px;
+                                            background: saves-touch.has-hover ? Look.selected : Look.nav;
+                                            saves-row := HorizontalLayout {
+                                                padding-left: 7px;
+                                                padding-right: 8px;
+                                                spacing: 4px;
+                                                alignment: center;
+                                                VerticalLayout { alignment: center; Glyph { side: 12px; commands: Shape.saves; } }
+                                                Text { text: Say.t("Saved games", "Partidas"); color: Look.ink; font-size: 11px * Look.scale; font-weight: 600; vertical-alignment: center; }
+                                            }
+                                            saves-touch := TouchArea {
+                                                enabled: card.available && card.has-saves && hot;
+                                                clicked => { root.game-action(card.id, "saves"); }
+                                            }
+                                        }
+                                        Rectangle {
                                             visible: card.available && card.minecraft && card.has-worlds;
                                             width: self.visible ? worlds-row.preferred-width : 0px;
                                             height: 24px * Look.scale;
@@ -1866,6 +1890,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         if root.folder-selected: Choice { text: root.selected-pinned ? Say.t("Unpin from sidebar", "Quitar de la barra lateral") : Say.t("Pin to sidebar", "Fijar en la barra lateral"); shape: root.selected-pinned ? Shape.unpin : Shape.pin; hovered => { root.menu-hover-shell = -1; root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.pin(); } }
+                        if root.can-mod-backup: Choice { text: Say.t("Back up before modding", "Respaldo antes de modear"); shape: Shape.mods; hovered => { root.menu-hover-shell = -1; root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.mod-backup-selected(); } }
                         Choice {
                             text: Say.t("Compress to", "Comprimir en");
                             shape: Shape.zip;
@@ -1976,6 +2001,7 @@ export component AppWindow inherits Window {
                         Choice { text: Say.t("Refresh", "Actualizar"); shape: Shape.reload; key: "F5"; hovered => { root.menu-hover-shell = -1; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.refresh(); } }
                         Choice { text: Say.t("Copy path", "Copiar ruta"); shape: Shape.link; key: Say.t("Ctrl+Shift+C", "Ctrl+Mayús+C"); enabled: root.plain-folder; hovered => { root.menu-hover-shell = -1; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.copy-path(); } }
                         Choice { text: Say.t("Open in Terminal", "Abrir en Terminal"); shape: Shape.terminal; enabled: root.plain-folder; hovered => { root.menu-hover-shell = -1; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.terminal(); } }
+                        if root.can-mod-backup: Choice { text: Say.t("Back up before modding", "Respaldo antes de modear"); shape: Shape.mods; enabled: root.plain-folder; hovered => { root.menu-hover-shell = -1; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.mod-backup-selected(); } }
                         Choice { text: Say.t("Properties", "Propiedades"); shape: Shape.info; key: "Alt+Enter"; enabled: root.plain-folder; hovered => { root.menu-hover-shell = -1; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.properties(); } }
                         if root.plain-folder && root.shell-items.length > 0: Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
                         if root.plain-folder: VerticalLayout {
@@ -2074,6 +2100,10 @@ export component AppWindow inherits Window {
                         if g.minecraft && g.has-worlds: Choice { text: Say.t("Worlds", "Mundos"); shape: Shape.worlds; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "worlds"); } }
                         if g.minecraft && g.has-resource-packs: Choice { text: Say.t("Resource packs", "Paquetes de recursos"); shape: Shape.packs; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "resourcepacks"); } }
                         if g.minecraft && g.has-shaders: Choice { text: "Shaders"; shape: Shape.sun; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "shaders"); } }
+                        if g.has-saves: Choice { text: Say.t("Saved games", "Partidas guardadas"); shape: Shape.saves; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "saves"); } }
+                        if !g.has-saves: Choice { text: Say.t("Set save folder...", "Elegir carpeta de partidas..."); shape: Shape.saves; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "saves"); } }
+                        if g.has-saves: Choice { text: Say.t("Back up saves", "Respaldar partidas"); shape: Shape.saves; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "backup-saves"); } }
+                        Choice { text: Say.t("Back up before modding", "Respaldo antes de modear"); shape: Shape.mods; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "backup-mods"); } }
                         if g.can-play: Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
                         if g.can-play: Choice { text: Say.t("Play", "Jugar"); shape: Shape.play; enabled: g.available; clicked => { root.close-menu(); root.game-action(g.id, "play"); } }
                         Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
@@ -3312,6 +3342,328 @@ export component ExtractRatioWindow inherits Window {
                                     spacing: 8px;
                                     Plain { text: Say.t("Cancel", "Cancelar"); clicked => { root.decide(false); } }
                                     Plain { text: Say.t("Continue", "Continuar"); strong: true; clicked => { root.decide(true); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component GameSavesWindow inherits Window {
+    in property <string> game-name;
+    in property <[SaveEntry]> save-folders;
+    in property <[BackupItem]> backups;
+    in property <string> mod-summary;
+    in property <bool> mod-confirm-open;
+    in property <bool> mod-calculating;
+    in property <string> mod-size-text;
+    in property <bool> mod-has-detected;
+    in-out property <bool> mod-include-whole;
+    in property <string> restore-confirm-path;
+    in property <string> restore-confirm-label;
+    callback open-folder(string);
+    callback confirm-save(string);
+    callback remove-save(string);
+    callback add-save-folder;
+    callback backup-saves;
+    callback prepare-mod-backup;
+    callback toggle-mod-whole(bool);
+    callback start-mod-backup;
+    callback cancel-mod-backup;
+    callback ask-restore(string, string);
+    callback confirm-restore;
+    callback cancel-restore;
+    callback dismiss;
+
+    title: root.game-name;
+    no-frame: true;
+    default-font-family: "Figtree";
+    default-font-size: Look.body;
+    background: Look.window;
+    width: 620px * Look.scale;
+    height: 540px * Look.scale;
+
+    FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                if (root.restore-confirm-path != "") {
+                    root.cancel-restore();
+                } else if (root.mod-confirm-open) {
+                    root.cancel-mod-backup();
+                } else {
+                    root.dismiss();
+                }
+                return accept;
+            }
+            return reject;
+        }
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Look.window;
+            border-width: 1px;
+            border-color: Look.line;
+            VerticalLayout {
+                Rectangle {
+                    height: 36px;
+                    WindowMoveArea {
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 52px;
+                            spacing: 8px;
+                            alignment: start;
+                            VerticalLayout { alignment: center; Glyph { side: 16px; commands: Shape.saves; } }
+                            Text {
+                                text: root.game-name + " — " + Say.t("Saved games & backups", "Partidas guardadas y respaldos");
+                                color: Look.ink;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+                    Caption { x: parent.width - 46px; y: 0px; height: 34px; shape: Shape.close; danger: true; label: Say.t("Close", "Cerrar"); clicked => { root.dismiss(); } }
+                }
+                ScrollView {
+                    vertical-stretch: 1;
+                    content-width: self.width;
+                    content-height: body.preferred-height;
+                    body := VerticalLayout {
+                        width: 100%;
+                        padding: 14px;
+                        spacing: 12px;
+                        alignment: start;
+                        Rectangle {
+                            border-radius: 12px;
+                            border-width: 1px;
+                            border-color: Look.line;
+                            background: Look.pane;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 10px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        text: Say.t("Save folders", "Carpetas de partidas");
+                                        color: Look.ink;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+                                    Plain { text: Say.t("Add folder...", "Añadir carpeta..."); clicked => { root.add-save-folder(); } }
+                                    Plain { text: Say.t("Back up saves", "Respaldar partidas"); strong: true; enabled: root.save-folders.length > 0; clicked => { root.backup-saves(); } }
+                                }
+                                if root.save-folders.length == 0: Text {
+                                    text: Say.t("No save folders detected yet. Use \"Add folder...\" to set one by hand.", "No se detectaron carpetas de partidas. Usa \"Añadir carpeta...\" para elegir una.");
+                                    color: Look.muted;
+                                    font-size: Look.small;
+                                    wrap: word-wrap;
+                                }
+                                for entry in root.save-folders: Rectangle {
+                                    border-radius: 8px;
+                                    background: Look.nav;
+                                    HorizontalLayout {
+                                        padding: 8px;
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 3px;
+                                            Text {
+                                                text: entry.path;
+                                                color: Look.ink;
+                                                font-size: Look.small;
+                                                overflow: elide;
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                alignment: start;
+                                                Rectangle {
+                                                    border-radius: 4px;
+                                                    background: entry.probable ? Look.hover : Look.selected;
+                                                    HorizontalLayout {
+                                                        padding-left: 6px;
+                                                        padding-right: 6px;
+                                                        padding-top: 1px;
+                                                        padding-bottom: 1px;
+                                                        Text {
+                                                            text: entry.confidence;
+                                                            color: entry.probable ? Look.ink : Look.accent;
+                                                            font-size: 10px * Look.scale;
+                                                            font-weight: 600;
+                                                        }
+                                                    }
+                                                }
+                                                Text {
+                                                    text: entry.method;
+                                                    color: Look.muted;
+                                                    font-size: 10px * Look.scale;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            HorizontalLayout {
+                                                spacing: 4px;
+                                                if entry.probable: Plain { text: Say.t("Confirm", "Confirmar"); clicked => { root.confirm-save(entry.path); } }
+                                                Plain { text: Say.t("Open", "Abrir"); clicked => { root.open-folder(entry.path); } }
+                                                Plain { text: Say.t("Remove", "Quitar"); clicked => { root.remove-save(entry.path); } }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            border-radius: 12px;
+                            border-width: 1px;
+                            border-color: Look.line;
+                            background: Look.pane;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 10px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 2px;
+                                        Text { text: Say.t("Safe modding snapshot", "Respaldo antes de modear"); color: Look.ink; font-weight: 700; }
+                                        Text { text: root.mod-summary; color: Look.muted; font-size: Look.small; wrap: word-wrap; }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Plain { text: Say.t("Back up before modding", "Respaldo antes de modear"); clicked => { root.prepare-mod-backup(); } }
+                                    }
+                                }
+                                if root.mod-confirm-open: Rectangle {
+                                    border-radius: 8px;
+                                    background: Look.nav;
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 8px;
+                                        Text {
+                                            text: root.mod-calculating
+                                                ? Say.t("Calculating size...", "Calculando tamaño...")
+                                                : root.mod-size-text;
+                                            color: Look.ink;
+                                            font-size: Look.small;
+                                            wrap: word-wrap;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            Rectangle {
+                                                width: 18px;
+                                                height: 18px;
+                                                border-radius: 4px;
+                                                border-width: 1px;
+                                                border-color: root.mod-include-whole ? Look.accent : Look.line;
+                                                background: root.mod-include-whole ? Look.accent : Look.pane;
+                                                if root.mod-include-whole: Glyph { side: 12px; stroke: Look.pane; commands: Shape.check; }
+                                                TouchArea {
+                                                    clicked => {
+                                                        root.mod-include-whole = !root.mod-include-whole;
+                                                        root.toggle-mod-whole(root.mod-include-whole);
+                                                    }
+                                                }
+                                            }
+                                            Text {
+                                                text: Say.t("Include whole game folder instead of only mod folders", "Incluir toda la carpeta del juego en vez de solo los mods");
+                                                color: Look.muted;
+                                                font-size: Look.small;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            alignment: end;
+                                            spacing: 8px;
+                                            Plain { text: Say.t("Cancel", "Cancelar"); clicked => { root.cancel-mod-backup(); } }
+                                            Plain {
+                                                text: Say.t("Start backup", "Iniciar respaldo");
+                                                strong: true;
+                                                enabled: !root.mod-calculating && (root.mod-has-detected || root.mod-include-whole);
+                                                clicked => { root.start-mod-backup(); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            border-radius: 12px;
+                            border-width: 1px;
+                            border-color: Look.line;
+                            background: Look.pane;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 10px;
+                                Text { text: Say.t("Backups", "Respaldos"); color: Look.ink; font-weight: 700; }
+                                if root.restore-confirm-path != "": Rectangle {
+                                    border-radius: 8px;
+                                    background: Look.nav;
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 8px;
+                                        Text {
+                                            text: root.restore-confirm-label;
+                                            color: Look.ink;
+                                            font-size: Look.small;
+                                            wrap: word-wrap;
+                                        }
+                                        HorizontalLayout {
+                                            alignment: end;
+                                            spacing: 8px;
+                                            Plain { text: Say.t("Cancel", "Cancelar"); clicked => { root.cancel-restore(); } }
+                                            Plain { text: Say.t("Restore", "Restaurar"); strong: true; clicked => { root.confirm-restore(); } }
+                                        }
+                                    }
+                                }
+                                if root.backups.length == 0: Text {
+                                    text: Say.t("No backups created yet.", "Todavía no hay respaldos.");
+                                    color: Look.muted;
+                                    font-size: Look.small;
+                                }
+                                for item in root.backups: Rectangle {
+                                    border-radius: 8px;
+                                    background: Look.nav;
+                                    HorizontalLayout {
+                                        padding: 8px;
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 2px;
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                alignment: start;
+                                                Rectangle {
+                                                    border-radius: 4px;
+                                                    background: Look.selected;
+                                                    HorizontalLayout {
+                                                        padding-left: 6px;
+                                                        padding-right: 6px;
+                                                        padding-top: 1px;
+                                                        padding-bottom: 1px;
+                                                        Text { text: item.kind; color: Look.accent; font-size: 10px * Look.scale; font-weight: 600; }
+                                                    }
+                                                }
+                                                Text { text: item.date; color: Look.ink; font-size: Look.small; font-weight: 600; vertical-alignment: center; }
+                                            }
+                                            Text { text: item.size + " · " + item.files; color: Look.muted; font-size: 10px * Look.scale; }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Plain { text: Say.t("Restore", "Restaurar"); clicked => { root.ask-restore(item.path, item.date); } }
+                                        }
+                                    }
                                 }
                             }
                         }
