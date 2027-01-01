@@ -18,7 +18,7 @@ use crate::settings::{self, Settings, WindowPos};
 use crate::system::{self, Drive, Picture, TaskbarState};
 use crate::theme::{self, Themes, Tone};
 use crate::work::{self, Change, Job, Outcome};
-use crate::{AppEntry, AppWindow, BackupItem, BatchRenameRow, BatchRenameWindow, CodeLine, CodeSpan, CompressOptionsWindow, CompressProgressWindow, DriveInfo, ExtractConflictWindow, ExtractPasswordWindow, ExtractRatioWindow, Fact, GameCard, GameSavesWindow, Item, Line, Look, Nav, Place, PreviewRow, QuickLookWindow, SaveEntry, Say, Shape, ShellEntry, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
+use crate::{AppEntry, AppWindow, BackupItem, BatchRenameRow, BatchRenameWindow, CodeLine, CodeSpan, CompressOptionsWindow, CompressProgressWindow, DriveInfo, ExtractConflictWindow, ExtractPasswordWindow, ExtractRatioWindow, Fact, GameCard, GameSavesWindow, Item, Line, Look, Nav, Place, PreviewRow, QuickLookWindow, SaveEntry, Say, ShellEntry, Shift, Shortcut, TabInfo, ThemeInfo, ToneInfo};
 use slint::platform::{Key as Pressed, WindowEvent};
 use slint::{Color, ComponentHandle, Image, Model, ModelNotify, ModelRc, ModelTracker, VecModel};
 use std::cell::{Cell, RefCell};
@@ -1161,6 +1161,9 @@ impl Explorer {
         }
         if path == COMPUTER {
             return self.icon("computer", pixels);
+        }
+        if path == GAMES {
+            return self.icon("games", pixels);
         }
         if path == DELETED {
             return self.icon("deleted", pixels);
@@ -5551,15 +5554,14 @@ impl Explorer {
         let sidebar_px = self.slot_pixels(20.0, true);
         let quick_px = self.slot_pixels(64.0, false);
         let drive_px = self.slot_pixels(48.0, false);
-        let games_shape = window.global::<Shape>().get_games();
         window.set_places(model(
             paths
                 .iter()
                 .enumerate()
                 .map(|(i, path)| Place {
                     name: self.folder_name(path).into(),
-                    icon: if path == GAMES { Image::default() } else { self.folder_icon(path, sidebar_px) },
-                    shape: if path == GAMES { games_shape.clone() } else { Default::default() },
+                    icon: self.folder_icon(path, sidebar_px),
+                    shape: Default::default(),
                     section: if i >= deleted { 3 } else if i >= computer { 2 } else { i32::from(i > 0) },
                     starts: i == 1 || i == computer || i == deleted,
                     pinned: path != GAMES && i > self.known.len() && i < computer,
@@ -5575,13 +5577,13 @@ impl Explorer {
             location.as_str()
         };
         window.set_place(paths.iter().position(|path| *path == within).map_or(-1, |i| i as i32));
-        if location == GAMES {
-            window.set_location_icon(Image::default());
-            window.set_location_shape(games_shape);
+        let location_icon = if game_crumb.is_some() {
+            self.icon("games", sidebar_px)
         } else {
-            window.set_location_icon(self.folder_icon(&location, sidebar_px));
-            window.set_location_shape(Default::default());
-        }
+            self.folder_icon(&location, sidebar_px)
+        };
+        window.set_location_icon(location_icon);
+        window.set_location_shape(Default::default());
         window.set_can_narrow(self.search_origin().is_some());
         let crumb_labels: Vec<slint::SharedString> = match &game_crumb {
             Some((_, labels)) => labels.iter().map(|s| s.as_str().into()).collect(),
@@ -6735,15 +6737,13 @@ impl Explorer {
         let Some(window) = self.window.upgrade() else { return };
         let tabs = self.tabs.borrow();
         window.set_tab_count(tabs.len() as i32);
-        let games_shape = window.global::<Shape>().get_games();
         for (i, tab) in tabs.iter().enumerate() {
             let row = self.strip.iter().position(|info| info.id == tab.id);
-            let is_games = tab.location() == GAMES;
             let info = TabInfo {
                 id: tab.id,
                 name: self.folder_name(tab.location()).into(),
-                icon: if is_games { Image::default() } else { self.folder_icon(tab.location(), self.slot_pixels(17.0, true)) },
-                shape: if is_games { games_shape.clone() } else { Default::default() },
+                icon: self.folder_icon(tab.location(), self.slot_pixels(17.0, true)),
+                shape: Default::default(),
                 active: i == self.tab.get(),
                 fresh: row.is_none() && self.strip.row_count() > 0,
                 closing: false,

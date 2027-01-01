@@ -287,6 +287,10 @@ mod tests {
             let forest = theme.drawing("folder", named_tone("forest"), false).unwrap();
             let cherry = theme.drawing("folder", named_tone("cherry"), false).unwrap();
             assert_ne!(forest, cherry);
+            let games_light = theme.drawing("games", named_tone(tone), false).unwrap();
+            let games_dark = theme.drawing("games", named_tone(tone), true).unwrap();
+            assert!(games_light.contains("viewBox=\"0 0 48 48\""));
+            assert!(games_dark.contains("viewBox=\"0 0 48 48\""));
         }
         let sized = size_svg("<svg viewBox=\"0 0 48 48\"/>", 192);
         assert!(sized.contains("width=\"192\" height=\"192\""));

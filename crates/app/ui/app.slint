@@ -1110,7 +1110,7 @@ export component AppWindow inherits Window {
                                     spacing: 10px;
                                     alignment: start;
                                     horizontal-stretch: 1;
-                                    VerticalLayout { alignment: center; Glyph { side: 22px; commands: Shape.games; } }
+                                    VerticalLayout { alignment: center; Image { width: round(22 * Look.scale) * 1px; height: round(22 * Look.scale) * 1px; source: root.location-icon; image-fit: fill; } }
                                     Text { text: Say.t("Games", "Juegos"); color: Look.ink; font-size: Look.title; font-weight: 700; vertical-alignment: center; }
                                     Text {
                                         text: root.game-cards.length == 1
