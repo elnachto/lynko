@@ -208,6 +208,10 @@ pub fn monitor_work_areas() -> Vec<(i32, i32, i32, i32)> {
     Vec::new()
 }
 
+pub fn monitor_work_area_for_window(_hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+    None
+}
+
 pub fn bring_to_front(_hwnd: isize) {}
 
 pub fn set_taskbar_progress(_hwnd: isize, _state: super::TaskbarState, _done: u64, _total: u64) {}

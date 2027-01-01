@@ -10,8 +10,9 @@ use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RE
 use windows::Win32::Globalization::{GetUserDefaultUILanguage, MultiByteToWideChar, CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
-    GetDIBits, GetDeviceCaps, GetMonitorInfoW, GetObjectW, ReleaseDC, SelectObject, BITMAP,
-    BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP, HDC, HMONITOR, LOGPIXELSX, MONITORINFO,
+    GetDIBits, GetDeviceCaps, GetMonitorInfoW, GetObjectW, MonitorFromWindow, ReleaseDC,
+    SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP, HDC, HMONITOR,
+    LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetLogicalDrives,
@@ -65,10 +66,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx, GetIconInfo,
     GetMessageW, GetWindowRect, MoveWindow, PeekMessageW, PostThreadMessageW, PrivateExtractIconsW,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, DI_NORMAL, GWLP_HWNDPARENT, HICON, ICONINFO, MSG, PM_NOREMOVE, PM_REMOVE,
-    SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WM_APP, WM_NULL, WS_CHILD,
-    WS_CLIPCHILDREN, WS_VISIBLE,
+    TranslateMessage, DI_NORMAL, GWLP_HWNDPARENT, HICON, HWND_TOP, ICONINFO, MSG, PM_NOREMOVE,
+    PM_REMOVE, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE,
+    WM_APP, WM_NULL, WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE,
 };
 
 const REMOVABLE: u32 = 2;
@@ -1984,11 +1985,44 @@ pub fn monitor_work_areas() -> Vec<(i32, i32, i32, i32)> {
     areas
 }
 
+pub fn monitor_work_area_for_window(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+    if hwnd == 0 {
+        return None;
+    }
+    unsafe {
+        let monitor = MonitorFromWindow(HWND(hwnd as *mut _), MONITOR_DEFAULTTONEAREST);
+        if monitor.is_invalid() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let r = info.rcWork;
+            return Some((r.left, r.top, r.right, r.bottom));
+        }
+    }
+    None
+}
+
 pub fn bring_to_front(hwnd: isize) {
     if hwnd == 0 {
         return;
     }
-    let _ = unsafe { SetForegroundWindow(HWND(hwnd as *mut _)) };
+    unsafe {
+        let h = HWND(hwnd as *mut _);
+        let _ = SetWindowPos(
+            h,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let _ = SetForegroundWindow(h);
+    }
 }
 
 thread_local! {

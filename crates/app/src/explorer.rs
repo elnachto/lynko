@@ -317,6 +317,7 @@ struct QuickLookState {
     row: usize,
     entry: Entry,
     turn: u64,
+    placed: bool,
     folder_size_stop: Arc<AtomicBool>,
     host: Option<system::PreviewHost>,
     host_timeout: slint::Timer,
@@ -4830,16 +4831,25 @@ impl Explorer {
     }
 
     fn quick_look(&self) {
-        if self.quick_look_win.borrow().is_some() {
-            self.close_quick_look();
-            return;
-        }
         let Some(main) = self.window.upgrade() else { return };
-        let sel = main.get_selected();
-        if sel < 0 {
+        let row = {
+            let sel = main.get_selected();
+            if sel >= 0 {
+                Some(sel as usize)
+            } else {
+                self.items.marked.borrow().iter().next().copied()
+            }
+        };
+        let Some(row) = row else { return };
+        if let Some(open_row) = self.quick_look_win.borrow().as_ref().map(|s| s.row) {
+            if open_row == row {
+                self.close_quick_look();
+                return;
+            }
+            self.load_quick_look_row(row);
+            self.position_quick_look_window(true);
             return;
         }
-        let row = sel as usize;
         let Some(entry) = self.items.entry(row) else { return };
         if entry.state != State::Here {
             return;
@@ -4862,36 +4872,92 @@ impl Explorer {
         if ql.show().is_err() {
             return;
         }
-        let child_hwnd = window_hwnd(ql.window());
-        system::set_window_owner(child_hwnd, self.owner());
-        self.place_child_window(child_hwnd, "quick_look_center", 0);
         {
             use slint::winit_030::winit::event::WindowEvent as WinitEvent;
             use slint::winit_030::{EventResult, WinitWindowAccessor};
             ql.window().on_winit_window_event(|_, event| {
-                if matches!(event, WinitEvent::Resized(_) | WinitEvent::ScaleFactorChanged { .. }) {
-                    current(|explorer| {
-                        if let Some(state) = explorer.quick_look_win.borrow().as_ref() {
-                            if let Some(host) = state.host.as_ref() {
-                                host.resize(explorer.quick_look_preview_rect(&state.window));
+                match event {
+                    WinitEvent::Focused(true) => {
+                        let _ = slint::invoke_from_event_loop(|| {
+                            current(|explorer| {
+                                if let Some(state) = explorer.quick_look_win.borrow().as_ref() {
+                                    state.window.invoke_focus_keys();
+                                }
+                            });
+                        });
+                    }
+                    WinitEvent::Resized(_) | WinitEvent::ScaleFactorChanged { .. } => {
+                        current(|explorer| {
+                            if let Some(state) = explorer.quick_look_win.borrow().as_ref() {
+                                if let Some(host) = state.host.as_ref() {
+                                    host.resize(explorer.quick_look_preview_rect(&state.window));
+                                }
                             }
+                        });
+                    }
+                    WinitEvent::RedrawRequested => {
+                        let needs_place = current(|explorer| {
+                            explorer.quick_look_win.borrow().as_ref().is_some_and(|s| !s.placed)
+                        })
+                        .unwrap_or(false);
+                        if needs_place {
+                            let _ = slint::invoke_from_event_loop(|| {
+                                current(|explorer| explorer.position_quick_look_window(false));
+                            });
                         }
-                    });
+                    }
+                    _ => {}
                 }
                 EventResult::Propagate
             });
         }
-        system::bring_to_front(child_hwnd);
         *self.quick_look_win.borrow_mut() = Some(QuickLookState {
             window: ql,
             row,
             entry,
             turn: 0,
+            placed: false,
             folder_size_stop: Arc::new(AtomicBool::new(false)),
             host: None,
             host_timeout: slint::Timer::default(),
         });
+        self.position_quick_look_window(true);
+        let _ = slint::invoke_from_event_loop(|| {
+            current(|explorer| explorer.position_quick_look_window(true));
+        });
+        slint::Timer::single_shot(Duration::from_millis(30), || {
+            current(|explorer| explorer.position_quick_look_window(false));
+        });
         self.load_quick_look_row(row);
+    }
+
+    fn position_quick_look_window(&self, force: bool) {
+        let owner = self.owner();
+        let mut slot = self.quick_look_win.borrow_mut();
+        let Some(state) = slot.as_mut() else { return };
+        if state.placed && !force {
+            return;
+        }
+        let child_hwnd = window_hwnd(state.window.window());
+        if child_hwnd == 0 {
+            return;
+        }
+        let Some((_, _, cur_w, cur_h)) = system::window_rect(child_hwnd) else { return };
+        if cur_w <= 0 || cur_h <= 0 {
+            return;
+        }
+        system::set_window_owner(child_hwnd, owner);
+        let area = system::monitor_work_area_for_window(owner)
+            .map(|a| vec![a])
+            .unwrap_or_else(system::monitor_work_areas);
+        let base = system::window_rect(owner)
+            .map(|(mx, my, mw, mh)| (mx + (mw - cur_w) / 2, my + (mh - cur_h) / 2))
+            .unwrap_or((100, 100));
+        let (tx, ty) = clamp_window_position(base, (cur_w, cur_h), &area);
+        system::set_window_position(child_hwnd, tx, ty);
+        system::bring_to_front(child_hwnd);
+        state.window.invoke_focus_keys();
+        state.placed = true;
     }
 
     fn quick_look_navigate(&self, delta: i32) {
@@ -4932,6 +4998,9 @@ impl Explorer {
         let owner = self.owner();
         if owner != 0 {
             system::bring_to_front(owner);
+        }
+        if let Some(main) = self.window.upgrade() {
+            main.invoke_focus_keys();
         }
     }
 
@@ -5116,31 +5185,62 @@ impl Explorer {
             });
         }
         if let Some((hwnd, rect, path)) = launch_shell_handler {
-            let started = system::PreviewHost::start(hwnd, rect, &path, move |ok| {
-                let _ = slint::invoke_from_event_loop(move || {
-                    current(|explorer| explorer.quick_look_shell_ready(turn, ok));
+            if hwnd == 0 {
+                let p = path.clone();
+                slint::Timer::single_shot(Duration::from_millis(30), move || {
+                    current(|explorer| explorer.start_quick_look_shell_host(turn, p));
                 });
+            } else {
+                self.start_quick_look_shell_host_with(turn, hwnd, rect, path);
+            }
+        }
+    }
+
+    fn start_quick_look_shell_host(&self, turn: u64, path: String) {
+        let target = {
+            let slot = self.quick_look_win.borrow();
+            let Some(state) = slot.as_ref() else { return };
+            if state.turn != turn {
+                return;
+            }
+            let hwnd = window_hwnd(state.window.window());
+            let rect = self.quick_look_preview_rect(&state.window);
+            (hwnd, rect)
+        };
+        self.start_quick_look_shell_host_with(turn, target.0, target.1, path);
+    }
+
+    fn start_quick_look_shell_host_with(
+        &self,
+        turn: u64,
+        hwnd: isize,
+        rect: (i32, i32, i32, i32),
+        path: String,
+    ) {
+        let started = system::PreviewHost::start(hwnd, rect, &path, move |ok| {
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| explorer.quick_look_shell_ready(turn, ok));
             });
-            if let Some(host) = started {
-                if let Some(state) = self.quick_look_win.borrow_mut().as_mut() {
-                    if state.turn == turn {
-                        state.host = Some(host);
-                        state.host_timeout.start(
-                            slint::TimerMode::SingleShot,
-                            Duration::from_millis(2500),
-                            move || {
-                                current(|explorer| explorer.quick_look_shell_ready(turn, false));
-                            },
-                        );
-                    } else {
-                        host.stop();
-                    }
+        });
+        if let Some(host) = started {
+            if let Some(state) = self.quick_look_win.borrow_mut().as_mut() {
+                if state.turn == turn {
+                    state.host = Some(host);
+                    state.host_timeout.start(
+                        slint::TimerMode::SingleShot,
+                        Duration::from_millis(2500),
+                        move || {
+                            current(|explorer| explorer.quick_look_shell_ready(turn, false));
+                        },
+                    );
                 } else {
                     host.stop();
                 }
             } else {
-                self.quick_look_shell_ready(turn, false);
+                host.stop();
             }
+        } else {
+            self.quick_look_shell_ready(turn, false);
         }
     }
 
@@ -5567,6 +5667,7 @@ impl Explorer {
         self.pictures.borrow_mut().forget_waiting();
         let location = self.location();
         if fresh {
+            window.invoke_focus_keys();
             let kept = self.keep_filter.borrow_mut().take().unwrap_or_default();
             let text = location.strip_prefix(SEARCH).unwrap_or(&kept);
             if window.get_filter() != text {

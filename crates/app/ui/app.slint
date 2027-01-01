@@ -601,7 +601,14 @@ export component AppWindow inherits Window {
         }
     }
 
+    public function focus-keys() {
+        if (!root.writing) {
+            keys.focus();
+        }
+    }
+
     keys := FocusScope {
+        init => { self.focus(); }
         focus-gained(reason) => {
             if (reason == FocusReason.tab-navigation && root.menu == 0 && !root.at-home && root.selected < 0 && root.count > 0) { root.choose(0); }
             if (reason == FocusReason.tab-navigation && root.menu != 0) { root.close-menu(); }
@@ -679,7 +686,7 @@ export component AppWindow inherits Window {
             if (event.text == Key.Home && root.count > 0) { root.move-to(0, event.modifiers.shift); return accept; }
             if (event.text == Key.End && root.count > 0) { root.move-to(root.count - 1, event.modifiers.shift); return accept; }
             if (event.text == Key.Return && root.selected >= 0) { root.open(root.selected); return accept; }
-            if (event.text == " " && root.selected >= 0 && !root.at-home && !root.show-games && !root.show-space) { root.quick-look(); return accept; }
+            if ((event.text == " " || event.text == Key.Space) && root.menu == 0 && (root.selected >= 0 || root.marked > 0) && !root.at-home && !root.show-games && !root.show-space) { root.quick-look(); return accept; }
             if (event.text == Key.Escape) {
                 if (root.filter != "") { root.filter = ""; root.filtered(""); } else { root.choose(-1); }
                 return accept;
@@ -889,7 +896,7 @@ export component AppWindow inherits Window {
                             if info.shape != "": Glyph { x: 10px; side: round(20 * Look.scale) * 1px; commands: info.shape; }
                             Text { x: 40px; width: parent.width - 47px; text: info.name; color: Look.ink; font-weight: i == root.place ? 700 : 500; overflow: elide; }
                             place-touch := TouchArea {
-                                clicked => { root.visit(i); }
+                                clicked => { root.visit(i); keys.focus(); }
                                 pointer-event(event) => {
                                     if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right && info.pinned) {
                                         root.menu-place = i;
@@ -1863,6 +1870,7 @@ export component AppWindow inherits Window {
                         }
                         Rectangle { height: 9px; Rectangle { height: 1px; background: Look.line; } }
                         Choice { text: Say.t("Open", "Abrir"); shape: Shape.open; key: "Enter"; first: true; by-key: root.menu-by-key; hovered => { root.menu-hover-shell = -1; root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.open(root.selected); } }
+                        if root.mode != 1: Choice { text: Say.t("Quick look", "Vista rápida"); shape: Shape.search; key: Say.t("Space", "Espacio"); hovered => { root.menu-hover-shell = -1; root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.quick-look(); } }
                         if root.can-open-with: Choice {
                             text: Say.t("Open with", "Abrir con");
                             shape: Shape.open;
@@ -3712,11 +3720,16 @@ export component QuickLookWindow inherits Window {
     width: 780px * Look.scale;
     height: 580px * Look.scale;
 
-    FocusScope {
+    public function focus-keys() {
+        ql-keys.focus();
+    }
+
+    ql-keys := FocusScope {
         width: 100%;
         height: 100%;
+        init => { self.focus(); }
         key-pressed(event) => {
-            if (event.text == Key.Escape || event.text == " ") { root.dismiss(); return accept; }
+            if (event.text == Key.Escape || event.text == " " || event.text == Key.Space) { root.dismiss(); return accept; }
             if (event.text == Key.Return) { root.open-current(); return accept; }
             if (event.text == Key.LeftArrow || event.text == Key.UpArrow) { root.navigate(-1); return accept; }
             if (event.text == Key.RightArrow || event.text == Key.DownArrow) { root.navigate(1); return accept; }
@@ -3805,6 +3818,7 @@ export component QuickLookWindow inherits Window {
                                 TouchArea {
                                     width: 100%;
                                     height: 100%;
+                                    clicked => { ql-keys.focus(); }
                                     scroll-event(ev) => {
                                         if (ev.delta-y > 0px) {
                                             root.zoom = min(4.0, root.zoom * 1.15);
