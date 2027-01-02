@@ -1,4 +1,5 @@
 use super::{current, model, sync_child_look, to_image, window_hwnd, Explorer};
+use crate::settings::WindowPos;
 use crate::system::{self, Holder};
 use crate::work::{name_of, Job};
 use crate::{HolderRow, InUseWindow, Look, Say};
@@ -13,6 +14,7 @@ const LONGEST_LOOK: Duration = Duration::from_millis(300);
 const LOOK_AGAIN: Duration = Duration::from_millis(700);
 const BREATH: Duration = Duration::from_millis(400);
 const PATIENCE: Duration = Duration::from_secs(4);
+const PLACE: &str = "in-use";
 const MOST_SHOWN: usize = 6;
 const MOST_HELD: usize = 50;
 
@@ -34,6 +36,7 @@ pub struct Holding {
     undoing: bool,
     found: Found,
     asked: HashMap<(u32, u64), Asked>,
+    tried: bool,
     stop: Arc<AtomicBool>,
 }
 
@@ -91,6 +94,19 @@ fn look(job: &Job) -> Option<Found> {
     Some(Found { held, holders, erasing })
 }
 
+fn check(held: &[String], erasing: bool, spanish: bool, stop: &Arc<AtomicBool>, asked: bool) {
+    let still: Vec<String> = held.iter().filter(|path| system::held(path, erasing)).cloned().collect();
+    let holders = if still.is_empty() { Vec::new() } else { system::holders(&still, spanish) };
+    let stop = Arc::clone(stop);
+    let _ = slint::invoke_from_event_loop(move || {
+        current(|explorer| {
+            if !stop.load(Ordering::Relaxed) {
+                explorer.still_held(still, holders, asked);
+            }
+        });
+    });
+}
+
 fn step(asked: Option<&Asked>) -> i32 {
     match asked {
         None => 0,
@@ -119,6 +135,11 @@ impl Explorer {
         });
         window.on_retry(|| {
             let _ = slint::invoke_from_event_loop(|| {
+                current(|explorer| explorer.retry_holding());
+            });
+        });
+        window.on_go_on(|| {
+            let _ = slint::invoke_from_event_loop(|| {
                 current(|explorer| explorer.resume_holding());
             });
         });
@@ -136,6 +157,7 @@ impl Explorer {
             undoing,
             found,
             asked: HashMap::new(),
+            tried: false,
             stop: Arc::clone(&stop),
         });
         self.show_holders();
@@ -144,37 +166,41 @@ impl Explorer {
         }
         let hwnd = window_hwnd(window.window());
         system::set_window_owner(hwnd, self.owner());
-        self.place_child_window(hwnd, "in-use", 0);
+        self.place_child_window(hwnd, PLACE, 0);
         let spanish = self.spanish;
         std::thread::spawn(move || loop {
             std::thread::sleep(LOOK_AGAIN);
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            let still: Vec<String> = held.iter().filter(|path| system::held(path, erasing)).cloned().collect();
-            let holders = if still.is_empty() { Vec::new() } else { system::holders(&still, spanish) };
-            let (free, stop) = (still.is_empty(), Arc::clone(&stop));
-            let _ = slint::invoke_from_event_loop(move || {
-                current(|explorer| {
-                    if stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    if free {
-                        explorer.resume_holding();
-                    } else {
-                        explorer.still_held(still, holders);
-                    }
-                });
-            });
-            if free {
-                return;
-            }
+            check(&held, erasing, spanish, &stop, false);
         });
     }
 
-    fn still_held(&self, held: Vec<String>, holders: Vec<Holder>) {
+    fn retry_holding(&self) {
+        let (held, erasing, stop) = {
+            let holding = self.holding.borrow();
+            let Some(holding) = holding.as_ref() else { return };
+            holding.window.set_checking(true);
+            (holding.found.held.clone(), holding.found.erasing, Arc::clone(&holding.stop))
+        };
+        let spanish = self.spanish;
+        std::thread::spawn(move || {
+            std::thread::sleep(BREATH);
+            check(&held, erasing, spanish, &stop, true);
+        });
+    }
+
+    fn still_held(&self, held: Vec<String>, holders: Vec<Holder>, asked: bool) {
         if let Some(holding) = self.holding.borrow_mut().as_mut() {
-            holding.found.held = held;
+            holding.window.set_free(held.is_empty());
+            holding.tried = !held.is_empty() && (asked || holding.tried);
+            if asked {
+                holding.window.set_checking(false);
+            }
+            if !held.is_empty() {
+                holding.found.held = held;
+            }
             holding.found.holders = holders;
         }
         self.show_holders();
@@ -190,9 +216,16 @@ impl Explorer {
             many => self.say(&format!("{first} and {} more", many - 1), &format!("{first} y {} más", many - 1)),
         };
         holding.window.set_item_name(name.into());
+        holding.window.set_action(self.go_on_words(&holding.job, holding.undoing).into());
+        let free = holding.window.get_free();
         let shown = &found.holders[..found.holders.len().min(MOST_SHOWN)];
         holding.window.set_note(
             match (found.holders.len(), shown.iter().any(|holder| holder.closes)) {
+                _ if free => self.say(
+                    "Nothing is using it now. It is still where it was",
+                    "Ya nadie lo usa. Sigue donde estaba",
+                ),
+                (1.., true) if holding.tried => self.say("It is still open here", "Todavía está abierto aquí"),
                 (0, _) => self.say(
                     "Another program has it open, and Windows does not say which",
                     "Otro programa lo tiene abierto, Windows no dice cuál",
@@ -251,18 +284,35 @@ impl Explorer {
         self.show_holders();
     }
 
+    fn go_on_words(&self, job: &Job, undoing: bool) -> String {
+        match job {
+            _ if undoing => self.say("Undo", "Deshacer"),
+            Job::Delete { .. } => self.say("Delete", "Borrar"),
+            Job::Move { .. } => self.say("Move", "Mover"),
+            Job::Rename { .. } | Job::RenameMany(_) => self.say("Rename", "Renombrar"),
+            _ => self.say("Continue", "Continuar"),
+        }
+    }
+
     fn resume_holding(&self) {
-        let Some(holding) = self.holding.borrow_mut().take() else { return };
-        holding.stop.store(true, Ordering::Relaxed);
-        let _ = holding.window.hide();
-        self.run_by_system(holding.job, holding.undoing);
+        if let Some(holding) = self.take_holding() {
+            self.run_by_system(holding.job, holding.undoing);
+        }
     }
 
     pub(super) fn close_holding(&self) {
-        if let Some(holding) = self.holding.borrow_mut().take() {
-            holding.stop.store(true, Ordering::Relaxed);
-            let _ = holding.window.hide();
+        self.take_holding();
+    }
+
+    fn take_holding(&self) -> Option<Holding> {
+        let holding = self.holding.borrow_mut().take()?;
+        holding.stop.store(true, Ordering::Relaxed);
+        if let Some((x, y, _, _)) = system::window_rect(window_hwnd(holding.window.window())) {
+            self.settings.borrow_mut().window_positions.insert(PLACE.to_string(), WindowPos { x, y });
+            self.save_soon();
         }
+        let _ = holding.window.hide();
+        Some(holding)
     }
 
     fn holder_icon(&self, program: &str, pixels: u32) -> Option<slint::Image> {

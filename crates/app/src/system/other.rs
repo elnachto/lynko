@@ -578,6 +578,8 @@ pub fn tell_frame(_frame: isize, _words: &str) -> bool {
 
 pub fn tell_frames(_words: &str) {}
 
+pub fn steady_window(_window: isize) {}
+
 pub fn frame_under_pointer() -> Option<isize> {
     None
 }

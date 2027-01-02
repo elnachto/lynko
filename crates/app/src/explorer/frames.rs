@@ -7,6 +7,7 @@ use std::time::Duration;
 
 const MOST_AT_ONCE: usize = 15;
 const MOST_TABS: usize = 100;
+const SETTLE: Duration = Duration::from_millis(150);
 const LOOK_AGAIN: Duration = Duration::from_millis(50);
 const TABS: &str = "tabs ";
 const LEAVE: &str = "leave ";
@@ -163,6 +164,28 @@ impl Explorer {
         }
     }
 
+    pub(super) fn scale_changed(&self) {
+        if self.rescaled.replace(true) {
+            return;
+        }
+        std::thread::spawn(|| {
+            std::thread::sleep(SETTLE);
+            let _ = slint::invoke_from_event_loop(|| {
+                current(|explorer| {
+                    if !explorer.moving.get() {
+                        explorer.redraw_for_scale();
+                    }
+                });
+            });
+        });
+    }
+
+    fn redraw_for_scale(&self) {
+        if self.rescaled.replace(false) {
+            self.show_look();
+        }
+    }
+
     pub(super) fn follow_drag(&self, whole: bool) {
         let own = self.owner();
         if self.moving.get() || own == 0 {
@@ -189,6 +212,7 @@ impl Explorer {
             let _ = slint::invoke_from_event_loop(move || {
                 current(|explorer| {
                     explorer.moving.set(false);
+                    explorer.redraw_for_scale();
                     if let Some(frame) = aimed.filter(|_| whole) {
                         explorer.join_window(frame);
                     }

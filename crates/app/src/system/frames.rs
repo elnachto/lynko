@@ -1,6 +1,7 @@
 use super::windows::text;
 use super::Ejected;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::mem::size_of;
 use windows::core::{w, BOOL, GUID, HSTRING, PCWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
@@ -21,10 +22,11 @@ use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, EnumWindows, FindWindowExW, GetCursorPos,
+    AllowSetForegroundWindow, CallWindowProcW, CreateWindowExW, DefWindowProcW, EnumWindows, FindWindowExW, GetCursorPos,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, RegisterClassW,
     SendMessageTimeoutW, SMTO_ABORTIFHUNG, SM_SWAPBUTTON, WINDOW_EX_STYLE, WM_COPYDATA, WM_DEVICECHANGE,
-    GWL_EXSTYLE, WNDCLASSW, WS_EX_TRANSPARENT, WS_POPUP,
+    SetWindowLongPtrW, GWLP_WNDPROC, GWL_EXSTYLE, SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS, WM_DPICHANGED, WM_NCDESTROY,
+    WM_WINDOWPOSCHANGING, WNDCLASSW, WNDPROC, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const CLASS: PCWSTR = w!("LynkoFrame");
@@ -134,6 +136,61 @@ fn in_strip(window: HWND, point: POINT) -> bool {
 fn pointer() -> Option<POINT> {
     let mut point = POINT::default();
     unsafe { GetCursorPos(&mut point) }.ok().map(|()| point)
+}
+
+thread_local! {
+    static STEADY: RefCell<HashMap<isize, isize>> = RefCell::default();
+    static SUGGESTED: Cell<Option<(isize, RECT)>> = const { Cell::new(None) };
+}
+
+unsafe extern "system" fn steady(window: HWND, message: u32, first: WPARAM, second: LPARAM) -> LRESULT {
+    let id = window.0 as isize;
+    let Some(before) = STEADY.with_borrow(|known| known.get(&id).copied()) else {
+        return unsafe { DefWindowProcW(window, message, first, second) };
+    };
+    let pass = || unsafe {
+        let before = std::mem::transmute::<isize, WNDPROC>(before);
+        CallWindowProcW(before, window, message, first, second)
+    };
+    match message {
+        WM_DPICHANGED if second.0 != 0 => {
+            let outer = SUGGESTED.replace(Some((id, unsafe { *(second.0 as *const RECT) })));
+            let result = pass();
+            SUGGESTED.set(outer);
+            result
+        }
+        WM_WINDOWPOSCHANGING if second.0 != 0 => {
+            if let Some((_, area)) = SUGGESTED.get().filter(|(wanted, _)| *wanted == id) {
+                let place = unsafe { &mut *(second.0 as *mut WINDOWPOS) };
+                if place.flags & SWP_NOMOVE != SWP_NOMOVE {
+                    (place.x, place.y) = (area.left, area.top);
+                }
+                if place.flags & SWP_NOSIZE != SWP_NOSIZE {
+                    (place.cx, place.cy) = (area.right - area.left, area.bottom - area.top);
+                }
+            }
+            pass()
+        }
+        WM_NCDESTROY => {
+            let result = pass();
+            STEADY.with_borrow_mut(|known| known.remove(&id));
+            result
+        }
+        _ => pass(),
+    }
+}
+
+pub fn steady_window(window: isize) {
+    if window == 0 || STEADY.with_borrow(|known| known.contains_key(&window)) {
+        return;
+    }
+    let handle = HWND(window as *mut _);
+    let before = unsafe { GetWindowLongPtrW(handle, GWLP_WNDPROC) };
+    if before == 0 {
+        return;
+    }
+    STEADY.with_borrow_mut(|known| known.insert(window, before));
+    unsafe { SetWindowLongPtrW(handle, GWLP_WNDPROC, steady as *const () as isize) };
 }
 
 pub fn frame_under_pointer() -> Option<isize> {

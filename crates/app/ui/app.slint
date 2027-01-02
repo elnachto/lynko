@@ -793,29 +793,34 @@ export component AppWindow inherits Window {
                     property <bool> tearing: root.tearing;
                     changed tearing => { if (self.tearing) { root.tear-started(); } }
                 }
-                if root.joining: Rectangle {
-                    x: 48px;
-                    y: 3px;
-                    width: parent.width - 48px - 144px;
-                    height: 35px;
-                    border-radius: 10px;
-                    border-width: 2px;
-                    border-color: Look.accent;
-                    background: Look.accent.with-alpha(0.12);
-                }
-                property <length> tab-width: min(210px, (header.width - 270px) / max(1, root.tab-count));
+                property <length> tab-width: min(210px, (header.width - 270px) / max(1, root.tab-count + (root.joining ? 1 : 0)));
                 WindowMoveArea {
                     TouchArea { double-clicked => { root.enlarge(); } }
                     Image { x: 14px; y: 9px; width: 28px; height: 22px; source: root.logo; }
+                }
+                Rectangle {
+                    x: 48px;
+                    y: 2px;
+                    width: (root.tab-count + 1) * header.tab-width + 10px;
+                    height: 36px;
+                    border-radius: 12px;
+                    border-width: 2px;
+                    border-color: Look.accent;
+                    background: Look.accent.with-alpha(0.12);
+                    opacity: root.joining ? 1 : 0;
+                    visible: self.opacity > 0;
+                    animate opacity { duration: Look.soft; }
                 }
                 HorizontalLayout {
                     x: 54px;
                     y: 6px;
                     width: parent.width - 200px;
-                    height: 34px;
+                    height: root.joining ? 28px : 34px;
                     alignment: start;
+                    animate height { duration: Look.soft; }
                     for info in root.tabs: TabView {
                         info: info;
+                        pill: root.joining;
                         full: header.tab-width;
                         alone: root.tab-count == 1;
                         aimed: root.drop-kind == 4 && root.drop-index == info.id;
@@ -830,6 +835,17 @@ export component AppWindow inherits Window {
                         dropped => {
                             if (root.tearing) { root.tear-tab(root.held-tab, root.held-x / 1px, root.held-y / 1px); }
                             root.held-tab = -1;
+                        }
+                    }
+                    Rectangle {
+                        width: root.joining ? header.tab-width + 2px : 0px;
+                        clip: true;
+                        animate width { duration: Look.soft; }
+                        Rectangle {
+                            x: 0px;
+                            width: max(0px, parent.width - 4px);
+                            border-radius: 8px;
+                            background: Look.accent.with-alpha(0.22);
                         }
                     }
                     Rectangle {
@@ -3402,10 +3418,14 @@ export component InUseWindow inherits Window {
     in property <bool> forcing;
     in property <[HolderRow]> rows;
     callback close-program(int);
+    in-out property <bool> free;
+    in property <bool> checking;
+    in property <string> action;
     callback retry;
+    callback go-on;
     callback cancel;
 
-    title: Say.t("File in use", "Archivo en uso");
+    title: root.free ? Say.t("File free", "Archivo libre") : Say.t("File in use", "Archivo en uso");
     no-frame: true;
     default-font-family: "Figtree";
     default-font-size: Look.body;
@@ -3418,7 +3438,7 @@ export component InUseWindow inherits Window {
         height: 100%;
         key-pressed(event) => {
             if (event.text == Key.Escape) { root.cancel(); return accept; }
-            if (event.text == Key.Return) { root.retry(); return accept; }
+            if (event.text == Key.Return) { if (root.free) { root.go-on(); } else if (!root.checking) { root.retry(); } return accept; }
             return reject;
         }
         Rectangle {
@@ -3436,8 +3456,8 @@ export component InUseWindow inherits Window {
                             padding-right: 52px;
                             spacing: 8px;
                             alignment: start;
-                            VerticalLayout { alignment: center; Glyph { side: 16px; commands: Shape.lock; } }
-                            Text { text: Say.t("File in use", "Archivo en uso"); color: Look.ink; font-weight: 600; vertical-alignment: center; }
+                            VerticalLayout { alignment: center; Glyph { side: 16px; commands: root.free ? Shape.check : Shape.lock; } }
+                            Text { text: root.free ? Say.t("File free", "Archivo libre") : Say.t("File in use", "Archivo en uso"); color: Look.ink; font-weight: 600; vertical-alignment: center; }
                         }
                     }
                     Caption { x: parent.width - 46px; y: 0px; height: 34px; shape: Shape.close; danger: true; label: Say.t("Cancel", "Cancelar"); clicked => { root.cancel(); } }
@@ -3510,7 +3530,8 @@ export component InUseWindow inherits Window {
                                     alignment: end;
                                     spacing: 8px;
                                     Plain { text: Say.t("Cancel", "Cancelar"); clicked => { root.cancel(); } }
-                                    Plain { text: Say.t("Try again", "Reintentar"); strong: true; clicked => { root.retry(); } }
+                                    if !root.free: Plain { text: root.checking ? Say.t("Checking...", "Revisando...") : Say.t("Try again", "Reintentar"); strong: true; clicked => { if (!root.checking) { root.retry(); } } }
+                                    if root.free: Plain { text: root.action; strong: true; clicked => { root.go-on(); } }
                                 }
                             }
                         }

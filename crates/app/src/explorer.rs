@@ -416,6 +416,7 @@ struct Explorer {
     copy_question: Cell<u64>,
     recent_links: RefCell<HashMap<String, String>>,
     moving: Cell<bool>,
+    rescaled: Cell<bool>,
     holding: RefCell<Option<holding::Holding>>,
     holder_icons: RefCell<HashMap<(String, u32), Option<Image>>>,
     left: Cell<bool>,
@@ -2664,6 +2665,7 @@ impl Explorer {
     }
 
     fn place_child_window(&self, hwnd: isize, kind: &str, cascade_index: usize) {
+        system::steady_window(hwnd);
         let Some((cur_x, cur_y, cur_w, cur_h)) = system::window_rect(hwnd) else { return };
         let areas = system::monitor_work_areas();
         let saved = self.settings.borrow().window_positions.get(kind).copied();
@@ -9721,6 +9723,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         copy_question: Cell::new(0),
         recent_links: RefCell::default(),
         moving: Cell::new(false),
+        rescaled: Cell::new(false),
         holding: RefCell::default(),
         holder_icons: RefCell::default(),
         left: Cell::new(false),
@@ -9830,16 +9833,21 @@ fn watch(window: &AppWindow) {
                 });
             }
             WindowEvent::Moved(_) => {
-                let _ = slint::invoke_from_event_loop(|| {
-                    current(|explorer| explorer.window_moved());
+                current(|explorer| {
+                    if !explorer.moving.get() {
+                        let _ = slint::invoke_from_event_loop(|| {
+                            current(|explorer| explorer.window_moved());
+                        });
+                    }
                 });
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 let _ = slint::invoke_from_event_loop(|| {
-                    current(|explorer| explorer.show_look());
+                    current(|explorer| explorer.scale_changed());
                 });
             }
             WindowEvent::Resized(_) => {
+                system::steady_window(window_hwnd(window));
                 let large = window.with_winit_window(|window| window.is_maximized());
                 current(|explorer| {
                     if let Some(window) = explorer.window.upgrade() {
