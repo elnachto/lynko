@@ -49,8 +49,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             appearance: "system".to_string(),
-            theme: "relief".to_string(),
-            color: "forest".to_string(),
+            theme: "classic".to_string(),
+            color: "sky".to_string(),
             program_icons: true,
             view: 4,
             sort: 0,

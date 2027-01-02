@@ -4,8 +4,8 @@ A theme is a single `.lynkotheme` file: icons plus an accent color. It is plain 
 
 | Theme | File | Color |
 | --- | --- | --- |
-| Relief (default) | `relief.lynkotheme` | Forest |
-| Classic | `classic.lynkotheme` | Sky, with a neutral window and yellow folders |
+| Classic (default) | `classic.lynkotheme` | Sky, with a neutral window and yellow folders |
+| Relief | `relief.lynkotheme` | Forest |
 | Flat | `flat.lynkotheme` | Sky |
 | Line | `line.lynkotheme` | Graphite |
 | Sticker | `sticker.lynkotheme` | Mango |

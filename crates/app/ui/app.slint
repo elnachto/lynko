@@ -793,7 +793,9 @@ export component AppWindow inherits Window {
                     property <bool> tearing: root.tearing;
                     changed tearing => { if (self.tearing) { root.tear-started(); } }
                 }
-                property <length> tab-width: min(210px, (header.width - 270px) / max(1, root.tab-count + (root.joining ? 1 : 0)));
+                property <float> lift: root.joining ? 1 : 0;
+                animate lift { duration: Look.motion ? 160ms : 0ms; easing: ease-out-quart; }
+                property <length> tab-width: min(210px, (header.width - 270px) / max(1, root.tab-count + header.lift));
                 WindowMoveArea {
                     TouchArea { double-clicked => { root.enlarge(); } }
                     Image { x: 14px; y: 9px; width: 28px; height: 22px; source: root.logo; }
@@ -801,26 +803,24 @@ export component AppWindow inherits Window {
                 Rectangle {
                     x: 48px;
                     y: 2px;
-                    width: (root.tab-count + 1) * header.tab-width + 10px;
+                    width: (root.tab-count + header.lift) * header.tab-width + 10px;
                     height: 36px;
                     border-radius: 12px;
                     border-width: 2px;
                     border-color: Look.accent;
                     background: Look.accent.with-alpha(0.12);
-                    opacity: root.joining ? 1 : 0;
-                    visible: self.opacity > 0;
-                    animate opacity { duration: Look.soft; }
+                    opacity: header.lift;
+                    visible: header.lift > 0;
                 }
                 HorizontalLayout {
                     x: 54px;
                     y: 6px;
                     width: parent.width - 200px;
-                    height: root.joining ? 28px : 34px;
+                    height: 34px - 6px * header.lift;
                     alignment: start;
-                    animate height { duration: Look.soft; }
                     for info in root.tabs: TabView {
                         info: info;
-                        pill: root.joining;
+                        lift: header.lift;
                         full: header.tab-width;
                         alone: root.tab-count == 1;
                         aimed: root.drop-kind == 4 && root.drop-index == info.id;
@@ -838,12 +838,12 @@ export component AppWindow inherits Window {
                         }
                     }
                     Rectangle {
-                        width: root.joining ? header.tab-width + 2px : 0px;
-                        clip: true;
-                        animate width { duration: Look.soft; }
+                        width: (header.tab-width + 2px) * header.lift;
+                        visible: header.lift > 0;
                         Rectangle {
                             x: 0px;
                             width: max(0px, parent.width - 4px);
+                            opacity: header.lift;
                             border-radius: 8px;
                             background: Look.accent.with-alpha(0.22);
                         }

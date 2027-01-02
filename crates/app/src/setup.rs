@@ -1,5 +1,5 @@
 use crate::settings::{self, Settings};
-use crate::theme::{named_tone, Tone};
+use crate::theme::{named_tone, Themes, Tone};
 use crate::{engine, explorer, system, Look, Say, SetupWindow};
 use slint::{ComponentHandle, Image};
 use std::path::{Path, PathBuf};
@@ -101,12 +101,13 @@ pub fn run(errand: Errand) -> Result<(), slint::PlatformError> {
     let settings = Settings::load();
     let spanish = system::spanish();
     let tone: Tone = named_tone(&settings.color);
+    let neutral = Themes::load(None, spanish).list.iter().any(|theme| theme.neutral && theme.id == settings.theme);
     let dark = match settings.appearance.as_str() {
         "light" => false,
         "dark" => true,
         _ => system::dark().unwrap_or(false),
     };
-    explorer::dress(&window.global::<Look>(), tone, dark, false);
+    explorer::dress(&window.global::<Look>(), tone, dark, neutral);
     window.global::<Look>().set_motion(system::animations());
     window.global::<Say>().set_spanish(spanish);
     window.set_logo(Image::load_from_svg_data(explorer::logo(tone).as_bytes()).unwrap_or_default());

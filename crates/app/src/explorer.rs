@@ -9555,8 +9555,9 @@ pub fn dress(look: &Look<'_>, tone: Tone, dark: bool, neutral: bool) {
 }
 
 pub fn logo(tone: Tone) -> String {
-    LOGO.replace("#0E7A57", &hex(tone.shade(tone.light - 0.22, 0.72)))
-        .replace("#2CC58C", &hex(tone.shade(tone.light, 1.0)))
+    LOGO.replace("#2F6895", &hex(tone.shade(tone.light - 0.22, 0.72)))
+        .replace("#56ACF0", &hex(tone.shade(tone.light, 1.0)))
+        .replace("#AFDCFF", &hex(tone.shade((tone.light + 0.155).min(0.95), 0.55)))
 }
 
 fn sync_child_look(main: &AppWindow, target_look: &Look<'_>, target_say: &Say<'_>) {

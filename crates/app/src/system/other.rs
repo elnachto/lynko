@@ -20,7 +20,7 @@ pub fn drives() -> Vec<Drive> {
                 system: true,
                 ..drive("Windows (C:)", "C:\\", false, "NTFS", 931, 194)
             },
-            drive("Datos (D:)", "D:\\", false, "NTFS", 465, 310),
+            drive(if spanish() { "Datos (D:)" } else { "Data (D:)" }, "D:\\", false, "NTFS", 465, 310),
             drive("Kingston (E:)", "E:\\", true, "exFAT", 58, 40),
         ];
     }

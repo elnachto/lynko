@@ -6,10 +6,10 @@
 </p>
 
 <p align="center">
-  <img alt="Estado: desarrollo temprano" src="https://img.shields.io/badge/estado-desarrollo%20temprano-2CC58C">
-  <img alt="Windows, NTFS" src="https://img.shields.io/badge/Windows-NTFS-0E7A57">
-  <img alt="Hecho en Rust" src="https://img.shields.io/badge/hecho%20en-Rust-0B2E26">
-  <img alt="Todo se queda en tu PC" src="https://img.shields.io/badge/tus%20datos-se%20quedan%20en%20tu%20PC-2CC58C">
+  <img alt="Estado: desarrollo temprano" src="https://img.shields.io/badge/estado-desarrollo%20temprano-56ACF0">
+  <img alt="Windows, NTFS" src="https://img.shields.io/badge/Windows-NTFS-2F6895">
+  <img alt="Hecho en Rust" src="https://img.shields.io/badge/hecho%20en-Rust-14283C">
+  <img alt="Todo se queda en tu PC" src="https://img.shields.io/badge/tus%20datos-se%20quedan%20en%20tu%20PC-56ACF0">
 </p>
 
 <p align="center">

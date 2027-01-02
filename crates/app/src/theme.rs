@@ -7,13 +7,14 @@ use std::path::PathBuf;
 pub const MAX_SIZE: u64 = 2 * 1024 * 1024;
 
 const BUILT_IN: [(&str, &str, &str); 6] = [
-    ("relief", "Relieve", include_str!("../../../themes/relief.lynkotheme")),
     ("classic", "Clásico", include_str!("../../../themes/classic.lynkotheme")),
+    ("relief", "Relieve", include_str!("../../../themes/relief.lynkotheme")),
     ("flat", "Plano", include_str!("../../../themes/flat.lynkotheme")),
     ("line", "Línea", include_str!("../../../themes/line.lynkotheme")),
     ("sticker", "Sticker", include_str!("../../../themes/sticker.lynkotheme")),
     ("pixel", "Píxel", include_str!("../../../themes/pixel.lynkotheme")),
 ];
+const COMPLETE: usize = 1;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Tone {
@@ -258,7 +259,7 @@ impl Themes {
         if let Some(image) = self.cache.borrow().get(&key) {
             return image.clone();
         }
-        let image = [theme, 0]
+        let image = [theme, COMPLETE]
             .into_iter()
             .filter_map(|i| self.list.get(i)?.drawing(icon, tone, dark))
             .find_map(|drawing| Image::load_from_svg_data(size_svg(&drawing, pixels).as_bytes()).ok())
@@ -280,9 +281,12 @@ mod tests {
     fn built_in_themes_load_and_follow_the_color() {
         let themes = Themes::load(None, false);
         assert_eq!(themes.list.len(), 6);
-        assert!(themes.list[1].neutral && themes.list[1].folder == Some(named_tone("sun")));
-        assert_eq!(themes.list[0].name, "Relief");
-        for (theme, tone) in themes.list.iter().zip(["forest", "sky", "sky", "graphite", "mango", "lavender"]) {
+        assert!(themes.list[0].neutral && themes.list[0].folder == Some(named_tone("sun")));
+        assert_eq!(themes.list[themes.position("nowhere")].name, "Classic");
+        let complete = &themes.list[COMPLETE];
+        assert_eq!(complete.name, "Relief");
+        assert!(themes.list.iter().all(|theme| theme.icons.keys().all(|icon| complete.icons.contains_key(icon))));
+        for (theme, tone) in themes.list.iter().zip(["sky", "forest", "sky", "graphite", "mango", "lavender"]) {
             assert_eq!(theme.tone, tone);
             let forest = theme.drawing("folder", named_tone("forest"), false).unwrap();
             let cherry = theme.drawing("folder", named_tone("cherry"), false).unwrap();
