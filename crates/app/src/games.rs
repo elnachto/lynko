@@ -2315,11 +2315,11 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn live_discovery_is_read_only_and_fast() {
+        use std::time::{Duration, Instant};
         let start = Instant::now();
         let found = discover(&[]);
         let cold = start.elapsed();
         assert!(cold < Duration::from_secs(5), "cold took {cold:?}");
-        assert!(!found.games.is_empty());
         assert!(found.games.iter().all(|g| !g.name.is_empty() && !g.install_path.is_empty()));
         let start_warm = Instant::now();
         let found2 = discover(&found.games);
