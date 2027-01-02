@@ -150,6 +150,7 @@ const STORED_EXTENSIONS: [&str; 43] = [
 
 pub struct JobControl {
     cancelled: Arc<AtomicBool>,
+    hurried: AtomicBool,
     paused: Mutex<bool>,
     changed: Condvar,
 }
@@ -158,6 +159,7 @@ impl JobControl {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             cancelled: Arc::new(AtomicBool::new(false)),
+            hurried: AtomicBool::new(false),
             paused: Mutex::new(false),
             changed: Condvar::new(),
         })
@@ -179,6 +181,14 @@ impl JobControl {
             *guard = paused;
         }
         self.changed.notify_all();
+    }
+
+    pub fn hurry(&self) {
+        self.hurried.store(true, Ordering::Release);
+    }
+
+    pub fn is_hurried(&self) -> bool {
+        self.hurried.load(Ordering::Acquire)
     }
 
     pub fn is_cancelled(&self) -> bool {

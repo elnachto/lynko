@@ -77,6 +77,7 @@ export component Plain inherits Rectangle {
     in property <string> text;
     in property <string> label: text;
     in property <bool> strong;
+    in property <bool> risky;
     in property <bool> enabled: true;
     callback clicked;
     height: 32px * Look.scale;
@@ -92,7 +93,7 @@ export component Plain inherits Rectangle {
         padding-left: 16px;
         padding-right: 16px;
         alignment: center;
-        Text { text: root.text; color: root.strong ? Look.pane : root.enabled ? Look.ink : Look.ink.mix(Look.pane, 0.45); font-weight: 600; vertical-alignment: center; }
+        Text { text: root.text; color: root.strong ? Look.pane : root.risky ? Look.danger : root.enabled ? Look.ink : Look.ink.mix(Look.pane, 0.45); font-weight: 600; vertical-alignment: center; }
     }
     touch := TouchArea {
         clicked => { Tip.hide(); if (root.enabled) { root.clicked(); } }

@@ -5,6 +5,10 @@ mod drag;
 #[cfg(windows)]
 mod files;
 #[cfg(windows)]
+mod frames;
+#[cfg(windows)]
+mod holders;
+#[cfg(windows)]
 mod install;
 #[cfg(windows)]
 mod keys;
@@ -15,7 +19,7 @@ mod pipe;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use {documents::*, drag::*, files::*, install::*, keys::*, menu::*, pipe::*, windows::*};
+pub use {documents::*, drag::*, files::*, frames::*, holders::*, install::*, keys::*, menu::*, pipe::*, windows::*};
 
 #[cfg(not(windows))]
 mod other;
@@ -38,6 +42,28 @@ pub struct Picture {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ejected {
+    Done,
+    Busy,
+    Failed,
+}
+
+pub struct RecentLink {
+    pub link: String,
+    pub target: String,
+    pub opened: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Holder {
+    pub process: u32,
+    pub started: u64,
+    pub name: String,
+    pub program: String,
+    pub closes: bool,
 }
 
 pub struct OpenWithApp {

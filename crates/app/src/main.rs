@@ -4,6 +4,7 @@ mod address;
 mod archive;
 mod batch_rename;
 mod blocks;
+mod copies;
 mod engine;
 mod explorer;
 mod extract;

@@ -1,5 +1,5 @@
 use super::finds::{inside_of, searched, Arrival, INSIDE};
-use super::{current, model, paint, virtual_place, Explorer, BY_RELEVANCE, DELETED, FOUND, GAMES, GAME_SAVES, SEARCH, SPACE, STEP};
+use super::{current, model, paint, virtual_place, Explorer, BY_RELEVANCE, DELETED, FOUND, GAMES, GAME_SAVES, RECENT, SEARCH, SPACE, STEP};
 use crate::blocks;
 use crate::engine::{self, Answer, Ask, Engine, Row};
 use crate::folder::{self, Entry, State};
@@ -126,6 +126,9 @@ impl Explorer {
                 None => label,
             });
         }
+        if path == RECENT {
+            return Some(self.say("Recent", "Recientes"));
+        }
         if path == DELETED {
             return Some(self.say("Deleted", "Borrados"));
         }
@@ -155,7 +158,7 @@ impl Explorer {
     }
 
     pub(super) fn view_above(&self, path: &str) -> Option<String> {
-        if path == GAMES || path == DELETED || path == SPACE || searched(path).is_some() {
+        if path == GAMES || path == RECENT || path == DELETED || path == SPACE || searched(path).is_some() {
             return Some(String::new());
         }
         if path.starts_with(GAME_SAVES) {
@@ -181,7 +184,7 @@ impl Explorer {
             1
         } else if searched(&location).is_some() {
             4
-        } else if location.starts_with(FOUND) {
+        } else if location.starts_with(FOUND) || location == RECENT {
             2
         } else if location.starts_with(SPACE) && location != SPACE {
             3
@@ -209,6 +212,7 @@ impl Explorer {
         window.set_descending(descending);
         window.set_games_grouped(games_grouped);
         window.set_twins(self.at_twins());
+        window.set_recent(self.location() == RECENT);
         window.set_contents(inside_of(&self.location()).is_some());
         window.set_whole(mode == 4 && !self.at_free_search());
         window.set_free_search(self.at_free_search());
@@ -359,6 +363,9 @@ impl Explorer {
         }
         if location == DELETED {
             return self.query_deleted(turn, x, y, fresh);
+        }
+        if location == RECENT {
+            return self.query_recent(at);
         }
         let finish = move |answer: Answer| {
             back(move |explorer| explorer.answered(turn, answer, x, y, fresh));
@@ -582,7 +589,8 @@ impl Explorer {
     }
 
     fn free_view(&self) -> bool {
-        self.location() == format!("{FOUND}{INSTALLERS}") || self.at_free_search()
+        let location = self.location();
+        location == RECENT || location == format!("{FOUND}{INSTALLERS}") || self.at_free_search()
     }
 
     fn downloads(&self) -> String {

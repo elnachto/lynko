@@ -1,4 +1,4 @@
-use super::{Drive, MediaMeta, MenuLocation, OpenWithApp, Picture, RegHive, RegistryApp, ShortcutTarget, TaskbarState};
+use super::{Drive, MediaMeta, MenuLocation, OpenWithApp, Picture, RecentLink, RegHive, RegistryApp, ShortcutTarget, TaskbarState};
 use std::collections::HashSet;
 use std::fs::Metadata;
 use std::mem::{size_of, zeroed};
@@ -58,7 +58,7 @@ use windows::Win32::UI::Shell::{
     SHDefExtractIconW, SHGetFileInfoW, SHGetKnownFolderPath, SHLoadIndirectString,
     SHOpenWithDialog, SHParseDisplayName, SHSimpleIDListFromPath, ShellExecuteW, ShellLink,
     TaskbarList, ASSOCF_INIT_DEFAULTTOSTAR, ASSOCF_NONE, ASSOCSTR, ASSOCSTR_FRIENDLYAPPNAME,
-    ASSOCSTR_SHELLEXTENSION, ASSOC_FILTER_RECOMMENDED, FOLDERID_LocalAppDataLow,
+    ASSOCSTR_SHELLEXTENSION, ASSOC_FILTER_RECOMMENDED, FOLDERID_LocalAppDataLow, FOLDERID_Recent, SHAddToRecentDocs, SHARD_PATHW,
     FOLDERID_ProgramData, FOLDERID_SavedGames, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
     FOS_PICKFOLDERS, KF_FLAG_DEFAULT, OAIF_EXEC, OAIF_HIDE_REGISTRATION, OPENASINFO, SHFILEINFOW,
     SHGFI_ATTRIBUTES, SHGFI_DISPLAYNAME, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES,
@@ -90,7 +90,7 @@ const REPARSE: u32 = 0x0400;
 const EPOCH_GAP: i64 = 11_644_473_600;
 const SPANISH: u16 = 0x0a;
 
-fn text(buffer: &[u16]) -> String {
+pub(super) fn text(buffer: &[u16]) -> String {
     let length = buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len());
     String::from_utf16_lossy(&buffer[..length])
 }
@@ -1610,6 +1610,57 @@ pub fn opens_with(extension: &str) -> Option<String> {
     association(extension, ASSOCSTR_FRIENDLYAPPNAME)
 }
 
+pub fn recent_links(most: usize) -> Vec<RecentLink> {
+    let Some(folder) = known_folder_path(&FOLDERID_Recent) else { return Vec::new() };
+    let Ok(items) = std::fs::read_dir(folder) else { return Vec::new() };
+    let mut links: Vec<(i64, String)> = items
+        .flatten()
+        .map(|item| (item.path().to_string_lossy().into_owned(), item))
+        .filter(|(path, _)| path.to_ascii_lowercase().ends_with(".lnk"))
+        .filter_map(|(path, item)| {
+            let opened = item.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+            Some((opened.as_secs() as i64, path))
+        })
+        .collect();
+    links.sort_by(|one, other| other.cmp(one));
+    let started = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let found = links
+        .into_iter()
+        .take(most)
+        .filter_map(|(opened, link)| read_shortcut(&link).map(|target| RecentLink { link, target, opened }))
+        .collect();
+    if started.is_ok() {
+        finish_thread();
+    }
+    found
+}
+
+fn remembers_recents() -> bool {
+    const PLACE: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");
+    let (mut value, mut size) = (1u32, size_of::<u32>() as u32);
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PLACE,
+            w!("Start_TrackDocs"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&mut size),
+        )
+    };
+    read.is_err() || value != 0
+}
+
+fn remember_recent(path: &str) {
+    let end = crate::folder::extension(path);
+    let plain = !matches!(end.as_str(), "" | "exe" | "com" | "bat" | "cmd" | "msi" | "lnk" | "url" | "scr" | "ps1");
+    if plain && remembers_recents() && std::path::Path::new(path).is_file() {
+        let wide = HSTRING::from(path);
+        unsafe { SHAddToRecentDocs(SHARD_PATHW.0 as u32, Some(wide.as_ptr().cast())) };
+    }
+}
+
 pub fn shortcut_target(path: &str) -> Option<ShortcutTarget> {
     let started = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let target = read_shortcut(path);
@@ -1649,11 +1700,12 @@ pub fn open(path: &str) {
         ShellExecuteW(
             None,
             w!("open"),
-            &HSTRING::from(path),
+            &HSTRING::from(path.as_str()),
             None,
             &HSTRING::from(folder),
             SW_SHOWNORMAL,
         );
+        remember_recent(&path);
     });
 }
 
@@ -3062,14 +3114,129 @@ pub fn game_art(art_path: Option<&str>, exe_path: Option<&str>, size: u32) -> Op
     None
 }
 
+pub(super) fn long(path: &str) -> HSTRING {
+    if path.len() < 240 || path.starts_with("\\\\?\\") {
+        return HSTRING::from(path);
+    }
+    match path.strip_prefix("\\\\") {
+        Some(share) => HSTRING::from(format!("\\\\?\\UNC\\{share}")),
+        None if path.as_bytes().get(1) == Some(&b':') => HSTRING::from(format!("\\\\?\\{path}")),
+        None => HSTRING::from(path),
+    }
+}
+
+pub fn copy_file(from: &std::path::Path, to: &std::path::Path, going: &mut dyn FnMut(u64) -> bool) -> std::io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{
+        CopyFileExW, COPYFILE_FLAGS, COPY_FILE_ALLOW_DECRYPTED_DESTINATION, COPY_FILE_FAIL_IF_EXISTS,
+        COPY_FILE_NO_BUFFERING, COPYPROGRESSROUTINE_PROGRESS, LPPROGRESS_ROUTINE_CALLBACK_REASON, PROGRESS_CANCEL,
+        PROGRESS_CONTINUE,
+    };
+    const LARGE: u64 = 256 << 20;
+    struct Watcher<'a>(&'a mut dyn FnMut(u64) -> bool);
+    unsafe extern "system" fn moved(
+        _total: i64,
+        done: i64,
+        _stream: i64,
+        _stream_done: i64,
+        _number: u32,
+        _reason: LPPROGRESS_ROUTINE_CALLBACK_REASON,
+        _source: HANDLE,
+        _target: HANDLE,
+        data: *const std::ffi::c_void,
+    ) -> COPYPROGRESSROUTINE_PROGRESS {
+        let watcher = unsafe { &mut *(data as *mut Watcher) };
+        if (watcher.0)(done.max(0) as u64) { PROGRESS_CONTINUE } else { PROGRESS_CANCEL }
+    }
+    let large = std::fs::metadata(from).is_ok_and(|data| data.len() >= LARGE);
+    let mut flags = COPY_FILE_FAIL_IF_EXISTS.0 | COPY_FILE_ALLOW_DECRYPTED_DESTINATION.0;
+    if large {
+        flags |= COPY_FILE_NO_BUFFERING.0;
+    }
+    let mut watcher = Watcher(going);
+    unsafe {
+        CopyFileExW(
+            &long(&from.to_string_lossy()),
+            &long(&to.to_string_lossy()),
+            Some(moved),
+            Some((&raw mut watcher).cast()),
+            None,
+            COPYFILE_FLAGS(flags),
+        )
+    }
+    .map_err(io_error)
+}
+
+fn io_error(error: windows::core::Error) -> std::io::Error {
+    let code = error.code().0 as u32;
+    if code & 0xFFFF_0000 == 0x8007_0000 {
+        std::io::Error::from_raw_os_error((code & 0xFFFF) as i32)
+    } else {
+        std::io::Error::from(error)
+    }
+}
+
+pub fn remove_part(path: &std::path::Path) -> std::io::Result<()> {
+    let wide = long(&path.to_string_lossy());
+    let _ = unsafe { SetFileAttributesW(&wide, FILE_ATTRIBUTE_NORMAL) };
+    std::fs::remove_file(path)
+}
+
+pub fn dress_folder(from: &std::path::Path, to: &std::path::Path) {
+    const KEPT: u32 = 0x7;
+    const NONE: u32 = u32::MAX;
+    let (source, target) = (long(&from.to_string_lossy()), long(&to.to_string_lossy()));
+    let (wanted, there) = unsafe { (GetFileAttributesW(&source), GetFileAttributesW(&target)) };
+    if wanted != NONE && there != NONE && wanted & KEPT & !there != 0 {
+        let _ = unsafe { SetFileAttributesW(&target, FILE_FLAGS_AND_ATTRIBUTES(there & 0x27 | wanted & KEPT)) };
+    }
+}
+
+pub struct Fresh {
+    file: std::fs::File,
+    room: Vec<u8>,
+    start: usize,
+    from: usize,
+    length: usize,
+    ended: bool,
+}
+
+pub fn open_fresh(path: &std::path::Path) -> std::io::Result<Fresh> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const NO_BUFFERING: u32 = 0x2000_0000;
+    const PAGE: usize = 4096;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(NO_BUFFERING).open(path)?;
+    let room = vec![0u8; Fresh::CHUNK + PAGE];
+    let start = room.as_ptr().align_offset(PAGE);
+    Ok(Fresh {
+        file,
+        room,
+        start,
+        from: 0,
+        length: 0,
+        ended: false,
+    })
+}
+
+impl Fresh {
+    const CHUNK: usize = 1 << 20;
+}
+
+impl std::io::Read for Fresh {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.from == self.length && !self.ended {
+            self.length = self.file.read(&mut self.room[self.start..self.start + Self::CHUNK])?;
+            self.from = 0;
+            self.ended = self.length < Self::CHUNK;
+        }
+        let length = out.len().min(self.length - self.from);
+        let at = self.start + self.from;
+        out[..length].copy_from_slice(&self.room[at..at + length]);
+        self.from += length;
+        Ok(length)
+    }
+}
+
 pub fn rename_new(from: &str, to: &str) -> std::io::Result<()> {
     use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
-    let long = |path: &str| {
-        if path.len() > 240 && path.as_bytes().get(1) == Some(&b':') {
-            HSTRING::from(format!("\\\\?\\{path}"))
-        } else {
-            HSTRING::from(path)
-        }
-    };
     unsafe { MoveFileExW(&long(from), &long(to), MOVE_FILE_FLAGS(0)) }.map_err(std::io::Error::from)
 }

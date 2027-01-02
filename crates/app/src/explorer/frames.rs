@@ -1,10 +1,17 @@
-use super::{clamp_window_position, current, Explorer, Tab, DELETED, GAMES, GAME_SAVES, SPACE, STEP};
+use super::{clamp_window_position, current, Explorer, Tab, DELETED, GAMES, GAME_SAVES, HOME, RECENT, SPACE, STEP};
 use crate::folder::{self, Entry};
 use crate::settings::Settings;
 use crate::system;
 use slint::{ComponentHandle, Model, PhysicalPosition};
+use std::time::Duration;
 
 const MOST_AT_ONCE: usize = 15;
+const MOST_TABS: usize = 100;
+const LOOK_AGAIN: Duration = Duration::from_millis(50);
+const TABS: &str = "tabs ";
+const LEAVE: &str = "leave ";
+const HINT_ON: &str = "hint on";
+const HINT_OFF: &str = "hint off";
 const AT: &str = "--at";
 
 #[derive(Default, Debug, PartialEq)]
@@ -38,11 +45,66 @@ fn unquoted(word: String) -> String {
     }
 }
 
-fn known_place(path: &str) -> bool {
-    path == GAMES || path == DELETED || path == SPACE || path.starts_with(GAME_SAVES)
+fn hint(frame: Option<isize>, words: &str) {
+    if let Some(frame) = frame {
+        system::tell_frame(frame, words);
+    }
 }
 
-fn open_window(location: String, at: Option<(i32, i32)>) {
+fn pack(tabs: &[Tab]) -> String {
+    let carried: Vec<(&[String], usize)> = tabs.iter().map(|tab| (tab.past.as_slice(), tab.position)).collect();
+    format!("{TABS}{}", serde_json::to_string(&carried).unwrap_or_default())
+}
+
+fn unpack(words: &str) -> Option<Vec<(Vec<String>, usize)>> {
+    let tabs: Vec<(Vec<String>, usize)> = serde_json::from_str(words.strip_prefix(TABS)?).ok()?;
+    let fine = !tabs.is_empty() && tabs.len() <= MOST_TABS && tabs.iter().all(|(past, position)| *position < past.len());
+    fine.then_some(tabs)
+}
+
+fn alike(one: Option<(i32, i32)>, other: Option<(i32, i32)>) -> bool {
+    one.zip(other).is_some_and(|(one, other)| (one.0 - other.0).abs() <= 4 && (one.1 - other.1).abs() <= 4)
+}
+
+pub fn leave_message(root: &str) -> String {
+    format!("{LEAVE}{root}")
+}
+
+pub fn heard(words: String) -> bool {
+    let tabs = unpack(&words);
+    if tabs.is_none() && words != HINT_ON && words != HINT_OFF && words != system::DRIVES_CHANGED && !words.starts_with(LEAVE) {
+        return false;
+    }
+    if !alive() {
+        return false;
+    }
+    let _ = slint::invoke_from_event_loop(move || {
+        current(|explorer| {
+            if let Some(tabs) = tabs {
+                explorer.take_tabs(tabs);
+            } else if words == system::DRIVES_CHANGED {
+                explorer.drives_changed();
+            } else if let Some(root) = words.strip_prefix(LEAVE) {
+                explorer.leave_drive(root);
+            } else if let Some(window) = explorer.window.upgrade() {
+                window.set_joining(words == HINT_ON);
+            }
+        });
+    });
+    true
+}
+
+fn alive() -> bool {
+    let alive = std::cell::Cell::new(false);
+    current(|explorer| alive.set(!explorer.left.get()));
+    alive.get()
+}
+
+fn known_place(path: &str) -> bool {
+    path == GAMES || path == RECENT || path == DELETED || path == SPACE || path.starts_with(GAME_SAVES)
+}
+
+pub(super) fn open_window(location: String, at: Option<(i32, i32)>) {
     std::thread::spawn(move || {
         let Ok(program) = std::env::current_exe() else { return };
         let mut command = std::process::Command::new(program);
@@ -77,9 +139,85 @@ impl Explorer {
         if self.tabs.borrow().len() < 2 {
             return;
         }
+        let carried = pack(&self.tabs.borrow()[tab..=tab]);
         let location = self.tabs.borrow()[tab].location().to_string();
-        open_window(location, Some(self.screen_point(x - 130.0, y - 22.0)));
-        self.close_tab(tab);
+        let at = self.screen_point(x - 130.0, y - 22.0);
+        std::thread::spawn(move || {
+            let joined = system::frame_under_pointer().is_some_and(|frame| system::tell_frame(frame, &carried));
+            if !joined {
+                open_window(location, Some(at));
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| {
+                    if let Some(tab) = explorer.position_of(id) {
+                        explorer.close_tab(tab);
+                    }
+                });
+            });
+        });
+    }
+
+    pub(super) fn window_moved(&self) {
+        if !self.moving.get() && !self.left.get() {
+            self.follow_drag(true);
+        }
+    }
+
+    pub(super) fn follow_drag(&self, whole: bool) {
+        let own = self.owner();
+        if self.moving.get() || own == 0 {
+            return;
+        }
+        self.moving.set(true);
+        std::thread::spawn(move || {
+            let shape = system::window_shape(own);
+            let mut aimed: Option<isize> = None;
+            let mut given_up = false;
+            while system::pointer_held() {
+                given_up |= system::escape_held();
+                let aim = (!given_up && (!whole || system::holds_own_strip(own) && alike(shape, system::window_shape(own))))
+                    .then(system::frame_under_pointer)
+                    .flatten();
+                if aim != aimed {
+                    hint(aimed, HINT_OFF);
+                    hint(aim, HINT_ON);
+                    aimed = aim;
+                }
+                std::thread::sleep(LOOK_AGAIN);
+            }
+            hint(aimed, HINT_OFF);
+            let _ = slint::invoke_from_event_loop(move || {
+                current(|explorer| {
+                    explorer.moving.set(false);
+                    if let Some(frame) = aimed.filter(|_| whole) {
+                        explorer.join_window(frame);
+                    }
+                });
+            });
+        });
+    }
+
+    fn join_window(&self, frame: isize) {
+        let carried = pack(&self.tabs.borrow());
+        std::thread::spawn(move || {
+            if system::tell_frame(frame, &carried) {
+                let _ = slint::invoke_from_event_loop(|| {
+                    current(|explorer| explorer.leave());
+                });
+            }
+        });
+    }
+
+    fn take_tabs(&self, carried: Vec<(Vec<String>, usize)>) {
+        for (past, position) in carried {
+            let mut tab = Tab::new(self.next_id(), HOME);
+            tab.position = position;
+            tab.past = past;
+            self.tabs.borrow_mut().push(tab);
+        }
+        self.tab.set(self.tabs.borrow().len() - 1);
+        self.load(0.0, STEP, true);
+        system::bring_to_front(self.owner());
     }
 
     pub(super) fn move_tab(&self, id: i32, to: i32) {
@@ -181,6 +319,17 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tabs_travel_with_their_history() {
+        let tab = Tab { id: 4, past: vec!["".into(), "C:\\Viajes".into()], position: 1 };
+        let packed = pack(&[tab]);
+        assert_eq!(unpack(&packed), Some(vec![(vec!["".to_string(), "C:\\Viajes".to_string()], 1)]));
+        for wrong in ["tabs []", "tabs [[[],0]]", "tabs [[[\"a\"],1]]", "tabs x", "hint on"] {
+            assert!(unpack(wrong).is_none(), "{wrong}");
+        }
+        assert!(alike(Some((800, 600)), Some((801, 600))) && !alike(Some((800, 600)), Some((700, 600))) && !alike(None, None));
+    }
 
     #[test]
     fn reads_what_a_new_window_should_show() {

@@ -38,7 +38,7 @@ pub fn list(folder: &str) -> std::io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for item in std::fs::read_dir(folder)?.flatten() {
         let Ok(data) = item.metadata() else { continue };
-        if system::system_file(&data) {
+        if system::system_file(&data) || item.file_name().to_str().is_some_and(crate::copies::unfinished) {
             continue;
         }
         let is_folder = if data.is_symlink() {

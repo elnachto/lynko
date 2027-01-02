@@ -66,8 +66,11 @@ Lynko lee directamente la tabla de archivos de NTFS en vez de recorrer carpeta p
 
 ### Para el día a día
 
-- **Pestañas y ventanas.** Cambia las pestañas de orden o arrastra una hacia afuera para abrirla en su propia ventana.
+- **Pestañas y ventanas.** Cambia las pestañas de orden, arrastra una hacia afuera para abrirla en su propia ventana, o suéltala sobre otra ventana de Lynko para volver a unirlas.
 - **Copia, mueve, renombra y borra,** con deshacer, arrastrar y soltar con otros programas, y protección para las carpetas del sistema.
+- **Copias bajo tu control.** Pausa, sigue, cancela, ponlas en cola y verifica cada byte al terminar. Un archivo con problemas no frena a los demás, y si el disco se llena o se desconecta, la copia espera en vez de fallar.
+- **Archivos en uso.** Si un programa tiene abierto un archivo, Lynko te dice cuál es y te ofrece cerrarlo.
+- **Recientes y memorias USB.** Lo último que abriste en un solo lugar, y un botón para expulsar cada memoria.
 - **Renombra muchos elementos a la vez,** viendo cada nombre nuevo antes de aplicarlo.
 - **Vista rápida** con la barra espaciadora: imágenes, texto y código, carpetas, archivos comprimidos y las vistas previas que Windows tiene para otros tipos.
 - **Comprime y extrae** ZIP, 7Z y TAR, con pausa y con contraseña al extraer.
@@ -166,7 +169,8 @@ Hasta dónde puede mirar atrás después de estar cerrado depende del tamaño de
 - Leer la tabla de archivos NTFS necesita permisos de administrador (se piden solo al usar la búsqueda en todo el equipo, Espacio, seguimiento de borrados en vivo o la herramienta de terminal).
 - No busca dentro de PDF escaneados sin texto, documentos con contraseña ni archivos que solo están en la nube.
 - El instalador no está firmado, así que Windows muestra un editor desconocido.
-- Todavía no hay vista con dos carpetas lado a lado, y las copias no se pueden pausar.
+- Todavía no hay vista con dos carpetas lado a lado.
+- Al mover entre discos, o al copiar a carpetas que piden permiso de administrador, todavía sale la ventana de copia de Windows.
 - No extrae archivos RAR.
 - Por ahora se probó en una sola PC con Windows 11.
 
@@ -177,9 +181,10 @@ Hasta dónde puede mirar atrás después de estar cerrado depende del tamaño de
 - [x] Espacio, archivos repetidos y búsqueda dentro de documentos
 - [x] Juegos, partidas guardadas y mods
 - [x] Instalador y servicio lector en segundo plano
-- [ ] Decir qué programa está usando un archivo y ofrecer cerrarlo
-- [ ] Copias que se puedan pausar, seguir, poner en cola y verificar
-- [ ] Dos carpetas lado a lado, archivos recientes, expulsar USB, volver a unir pestañas y diseños de ventana
+- [x] Decir qué programa está usando un archivo y ofrecer cerrarlo
+- [x] Copias que se puedan pausar, seguir, poner en cola y verificar
+- [x] Archivos recientes, expulsar USB y volver a unir pestañas
+- [ ] Dos carpetas lado a lado y diseños de ventana
 - [ ] Ordenar archivos en lenguaje natural, siempre con vista previa y deshacer
 - [ ] Encontrar archivos describiéndolos, con IA en la PC o pidiendo permiso antes de enviar algo
 - [ ] Un instalador firmado para descargar

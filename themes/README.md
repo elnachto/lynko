@@ -50,7 +50,7 @@ A theme is a single `.lynkotheme` file: icons plus an accent color. It is plain 
 - Places of Windows: `computer`, `desktop`, `downloads`, `documents`, `pictures`, `music`, `videos`
 - Storage: `drive`, `drive-system` (where Windows is installed), `usb`
 - Files: `document`, `spreadsheet`, `presentation`, `pdf`, `text`, `archive`, `code`, `audio`, `video`, `image`, `application`, `theme`
-- Other places and groups: `home`, `deleted`, `space`, `games`, `saves`, `apps`, `duplicates`, `ghost-folder`, `ghost-file`
+- Other places and groups: `home`, `recent`, `deleted`, `space`, `games`, `saves`, `apps`, `duplicates`, `ghost-folder`, `ghost-file`
 
 File icons are only used when "File icons" is set to Lynko. By default each file shows the icon of the program that opens it.
 

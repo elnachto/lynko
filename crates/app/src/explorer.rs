@@ -1,6 +1,9 @@
+mod copying;
 mod drags;
 mod finds;
 mod frames;
+mod holding;
+mod recents;
 mod many;
 mod views;
 
@@ -35,6 +38,7 @@ const COMPUTER: &str = ":computer";
 const GAMES: &str = ":games";
 const GAME_SAVES: &str = ":games-saves:";
 const DELETED: &str = ":deleted";
+const RECENT: &str = ":recent";
 const SPACE: &str = ":space";
 const FOUND: &str = ":found:";
 const SEARCH: &str = ":search:";
@@ -240,6 +244,9 @@ struct CompressJobState {
     hovered: bool,
     placed: bool,
     user_moved: bool,
+    kept: bool,
+    lap: Duration,
+    lap_done: u64,
     auto_close: slint::Timer,
     elapsed_timer: slint::Timer,
 }
@@ -405,6 +412,13 @@ struct Explorer {
     open_with_ids: RefCell<(String, Vec<String>)>,
     compress_next_id: Cell<u64>,
     compress_jobs: RefCell<HashMap<u64, CompressJobState>>,
+    copies: RefCell<HashMap<u64, copying::Copying>>,
+    copy_question: Cell<u64>,
+    recent_links: RefCell<HashMap<String, String>>,
+    moving: Cell<bool>,
+    holding: RefCell<Option<holding::Holding>>,
+    holder_icons: RefCell<HashMap<(String, u32), Option<Image>>>,
+    left: Cell<bool>,
     compress_options: RefCell<Option<CompressOptionsState>>,
     archive_cache: RefCell<HashMap<(String, u64, i64), Option<ArchiveFormat>>>,
     extract_dialog: RefCell<Option<ExtractDialogState>>,
@@ -1162,6 +1176,9 @@ impl Explorer {
         if path == GAMES || path.starts_with(GAME_SAVES) {
             return self.icon("games", pixels);
         }
+        if path == RECENT {
+            return self.icon("recent", pixels);
+        }
         if path == DELETED {
             return self.icon("deleted", pixels);
         }
@@ -1913,6 +1930,9 @@ impl Explorer {
                 hovered: false,
                 placed: false,
                 user_moved: false,
+                kept: false,
+                lap: Duration::ZERO,
+                lap_done: 0,
                 auto_close: slint::Timer::default(),
                 elapsed_timer,
             },
@@ -2034,6 +2054,7 @@ impl Explorer {
         sync_child_look(&main_window, &dialog.global::<Look>(), &dialog.global::<Say>());
         dialog.set_item_name(item_name.into());
         dialog.set_is_folder(is_folder);
+        dialog.set_copying(self.compress_jobs.borrow().get(&job_id).is_some_and(|job| job.kind == "copy"));
         dialog.set_apply_all(false);
         dialog.on_decide(|code| {
             current(|explorer| explorer.answer_extract_conflict(code));
@@ -2613,6 +2634,9 @@ impl Explorer {
                 hovered: false,
                 placed: false,
                 user_moved: false,
+                kept: false,
+                lap: Duration::ZERO,
+                lap_done: 0,
                 auto_close: slint::Timer::default(),
                 elapsed_timer,
             },
@@ -2679,7 +2703,7 @@ impl Explorer {
         if !hovered {
             job.window.set_title_hovered(false);
         }
-        if job.finished && !job.failed {
+        if job.finished && !job.failed && !job.kept {
             if hovered {
                 job.auto_close.stop();
             } else {
@@ -2770,6 +2794,9 @@ impl Explorer {
         };
         self.dismiss_compress(id);
         let Some((dest, target_path)) = target else { return };
+        if self.left.get() {
+            return frames::open_window(dest, None);
+        }
         if let Some(path) = target_path {
             *self.wanted.borrow_mut() = HashSet::from([path]);
         }
@@ -2933,9 +2960,9 @@ impl Explorer {
                     })
                     .unwrap_or(0.0)
             };
-            let elapsed_secs = elapsed.as_secs_f64();
+            let elapsed_secs = elapsed.saturating_sub(job.lap).as_secs_f64();
             let raw_avg = if elapsed_secs >= 0.4 {
-                progress.done as f64 / elapsed_secs
+                progress.done.saturating_sub(job.lap_done) as f64 / elapsed_secs
             } else {
                 cur_speed
             };
@@ -3009,7 +3036,9 @@ impl Explorer {
             } else {
                 String::new()
             };
-            let ratio_text = if job.extracting {
+            let ratio_text = if job.kind == "copy" {
+                String::new()
+            } else if job.extracting {
                 format_extracted_written(progress.written, spanish)
             } else {
                 format_compression_ratio(progress.done, progress.written, spanish)
@@ -3047,6 +3076,11 @@ impl Explorer {
         }
         job.control.cancel();
         job.window.set_cancelling(true);
+        let copying = job.kind == "copy";
+        drop(jobs);
+        if copying {
+            self.drop_copy_question(id);
+        }
     }
 
     fn dismiss_compress(&self, id: u64) {
@@ -3066,6 +3100,9 @@ impl Explorer {
             }
             system::set_taskbar_progress(hwnd, TaskbarState::None, 0, 0);
             let _ = job.window.hide();
+            if job.finished || job.failed {
+                self.copies.borrow_mut().remove(&id);
+            }
         }
         self.update_taskbar_progress();
     }
@@ -6513,14 +6550,33 @@ impl Explorer {
         heading: String,
         full_heading: String,
     ) -> Option<(u64, Arc<JobControl>)> {
+        let id = self.next_job();
+        let control = JobControl::new();
+        self.spawn_progress("backup", id, Arc::clone(&control), dest, (heading, full_heading))?;
+        Some((id, control))
+    }
+
+    fn next_job(&self) -> u64 {
+        let id = self.compress_next_id.get() + 1;
+        self.compress_next_id.set(id);
+        id
+    }
+
+    fn spawn_progress(
+        &self,
+        kind: &'static str,
+        id: u64,
+        control: Arc<JobControl>,
+        dest: String,
+        (heading, full_heading): (String, String),
+    ) -> Option<()> {
         let main = self.window.upgrade()?;
         let progress_win = CompressProgressWindow::new().ok()?;
         sync_child_look(&main, &progress_win.global::<Look>(), &progress_win.global::<Say>());
-        let id = self.compress_next_id.get() + 1;
-        self.compress_next_id.set(id);
-        let details_open = self.settings.borrow().progress_details.get("backup").copied().unwrap_or(false);
+        let details_open = self.settings.borrow().progress_details.get(kind).copied().unwrap_or(false);
         progress_win.set_extracting(true);
-        progress_win.set_backup(true);
+        progress_win.set_backup(kind == "backup");
+        progress_win.set_copying(kind == "copy");
         progress_win.set_heading(heading.clone().into());
         progress_win.set_full_heading(full_heading.clone().into());
         progress_win.set_calculating(true);
@@ -6559,9 +6615,8 @@ impl Explorer {
         let child_hwnd = window_hwnd(progress_win.window());
         system::set_window_owner(child_hwnd, self.owner());
         let cascade = self.compress_jobs.borrow().len();
-        self.place_child_window(child_hwnd, "backup", cascade);
+        self.place_child_window(child_hwnd, kind, cascade);
         attach_progress_window_events(progress_win.window(), id);
-        let control = JobControl::new();
         let elapsed_timer = slint::Timer::default();
         elapsed_timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
             current(|explorer| explorer.tick_compress_elapsed(id));
@@ -6570,13 +6625,13 @@ impl Explorer {
             id,
             CompressJobState {
                 window: progress_win,
-                kind: "backup",
+                kind,
                 extracting: true,
                 dest,
                 target_path: None,
                 base_heading: heading,
                 full_heading,
-                control: Arc::clone(&control),
+                control,
                 active_elapsed: Duration::ZERO,
                 resumed_at: Some(Instant::now()),
                 samples: VecDeque::new(),
@@ -6594,6 +6649,9 @@ impl Explorer {
                 hovered: false,
                 placed: false,
                 user_moved: false,
+                kept: false,
+                lap: Duration::ZERO,
+                lap_done: 0,
                 auto_close: slint::Timer::default(),
                 elapsed_timer,
             },
@@ -6606,7 +6664,7 @@ impl Explorer {
             });
         });
         self.update_taskbar_progress();
-        Some((id, control))
+        Some(())
     }
 
     fn start_backup_job(&self, game: GameEntry, kind: BackupKind, folders: Vec<String>) {
@@ -6742,7 +6800,7 @@ impl Explorer {
     }
 
     fn sidebar(&self) -> Vec<String> {
-        let mut paths = vec![HOME.to_string()];
+        let mut paths = vec![HOME.to_string(), RECENT.to_string()];
         paths.extend(self.known.iter().map(|known| known.path.clone()));
         if !self.games.borrow().is_empty() {
             paths.push(GAMES.to_string());
@@ -6783,9 +6841,10 @@ impl Explorer {
                     name: self.folder_name(path).into(),
                     icon: self.folder_icon(path, sidebar_px),
                     shape: Default::default(),
-                    section: if i >= deleted { 3 } else if i >= computer { 2 } else { i32::from(i > 0) },
-                    starts: i == 1 || i == computer || i == deleted,
-                    pinned: path != GAMES && i > self.known.len() && i < computer,
+                    section: if i >= deleted { 3 } else if i >= computer { 2 } else { i32::from(i > 1) },
+                    starts: i == 2 || i == computer || i == deleted,
+                    pinned: path != GAMES && i > self.known.len() + 1 && i < computer,
+                    ejects: self.ejectable(path),
                 })
                 .collect(),
         ));
@@ -6837,6 +6896,7 @@ impl Explorer {
                     }
                     .into(),
                     system: drive.system,
+                    ejects: drive.removable,
                     used: 1.0 - drive.free as f32 / drive.total.max(1) as f32,
                 })
                 .collect(),
@@ -6900,7 +6960,7 @@ impl Explorer {
         self.show_frame();
         if fresh {
             self.close_many();
-            self.other_sort.set(if location == DELETED {
+            self.other_sort.set(if location == DELETED || location == RECENT {
                 (1, true)
             } else if finds::searched(&location).is_some() {
                 (BY_RELEVANCE, false)
@@ -7397,6 +7457,9 @@ impl Explorer {
         window.set_plan(self.plan.get());
         let message = match (count, filter.is_empty()) {
             (0, true) if mode == 1 => self.say("Nothing deleted yet", "Todavía no hay nada borrado"),
+            (0, true) if self.location() == RECENT => {
+                self.say("The files you open will show up here", "Aquí saldrán los archivos que vayas abriendo")
+            }
             (0, true) if mode == 2 => self.say("Nothing to review here", "No hay nada que revisar aquí"),
             (0, true) if mode == 5 => self.say("No games found", "No se encontraron juegos"),
             (0, true) if mode == 6 => String::new(),
@@ -7785,6 +7848,7 @@ impl Explorer {
                 }
                 let date = folder::date(entry.modified, self.spanish);
                 match entry.state {
+                    State::Here if location == RECENT => add("Opened", "Abierto", date),
                     State::Here => add("Modified", "Modificado", date),
                     State::Recycled => {
                         add("Deleted", "Borrado", date);
@@ -8141,8 +8205,7 @@ impl Explorer {
             return;
         }
         if count == 1 {
-            let _ = slint::quit_event_loop();
-            return;
+            return self.leave();
         }
         let gone = self.tabs.borrow_mut().remove(tab);
         self.fade_tab(gone.id);
@@ -8315,9 +8378,23 @@ impl Explorer {
     }
 
     fn run(&self, job: Job, undoing: bool) {
+        match job {
+            Job::Copy { paths, to } if !undoing => self.copy_files(paths, to),
+            job => self.run_by_system(job, undoing),
+        }
+    }
+
+    fn run_by_system(&self, job: Job, undoing: bool) {
         let owner = self.owner();
         self.working.set(self.working.get() + 1);
+        let asking = self.holding.borrow().is_some();
         std::thread::spawn(move || {
+            if let Some(found) = (!asking).then(|| holding::look_twice(&job)).flatten() {
+                let _ = slint::invoke_from_event_loop(move || {
+                    current(|explorer| explorer.show_holding(job, undoing, found));
+                });
+                return;
+            }
             let occupied = job.occupied();
             let outcome = system::perform(&job, owner);
             let _ = slint::invoke_from_event_loop(move || {
@@ -8450,6 +8527,12 @@ impl Explorer {
         }
         if stopped && changes.is_empty() {
             return Some(self.say("Cancelled", "Cancelado"));
+        }
+        if stopped && matches!(job, Job::Copy { .. }) {
+            return Some(self.say(
+                "Copy cancelled. Ctrl+Z removes what was copied",
+                "Copia cancelada. Ctrl+Z quita lo que se copió",
+            ));
         }
         let count = changes.len();
         let things = match (count, self.spanish) {
@@ -8769,7 +8852,7 @@ impl Explorer {
         if refresh && self.mode() == 0 && !virtual_place(&self.location()) {
             self.folder_sizes.borrow_mut().mark_ancestors_stale(&self.location());
         }
-        if refresh || self.mode() == 1 || self.location() == SPACE {
+        if refresh || self.mode() == 1 || self.location() == SPACE || self.location() == RECENT {
             self.load(0.0, 0.0, false);
         }
         self.read_drives();
@@ -9634,6 +9717,13 @@ pub fn run() -> Result<(), slint::PlatformError> {
         open_with_ids: RefCell::default(),
         compress_next_id: Cell::new(0),
         compress_jobs: RefCell::default(),
+        copies: RefCell::default(),
+        copy_question: Cell::new(0),
+        recent_links: RefCell::default(),
+        moving: Cell::new(false),
+        holding: RefCell::default(),
+        holder_icons: RefCell::default(),
+        left: Cell::new(false),
         compress_options: RefCell::default(),
         archive_cache: RefCell::default(),
         extract_dialog: RefCell::default(),
@@ -9696,21 +9786,22 @@ pub fn run() -> Result<(), slint::PlatformError> {
     }
     window.window().on_close_requested(|| {
         current(|explorer| {
-            explorer.close_quick_look();
-            explorer.close_compress_options();
-            explorer.clear_details_preview();
+            explorer.leave();
         });
-        slint::CloseRequestResponse::HideWindow
+        slint::CloseRequestResponse::KeepWindowShown
     });
     window.show()?;
     frames::settle_window(&window, opening.at);
     watch(&window);
+    system::open_frame(frames::heard);
     let result = slint::run_event_loop();
     explorer.stop_games_work();
     explorer.clear_details_preview();
     explorer.close_quick_look();
     explorer.close_extract_dialog();
     explorer.close_all_compress_jobs();
+    explorer.settle_copies();
+    explorer.close_holding();
     explorer.close_compress_options();
     explorer.menu_closed();
     explorer.save();
@@ -9736,6 +9827,11 @@ fn watch(window: &AppWindow) {
                             explorer.awake();
                         }
                     });
+                });
+            }
+            WindowEvent::Moved(_) => {
+                let _ = slint::invoke_from_event_loop(|| {
+                    current(|explorer| explorer.window_moved());
                 });
             }
             WindowEvent::ScaleFactorChanged { .. } => {
@@ -9813,7 +9909,11 @@ fn connect(window: &AppWindow) {
     window.on_lasso(|x1, y1, x2, y2| with(|e| e.lasso(x1, y1, x2, y2)));
     window.on_typed(|text| with(|e| e.typed(&text)));
     window.on_visit(|i| with(|e| e.visit(i as usize)));
-    window.on_visit_quick(|i| with(|e| e.visit(i as usize + 1)));
+    window.on_visit_quick(|i| with(|e| e.visit(i as usize + 2)));
+    window.on_eject_place(|i| with(|e| e.eject_place(i as usize)));
+    window.on_eject_drive(|i| with(|e| e.eject_drive(i as usize)));
+    window.on_forget_recent(|| with(|e| e.forget_recent()));
+    window.on_tear_started(|| with(|e| e.follow_drag(false)));
     window.on_visit_drive(|i| {
         with(|e| {
             let path = e.drives.borrow().get(i as usize).map(|drive| drive.path.clone());

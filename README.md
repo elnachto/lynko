@@ -66,8 +66,11 @@ Lynko reads the NTFS file table directly instead of walking folder by folder, so
 
 ### Everyday work
 
-- **Tabs and windows.** Reorder tabs or drag one out to open it in its own window.
+- **Tabs and windows.** Reorder tabs, drag one out to open it in its own window, or drop it on another Lynko window to join them again.
 - **Copy, move, rename and delete,** with undo, drag and drop with other programs, and protection for system folders.
+- **Copies you control.** Pause, resume, cancel, queue, and check every byte at the end. One bad file does not stop the rest, and a full or unplugged drive makes the copy wait instead of failing.
+- **Files in use.** When a program has a file open, Lynko says which one and offers to close it.
+- **Recent files and USB drives.** What you opened lately in one place, and a button to eject each drive.
 - **Rename many items at once,** seeing every new name before applying it.
 - **Quick look** with the space bar: images, text and code, folders, compressed files, and the previews that Windows has for other types.
 - **Compress and extract** ZIP, 7Z and TAR, with pause and passwords when extracting.
@@ -166,7 +169,8 @@ How far back it can look after being closed depends on the size of the Windows c
 - Reading the NTFS file table needs administrator rights (asked only when using whole PC search, Space, live deletion watching, or the terminal tool).
 - Scanned PDF files without text, password-protected documents and files that are only in the cloud are not searched inside.
 - The installer is not signed, so Windows shows an unknown publisher.
-- There is no view with two folders side by side yet, and copies cannot be paused.
+- There is no view with two folders side by side yet.
+- Moves between drives, and copies into folders that need administrator permission, still use the Windows copy window.
 - RAR files cannot be extracted.
 - It has been tested on one Windows 11 PC so far.
 
@@ -177,9 +181,10 @@ How far back it can look after being closed depends on the size of the Windows c
 - [x] Space, repeated files and search inside documents
 - [x] Games, saved games and mods
 - [x] Installer and background reader service
-- [ ] Say which program is using a file, and offer to close it
-- [ ] Copies that can be paused, resumed, queued and verified
-- [ ] Two folders side by side, recent files, USB eject, joining tabs back, and snap layouts
+- [x] Say which program is using a file, and offer to close it
+- [x] Copies that can be paused, resumed, queued and verified
+- [x] Recent files, USB eject and joining tabs back
+- [ ] Two folders side by side, and snap layouts
 - [ ] Order files in plain language, always with a preview and undo
 - [ ] Find files by describing them, with AI that runs on the PC or asks before sending anything out
 - [ ] A signed installer to download

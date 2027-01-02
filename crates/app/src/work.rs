@@ -65,7 +65,7 @@ pub fn join(folder: &str, name: &str) -> String {
     Path::new(folder).join(name).to_string_lossy().into_owned()
 }
 
-fn key(path: &str) -> String {
+pub fn key(path: &str) -> String {
     path.trim_end_matches(['\\', '/']).to_lowercase()
 }
 

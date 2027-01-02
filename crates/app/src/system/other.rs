@@ -1,4 +1,4 @@
-use super::{Drive, MenuOutcome, OpenWithApp, Picture, ShellMenuEvent, ShortcutTarget, Visit};
+use super::{Drive, Ejected, Holder, MenuOutcome, OpenWithApp, Picture, RecentLink, ShellMenuEvent, ShortcutTarget, Visit};
 use crate::engine::{Reader, Writer};
 use crate::work::{free_name, join, name_of, Binned, Change, Job, Outcome};
 use std::fs::Metadata;
@@ -21,6 +21,7 @@ pub fn drives() -> Vec<Drive> {
                 ..drive("Windows (C:)", "C:\\", false, "NTFS", 931, 194)
             },
             drive("Datos (D:)", "D:\\", false, "NTFS", 465, 310),
+            drive("Kingston (E:)", "E:\\", true, "exFAT", 58, 40),
         ];
     }
     vec![
@@ -531,6 +532,129 @@ pub fn rename_new(from: &str, to: &str) -> std::io::Result<()> {
         return Err(std::io::ErrorKind::AlreadyExists.into());
     }
     std::fs::rename(from, to)
+}
+
+pub fn copy_file(from: &std::path::Path, to: &std::path::Path, going: &mut dyn FnMut(u64) -> bool) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    let mut source = std::fs::File::open(from)?;
+    let data = source.metadata()?;
+    let mut target = std::fs::File::create_new(to)?;
+    let mut room = vec![0u8; 1 << 20];
+    let mut done = 0;
+    let rest = std::env::var("LYNKO_SLOW").ok().and_then(|rest| rest.parse().ok()).unwrap_or(0);
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(rest));
+        let length = source.read(&mut room)?;
+        if length == 0 {
+            break;
+        }
+        target.write_all(&room[..length])?;
+        done += length as u64;
+        if !going(done) {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+    }
+    target.set_modified(data.modified()?)?;
+    std::fs::set_permissions(to, data.permissions())
+}
+
+pub fn remove_part(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::remove_file(path)
+}
+
+pub fn dress_folder(_from: &std::path::Path, _to: &std::path::Path) {}
+
+pub fn open_fresh(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+pub const DRIVES_CHANGED: &str = "drives";
+
+pub fn open_frame(_heard: fn(String) -> bool) {}
+
+pub fn tell_frame(_frame: isize, _words: &str) -> bool {
+    false
+}
+
+pub fn tell_frames(_words: &str) {}
+
+pub fn frame_under_pointer() -> Option<isize> {
+    None
+}
+
+pub fn holds_own_strip(_window: isize) -> bool {
+    false
+}
+
+pub fn window_shape(_window: isize) -> Option<(i32, i32)> {
+    None
+}
+
+pub fn pointer_held() -> bool {
+    false
+}
+
+pub fn escape_held() -> bool {
+    false
+}
+
+pub fn eject(root: &str) -> Ejected {
+    match root.starts_with("/tmp") {
+        true => Ejected::Done,
+        false => Ejected::Busy,
+    }
+}
+
+pub fn recent_links(most: usize) -> Vec<RecentLink> {
+    let Some(list) = std::env::var_os("LYNKO_RECENT") else { return Vec::new() };
+    std::fs::read_to_string(list)
+        .unwrap_or_default()
+        .lines()
+        .take(most)
+        .filter_map(|line| {
+            let (opened, target) = line.split_once(' ')?;
+            Some(RecentLink {
+                link: String::new(),
+                target: target.to_string(),
+                opened: opened.parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+pub fn near(_path: &str) -> bool {
+    true
+}
+
+pub fn held(path: &str, _erasing: bool) -> bool {
+    std::path::Path::new(&format!("{path}.held")).exists()
+}
+
+pub fn ours_alone(_path: &str) -> bool {
+    false
+}
+
+pub fn holders(paths: &[String], _spanish: bool) -> Vec<Holder> {
+    let words = paths.first().and_then(|path| std::fs::read_to_string(format!("{path}.held")).ok()).unwrap_or_default();
+    words
+        .lines()
+        .zip(1..)
+        .map(|(name, process)| Holder {
+            process,
+            started: 1,
+            name: name.trim_start_matches('*').to_string(),
+            program: String::new(),
+            closes: !name.starts_with('*'),
+        })
+        .collect()
+}
+
+pub fn ask_to_close(_holder: &Holder) -> bool {
+    true
+}
+
+pub fn force_close(_holder: &Holder) -> bool {
+    true
 }
 
 pub fn document_text(_path: &std::path::Path, _most: usize) -> Option<String> {

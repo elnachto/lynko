@@ -14,7 +14,7 @@ import { SetupWindow } from "setup.slint";
 
 export { Look, Many, Nav, Say, SetupWindow, Shape }
 
-export struct Place { name: string, icon: image, shape: string, section: int, starts: bool, pinned: bool }
+export struct Place { name: string, icon: image, shape: string, section: int, starts: bool, pinned: bool, ejects: bool }
 export struct PanelAction { id: string, label: string }
 export struct GameMenuState {
     id: string,
@@ -33,7 +33,7 @@ export struct CodeSpan { text: string, tone: int }
 export struct CodeLine { number: string, spans: [CodeSpan] }
 export struct PreviewRow { name: string, detail: string, is-dir: bool }
 export struct Item { name: string, icon: image, modified: string, kind: string, size: string, extra: string, marked: bool, faded: bool, gone: bool, hidden: bool, shortcut: bool, was: string, tint: int, before: string, hit: string, after: string }
-export struct DriveInfo { name: string, icon: image, format: string, free: string, used: float, system: bool }
+export struct DriveInfo { name: string, icon: image, format: string, free: string, used: float, system: bool, ejects: bool }
 export { Block }
 export struct Saving { name: string, icon: image, size: string, empties: bool, active: bool }
 export struct Shaped { plan: int, columns: int, cell: float, head: float }
@@ -213,6 +213,12 @@ export component AppWindow inherits Window {
     callback new-window;
     callback open-in-window(int);
     callback move-tab(int, int);
+    in property <bool> recent;
+    in property <bool> joining;
+    callback eject-place(int);
+    callback eject-drive(int);
+    callback forget-recent;
+    callback tear-started;
     callback tear-tab(int, float, float);
     property <int> held-tab: -1;
     property <string> held-name;
@@ -783,6 +789,20 @@ export component AppWindow inherits Window {
         VerticalLayout {
             header := Rectangle {
                 height: 40px;
+                changed-tearing := Rectangle {
+                    property <bool> tearing: root.tearing;
+                    changed tearing => { if (self.tearing) { root.tear-started(); } }
+                }
+                if root.joining: Rectangle {
+                    x: 48px;
+                    y: 3px;
+                    width: parent.width - 48px - 144px;
+                    height: 35px;
+                    border-radius: 10px;
+                    border-width: 2px;
+                    border-color: Look.accent;
+                    background: Look.accent.with-alpha(0.12);
+                }
                 property <length> tab-width: min(210px, (header.width - 270px) / max(1, root.tab-count));
                 WindowMoveArea {
                     TouchArea { double-clicked => { root.enlarge(); } }
@@ -990,7 +1010,7 @@ export component AppWindow inherits Window {
                             accessible-action-default => { root.visit(i); }
                             if info.shape == "": Image { x: 10px; width: round(20 * Look.scale) * 1px; height: round(20 * Look.scale) * 1px; source: info.icon; image-fit: fill; }
                             if info.shape != "": Glyph { x: 10px; side: round(20 * Look.scale) * 1px; commands: info.shape; }
-                            Text { x: 40px; width: parent.width - 47px; text: info.name; color: Look.ink; font-weight: i == root.place ? 700 : 500; overflow: elide; }
+                            Text { x: 40px; width: parent.width - (info.ejects ? 74px : 47px); text: info.name; color: Look.ink; font-weight: i == root.place ? 700 : 500; overflow: elide; }
                             place-touch := TouchArea {
                                 clicked => { root.visit(i); keys.focus(); }
                                 pointer-event(event) => {
@@ -1001,6 +1021,16 @@ export component AppWindow inherits Window {
                                         root.open-menu(4);
                                     }
                                 }
+                            }
+                            if info.ejects: Tool {
+                                stops: false;
+                                x: parent.width - self.width - 4px;
+                                width: 26px;
+                                height: 26px;
+                                side: 15px;
+                                shape: Shape.eject;
+                                label: Say.t("Eject ", "Expulsar ") + info.name;
+                                clicked => { root.eject-place(i); }
                             }
                         }
                     }
@@ -1352,6 +1382,7 @@ export component AppWindow inherits Window {
                                             HorizontalLayout { padding-left: 7px; padding-right: 7px; Text { text: "Windows"; color: Look.ink; font-size: Look.small; font-weight: 600; vertical-alignment: center; } }
                                         }
                                         Text { text: info.format; color: Look.muted; vertical-alignment: center; }
+                                        if info.ejects: Rectangle { width: 24px; }
                                     }
                                     Rectangle {
                                         x: 76px;
@@ -1365,6 +1396,16 @@ export component AppWindow inherits Window {
                                     Text { x: 76px; y: 55px * Look.scale; text: info.free; color: Look.muted; font-size: Look.small; }
                                     drive-touch := TouchArea { clicked => { root.visit-drive(i); } changed has-hover => { root.set-over(7, i, self.has-hover); } }
                                     Reach { radius: 12px; chosen => { root.visit-drive(i); } }
+                                    if info.ejects: Tool {
+                                        x: parent.width - self.width - 8px;
+                                        y: 8px;
+                                        width: 28px;
+                                        height: 28px;
+                                        side: 16px;
+                                        shape: Shape.eject;
+                                        label: Say.t("Eject ", "Expulsar ") + info.name;
+                                        clicked => { root.eject-drive(i); }
+                                    }
                                 }
                             }
                         }
@@ -1378,7 +1419,7 @@ export component AppWindow inherits Window {
                             if root.mode != 5: Rectangle {
                                 width: 100%;
                                 height: 100%;
-                                for title[i] in [Say.t("Name", "Nombre"), root.mode == 1 ? Say.t("Deleted", "Borrado") : root.mode == 6 ? Say.t("Date", "Fecha") : Say.t("Modified", "Modificado"), root.mode == 6 ? Say.t("Details", "Detalles") : root.placed ? Say.t("Location", "Ubicación") : Say.t("Type", "Tipo"), Say.t("Size", "Tamaño")]: Rectangle {
+                                for title[i] in [Say.t("Name", "Nombre"), root.mode == 1 ? Say.t("Deleted", "Borrado") : root.recent ? Say.t("Opened", "Abierto") : root.mode == 6 ? Say.t("Date", "Fecha") : Say.t("Modified", "Modificado"), root.mode == 6 ? Say.t("Details", "Detalles") : root.placed ? Say.t("Location", "Ubicación") : Say.t("Type", "Tipo"), Say.t("Size", "Tamaño")]: Rectangle {
                                     x: i == 0 ? 0px : i == 1 ? content.wide - content.tail : i == 2 ? content.wide - 118px * Look.scale - content.kind-part : content.wide - 118px * Look.scale;
                                     visible: i == 0 || i == 3 || (i == 1 ? content.dates : content.kinds);
                                     width: i == 0 ? content.wide - content.tail - 12px : i == 1 ? 146px * Look.scale : i == 2 ? content.kind-part - 4px : 110px * Look.scale;
@@ -1933,6 +1974,7 @@ export component AppWindow inherits Window {
                             right-key => { root.open-with-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; root.extract-y = self.absolute-position.y; root.extract-by-key = true; root.extract-shown = true; }
                         }
                         if root.mode >= 2: Choice { text: Say.t("Open file location", "Abrir ubicación"); shape: Shape.up; hovered => { root.menu-hover-shell = -1; root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.locate(); } }
+                        if root.recent: Choice { text: Say.t("Remove from Recent", "Quitar de Recientes"); shape: Shape.close; hovered => { root.menu-hover-shell = -1; root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.forget-recent(); } }
                         if root.shortcut-selected: Choice { text: Say.t("Open target location", "Abrir ubicación del destino"); shape: Shape.shortcut; hovered => { root.menu-hover-shell = -1; root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.open-target(); } }
                         if root.folder-selected && root.marked < 2: Choice { text: Say.t("Open in new tab", "Abrir en otra pestaña"); shape: Shape.tab; key: "Ctrl+Enter"; hovered => { root.menu-hover-shell = -1; root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.open-in-tab(root.selected); } }
                         if root.folder-selected && root.marked < 2: Choice { text: Say.t("Open in new window", "Abrir en otra ventana"); shape: Shape.window-new; hovered => { root.menu-hover-shell = -1; root.open-with-shown = false; root.extract-shown = false; root.compress-shown = false; root.more-shown = false; root.shell-sub-index = -1; } clicked => { root.close-menu(); root.open-in-window(root.selected); } }
@@ -2676,6 +2718,50 @@ export component CompressOptionsWindow inherits Window {
     }
 }
 
+export struct CopyProblem {
+    name: string,
+    reason: string,
+}
+
+component Tick inherits Rectangle {
+    in property <string> text;
+    in property <string> label: text;
+    in property <bool> on;
+    callback flip;
+    height: 32px * Look.scale;
+    width: tick-row.preferred-width;
+    border-radius: 8px;
+    background: tick-touch.has-hover ? Look.nav : transparent;
+    animate background { duration: Look.quick; }
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-action-default => { root.flip(); }
+    tick-row := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 12px;
+        spacing: 7px;
+        alignment: center;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                border-radius: 5px;
+                border-width: 1.5px;
+                border-color: root.on ? Look.accent : Look.muted;
+                background: root.on ? Look.accent : transparent;
+                animate background { duration: Look.quick; }
+                if root.on: Glyph { x: 2px; y: 2px; side: 12px; stroke: Look.pane; commands: Shape.check; }
+            }
+        }
+        Text { text: root.text; color: Look.ink; font-size: Look.small; font-weight: 600; vertical-alignment: center; }
+    }
+    tick-touch := TouchArea { clicked => { root.flip(); } }
+    Reach { chosen => { root.flip(); } }
+}
+
 export component CompressProgressWindow inherits Window {
     in property <bool> backup;
     in property <string> heading;
@@ -2703,6 +2789,17 @@ export component CompressProgressWindow inherits Window {
     in property <string> graph-line-commands;
     in property <string> graph-fill-commands;
     in property <string> graph-peak-text;
+    in property <bool> copying;
+    in property <bool> checking;
+    in property <bool> in-line;
+    in property <string> held;
+    in property <bool> held-hurts;
+    in property <string> problem;
+    in property <[CopyProblem]> problems;
+    in-out property <bool> verify;
+    callback hurry;
+    callback toggle-verify(bool);
+    callback retry;
     callback toggle-pause;
     callback toggle-details(bool);
     callback open-folder;
@@ -2714,7 +2811,8 @@ export component CompressProgressWindow inherits Window {
     property <string> tip-text;
     property <length> tip-y;
     property <bool> tip-shown;
-    property <color> tone: root.failed ? Look.danger : root.paused ? Look.paused : Look.bar;
+    property <bool> has-problems: root.problems.length > 0;
+    property <color> tone: root.failed ? Look.danger : root.paused || root.held != "" ? Look.paused : Look.bar;
 
     title: root.heading != "" ? root.heading : root.extracting ? Say.t("Extracting", "Extrayendo") : Say.t("Compressing", "Comprimiendo");
     no-frame: true;
@@ -2722,7 +2820,7 @@ export component CompressProgressWindow inherits Window {
     default-font-size: Look.body;
     background: Look.window;
     width: 488px * Look.scale;
-    height: (root.details-open && !root.failed ? 392px : 276px) * Look.scale;
+    height: 133px + 124px * Look.scale + ((root.details-open && !root.failed) || root.has-problems ? 8px + 108px * Look.scale : 0px);
 
     changed title-hovered => {
         if (self.title-hovered && root.full-heading != "") {
@@ -2738,7 +2836,7 @@ export component CompressProgressWindow inherits Window {
 
     Timer {
         interval: 100ms;
-        running: root.calculating && !root.paused && !root.failed && !root.finished && Look.motion;
+        running: root.calculating && !root.paused && !root.failed && !root.finished && root.held == "" && Look.motion;
         triggered => { root.pulse-step = mod(root.pulse-step + 1, 14); }
     }
 
@@ -2778,7 +2876,7 @@ export component CompressProgressWindow inherits Window {
                             padding-right: 52px;
                             spacing: 8px;
                             alignment: start;
-                            VerticalLayout { alignment: center; Glyph { side: 16px; stroke: root.paused ? Look.paused : Look.ink; commands: root.paused ? Shape.pause : root.backup ? Shape.saves : root.extracting ? Shape.extract : Shape.zip; } }
+                            VerticalLayout { alignment: center; Glyph { side: 16px; stroke: root.paused ? Look.paused : Look.ink; commands: root.paused ? Shape.pause : root.copying ? Shape.copy : root.backup ? Shape.saves : root.extracting ? Shape.extract : Shape.zip; } }
                             Text {
                                 text: root.heading;
                                 color: Look.ink;
@@ -2822,15 +2920,18 @@ export component CompressProgressWindow inherits Window {
                                         text: root.failed
                                             ? Say.t("It could not be completed", "No se pudo completar")
                                             : root.finished
-                                                ? Say.t("Done", "Listo")
+                                                ? (root.problem != "" ? root.problem : Say.t("Done", "Listo"))
                                                 : root.cancelling
                                                     ? Say.t("Cancelling...", "Cancelando...")
+                                                : root.held != ""
+                                                    ? root.held
                                                     : root.paused
                                                         ? (root.bytes-text != "" ? Say.t("Paused", "En pausa") + " · " + root.bytes-text : Say.t("Paused", "En pausa"))
                                                         : root.calculating
                                                             ? Say.t("Calculating...", "Calculando...")
+                                                            : root.checking ? Say.t("Verifying", "Verificando") + " · " + root.bytes-text
                                                             : root.bytes-text;
-                                        color: root.failed ? Look.danger : root.paused ? Look.paused : Look.ink;
+                                        color: root.failed || (root.finished && root.problem != "") || root.held-hurts ? Look.danger : root.paused ? Look.paused : Look.ink;
                                         font-weight: 600;
                                         vertical-alignment: center;
                                         horizontal-stretch: 1;
@@ -2857,7 +2958,7 @@ export component CompressProgressWindow inherits Window {
                                     accessible-value-minimum: 0;
                                     accessible-value-maximum: 100;
                                     accessible-value: root.calculating && !root.finished ? 0 : round(clamp(root.progress, 0, 1) * 100);
-                                    if root.calculating && !root.failed && !root.finished: Rectangle {
+                                    if root.calculating && !root.failed && !root.finished && root.held == "": Rectangle {
                                         width: parent.width * 0.32;
                                         x: Look.motion ? (parent.width + self.width) * (root.pulse-step / 13.0) - self.width : (parent.width - self.width) / 2;
                                         border-radius: 4px;
@@ -2968,7 +3069,46 @@ export component CompressProgressWindow inherits Window {
                                         }
                                     }
                                 }
-                                if root.details-open && !root.failed: Rectangle {
+                                if root.has-problems: Rectangle {
+                                    height: 108px * Look.scale;
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: Look.line;
+                                    background: Look.window;
+                                    clip: true;
+                                    problem-list := Flickable {
+                                        width: 100%;
+                                        height: 100%;
+                                        interactive: false;
+                                        content-height: root.problems.length * 26px * Look.scale + 8px;
+                                        for row[i] in root.problems: HorizontalLayout {
+                                            x: 10px;
+                                            y: 4px + i * 26px * Look.scale;
+                                            width: parent.width - 20px;
+                                            height: 26px * Look.scale;
+                                            spacing: 10px;
+                                            accessible-role: list-item;
+                                            accessible-label: row.name + ", " + row.reason;
+                                            Text { text: row.name; color: Look.ink; font-size: Look.small; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                                            Text { text: row.reason; color: Look.muted; font-size: Look.small; vertical-alignment: center; }
+                                        }
+                                    }
+                                    if problem-list.content-height > problem-list.height: Rectangle {
+                                        x: parent.width - 6px;
+                                        y: 4px + (parent.height - 8px) * (-problem-list.content-y / problem-list.content-height);
+                                        width: 3px;
+                                        height: (parent.height - 8px) * (problem-list.height / problem-list.content-height);
+                                        border-radius: 1.5px;
+                                        background: Look.line;
+                                    }
+                                    TouchArea {
+                                        scroll-event(event) => {
+                                            problem-list.content-y = clamp(problem-list.content-y + event.delta-y, min(0px, problem-list.height - problem-list.content-height), 0px);
+                                            accept
+                                        }
+                                    }
+                                }
+                                if root.details-open && !root.failed && !root.has-problems: Rectangle {
                                     height: 108px * Look.scale;
                                     border-radius: 8px;
                                     border-width: 1px;
@@ -3021,7 +3161,7 @@ export component CompressProgressWindow inherits Window {
                                 }
                                 HorizontalLayout {
                                     spacing: 8px;
-                                    if !root.failed: Rectangle {
+                                    if !root.failed && !root.has-problems: Rectangle {
                                         height: 32px * Look.scale;
                                         width: det-row.preferred-width;
                                         border-radius: 8px;
@@ -3056,8 +3196,24 @@ export component CompressProgressWindow inherits Window {
                                         }
                                         Reach { chosen => { root.details-open = !root.details-open; root.toggle-details(root.details-open); } }
                                     }
+                                    if root.copying && !root.failed && !root.finished && !root.checking: Tick {
+                                        text: Say.t("Verify", "Verificar");
+                                        label: Say.t("Verify at the end", "Verificar al terminar");
+                                        on: root.verify;
+                                        flip => { root.verify = !root.verify; root.toggle-verify(root.verify); }
+                                    }
                                     Rectangle { horizontal-stretch: 1; }
-                                    if !root.failed && !root.finished: Plain {
+                                    if root.has-problems && root.finished: Plain {
+                                        text: Say.t("Try again", "Reintentar");
+                                        strong: true;
+                                        clicked => { root.retry(); }
+                                    }
+                                    if root.in-line && !root.failed && !root.finished: Plain {
+                                        text: Say.t("Start now", "Empezar ya");
+                                        enabled: !root.cancelling;
+                                        clicked => { root.hurry(); }
+                                    }
+                                    if !root.failed && !root.finished && !root.in-line: Plain {
                                         text: root.paused ? Say.t("Resume", "Reanudar") : Say.t("Pause", "Pausar");
                                         label: root.paused ? Say.t("Resume operation", "Reanudar operación") : Say.t("Pause operation", "Pausar operación");
                                         enabled: !root.cancelling;
@@ -3072,7 +3228,7 @@ export component CompressProgressWindow inherits Window {
                                     if root.finished && !root.failed: Plain {
                                         text: Say.t("Open folder", "Abrir carpeta");
                                         label: Say.t("Open destination folder", "Abrir carpeta de destino");
-                                        strong: true;
+                                        strong: !root.has-problems;
                                         clicked => { root.open-folder(); }
                                     }
                                     if root.finished || root.failed: Plain {
@@ -3121,6 +3277,7 @@ export component CompressProgressWindow inherits Window {
 export component ExtractConflictWindow inherits Window {
     in property <string> item-name;
     in property <bool> is-folder;
+    in property <bool> copying;
     in-out property <bool> apply-all;
     callback decide(int);
 
@@ -3130,7 +3287,7 @@ export component ExtractConflictWindow inherits Window {
     default-font-size: Look.body;
     background: Look.window;
     width: 472px * Look.scale;
-    height: 224px * Look.scale;
+    height: 236px * Look.scale;
 
     FocusScope {
         width: 100%;
@@ -3154,7 +3311,7 @@ export component ExtractConflictWindow inherits Window {
                             padding-right: 52px;
                             spacing: 8px;
                             alignment: start;
-                            VerticalLayout { alignment: center; Glyph { side: 16px; commands: Shape.extract; } }
+                            VerticalLayout { alignment: center; Glyph { side: 16px; commands: root.copying ? Shape.copy : Shape.extract; } }
                             Text { text: Say.t("Already exists", "Ya existe"); color: Look.ink; font-weight: 600; vertical-alignment: center; }
                         }
                     }
@@ -3181,7 +3338,8 @@ export component ExtractConflictWindow inherits Window {
                                         : Say.t("There is already a file with this name. If you replace it, the old one goes to the Recycle Bin", "Ya hay un archivo con este nombre. Si lo reemplazas, el anterior va a la Papelera");
                                     color: Look.muted;
                                     font-size: Look.small;
-                                    overflow: elide;
+                                    wrap: word-wrap;
+                                    vertical-stretch: 1;
                                 }
                                 Text {
                                     text: root.item-name;
@@ -3220,6 +3378,139 @@ export component ExtractConflictWindow inherits Window {
                                     Plain { text: Say.t("Skip", "Omitir"); clicked => { root.decide(2); } }
                                     Plain { text: Say.t("Keep both", "Conservar ambos"); clicked => { root.decide(1); } }
                                     Plain { text: Say.t("Replace", "Reemplazar"); strong: true; clicked => { root.decide(0); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export struct HolderRow {
+    name: string,
+    icon: image,
+    drawn: bool,
+    closes: bool,
+    step: int,
+}
+
+export component InUseWindow inherits Window {
+    in property <string> item-name;
+    in property <string> note;
+    in property <bool> forcing;
+    in property <[HolderRow]> rows;
+    callback close-program(int);
+    callback retry;
+    callback cancel;
+
+    title: Say.t("File in use", "Archivo en uso");
+    no-frame: true;
+    default-font-family: "Figtree";
+    default-font-size: Look.body;
+    background: Look.window;
+    width: 472px * Look.scale;
+    height: 128px + 72px * Look.scale + root.rows.length * 42px * Look.scale + (root.forcing ? 32px * Look.scale : 0px);
+
+    FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) { root.cancel(); return accept; }
+            if (event.text == Key.Return) { root.retry(); return accept; }
+            return reject;
+        }
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Look.window;
+            border-width: 1px;
+            border-color: Look.line;
+            VerticalLayout {
+                Rectangle {
+                    height: 36px;
+                    WindowMoveArea {
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 52px;
+                            spacing: 8px;
+                            alignment: start;
+                            VerticalLayout { alignment: center; Glyph { side: 16px; commands: Shape.lock; } }
+                            Text { text: Say.t("File in use", "Archivo en uso"); color: Look.ink; font-weight: 600; vertical-alignment: center; }
+                        }
+                    }
+                    Caption { x: parent.width - 46px; y: 0px; height: 34px; shape: Shape.close; danger: true; label: Say.t("Cancel", "Cancelar"); clicked => { root.cancel(); } }
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        padding-bottom: 14px;
+                        Rectangle {
+                            vertical-stretch: 1;
+                            border-radius: 12px;
+                            border-width: 1px;
+                            border-color: Look.line;
+                            background: Look.pane;
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 10px;
+                                Text {
+                                    text: root.item-name;
+                                    color: Look.ink;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                    accessible-role: AccessibleRole.text;
+                                    accessible-label: root.item-name;
+                                }
+                                Text {
+                                    text: root.note;
+                                    color: Look.muted;
+                                    font-size: Look.small;
+                                    overflow: elide;
+                                    accessible-role: AccessibleRole.text;
+                                    accessible-label: root.note;
+                                }
+                                VerticalLayout {
+                                    for row[i] in root.rows: HorizontalLayout {
+                                        height: 42px * Look.scale;
+                                        spacing: 10px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 24px * Look.scale;
+                                                height: 24px * Look.scale;
+                                                if row.drawn: Image { width: 100%; height: 100%; source: row.icon; }
+                                                if !row.drawn: Glyph { side: 20px * Look.scale; stroke: Look.muted; commands: Shape.pane-window; }
+                                            }
+                                        }
+                                        Text { text: row.name; color: Look.ink; font-weight: 500; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                                        if row.closes: VerticalLayout {
+                                            alignment: center;
+                                            Plain {
+                                                text: row.step == 0 ? Say.t("Close", "Cerrar") : row.step == 1 ? Say.t("Closing...", "Cerrando...") : Say.t("Force close", "Forzar cierre");
+                                                label: self.text + " " + row.name;
+                                                risky: row.step == 2;
+                                                enabled: row.step != 1;
+                                                clicked => { root.close-program(i); }
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.forcing: Text {
+                                    height: 22px * Look.scale;
+                                    text: Say.t("Forcing it loses whatever was not saved there", "Al forzar se pierde lo que no guardaste ahí");
+                                    color: Look.danger;
+                                    font-size: Look.small;
+                                    vertical-alignment: center;
+                                }
+                                HorizontalLayout {
+                                    alignment: end;
+                                    spacing: 8px;
+                                    Plain { text: Say.t("Cancel", "Cancelar"); clicked => { root.cancel(); } }
+                                    Plain { text: Say.t("Try again", "Reintentar"); strong: true; clicked => { root.retry(); } }
                                 }
                             }
                         }
