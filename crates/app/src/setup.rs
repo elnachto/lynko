@@ -63,20 +63,22 @@ fn forget_everything() {
     }
 }
 
-fn install(owner: isize, folders: bool, desktop: bool) -> Result<(), u32> {
+fn install(owner: isize, folders: bool, desktop: bool) -> Result<bool, u32> {
     let data = engine::data_folder().unwrap_or_default();
     let user = system::user_id().ok_or(Failure::Input as u32)?;
     system::run_elevated(&format!("--install {user} \"{}\"", data.to_string_lossy().trim_end_matches('\\')), owner)?;
-    if folders {
-        system::take_folders();
-    }
     if desktop {
         system::put_on_desktop();
     }
-    Ok(())
+    if !folders {
+        system::release_folders();
+        return Ok(false);
+    }
+    system::take_folders();
+    Ok(!system::key_settles())
 }
 
-fn remove(owner: isize, forget: bool) -> Result<(), u32> {
+fn remove(owner: isize, forget: bool) -> Result<bool, u32> {
     let had = system::has_folders();
     system::release_folders();
     let words = if forget { "--remove all" } else { "--remove" };
@@ -90,7 +92,7 @@ fn remove(owner: isize, forget: bool) -> Result<(), u32> {
     if forget {
         forget_everything();
     }
-    Ok(())
+    Ok(false)
 }
 
 pub fn run(errand: Errand) -> Result<(), slint::PlatformError> {
@@ -129,7 +131,10 @@ pub fn run(errand: Errand) -> Result<(), slint::PlatformError> {
                 Errand::Remove => remove(owner, forget),
             };
             let _ = weak.upgrade_in_event_loop(move |window| match done {
-                Ok(()) => window.set_step(2),
+                Ok(later) => {
+                    window.set_later(later);
+                    window.set_step(2);
+                }
                 Err(0) => window.set_step(0),
                 Err(code) => {
                     let say = |english: &str, translated: &str| if spanish { translated } else { english }.to_string();

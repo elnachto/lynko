@@ -7,13 +7,15 @@ mod files;
 #[cfg(windows)]
 mod install;
 #[cfg(windows)]
+mod keys;
+#[cfg(windows)]
 mod menu;
 #[cfg(windows)]
 mod pipe;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use {documents::*, drag::*, files::*, install::*, menu::*, pipe::*, windows::*};
+pub use {documents::*, drag::*, files::*, install::*, keys::*, menu::*, pipe::*, windows::*};
 
 #[cfg(not(windows))]
 mod other;
@@ -150,4 +152,11 @@ pub enum Visit {
         held: Held,
     },
     Leave,
+}
+
+pub fn key_settles() -> bool {
+    (0..8).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        keys_ready()
+    })
 }

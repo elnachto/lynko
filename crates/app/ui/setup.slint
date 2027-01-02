@@ -7,6 +7,7 @@ export component SetupWindow inherits Window {
     in property <bool> updating;
     in property <int> step;
     in property <string> problem;
+    in property <bool> later;
     in-out property <bool> folders;
     in-out property <bool> desktop: true;
     in-out property <bool> forget;
@@ -63,6 +64,7 @@ export component SetupWindow inherits Window {
                             background: Look.accent;
                         }
                     }
+                    if root.step == 2 && root.later: Text { width: 100%; text: Say.t("Win+E will open Lynko after you restart the PC", "Win+E abrirá Lynko cuando reinicies la PC"); color: Look.ink; wrap: word-wrap; horizontal-alignment: center; }
                     if root.step == 3: Text { width: 100%; text: root.problem; color: Look.danger; font-weight: 600; wrap: word-wrap; horizontal-alignment: center; }
                     if root.step == 0: VerticalLayout {
                         alignment: center;

@@ -45,6 +45,11 @@ const VERB: &str = "lynko";
 const PLACES: [&str; 2] = ["Software\\Classes\\Directory\\shell", "Software\\Classes\\Drive\\shell"];
 const NEW_WINDOW: &str = "Software\\Classes\\CLSID\\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\\shell\\opennewwindow";
 
+const ADVANCED: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+const LET_GO: &str = "DisabledHotkeys";
+const AT_START: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const KEY: char = 'E';
+
 fn known(id: &windows::core::GUID) -> Option<PathBuf> {
     unsafe {
         let raw = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
@@ -200,6 +205,35 @@ fn remember(name: &str, value: Option<Kept>) {
     }
 }
 
+fn take_key(program: &str) -> Result<()> {
+    let user = HKEY_CURRENT_USER;
+    let before = read(user, ADVANCED, Some(LET_GO));
+    let (kind, letters) = before.map_or((REG_SZ.0, String::new()), |kept| (kept.kind, kept.text()));
+    if !letters.to_uppercase().contains(KEY) {
+        let data: Vec<u8> = letters.encode_utf16().chain([KEY as u16, 0]).flat_map(u16::to_le_bytes).collect();
+        write_raw(user, ADVANCED, Some(LET_GO), kind, &data)?;
+        write(user, OWN, Some(LET_GO), "1")?;
+    }
+    write(user, AT_START, Some("Lynko"), &format!("\"{program}\" --keys"))
+}
+
+fn release_key() {
+    let user = HKEY_CURRENT_USER;
+    erase_value(user, AT_START, Some("Lynko"));
+    if read(user, OWN, Some(LET_GO)).is_none() {
+        return;
+    }
+    let Some(now) = read(user, ADVANCED, Some(LET_GO)) else { return };
+    let letters = now.text();
+    let left = letters.strip_suffix(KEY).map_or_else(|| letters.replacen(KEY, "", 1), str::to_string);
+    if left.is_empty() {
+        erase_value(user, ADVANCED, Some(LET_GO));
+    } else {
+        let data: Vec<u8> = left.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        let _ = write_raw(user, ADVANCED, Some(LET_GO), now.kind, &data);
+    }
+}
+
 pub fn take_folders() -> bool {
     let Some(program) = installed() else { return false };
     let program = program.to_string_lossy().into_owned();
@@ -221,10 +255,13 @@ pub fn take_folders() -> bool {
             remember(NEW_WINDOW, before);
         }
         write(user, &command, None, &format!("\"{program}\""))?;
-        write(user, &command, Some("DelegateExecute"), "")
+        write(user, &command, Some("DelegateExecute"), "")?;
+        take_key(&program)
     };
     let done = set().is_ok();
-    if !done {
+    if done {
+        super::start_keys(true);
+    } else {
         release_folders();
     }
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
@@ -253,6 +290,7 @@ pub fn release_folders() {
             None => erase_tree(user, NEW_WINDOW),
         }
     }
+    release_key();
     erase_tree(user, OWN);
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
 }

@@ -396,6 +396,7 @@ impl Explorer {
 
     pub(super) fn show_installed(&self) {
         std::thread::spawn(|| {
+            system::start_keys(false);
             let (installed, folders, ready) = (system::installed().is_some(), system::has_folders(), system::reader_ready());
             back(move |explorer| {
                 if let Some(window) = explorer.window.upgrade() {
@@ -422,9 +423,16 @@ impl Explorer {
                 system::release_folders();
             }
             let now = system::has_folders();
+            let later = now && !system::key_settles();
             back(move |explorer| {
                 if let Some(window) = explorer.window.upgrade() {
                     window.set_takes_folders(now);
+                }
+                if later {
+                    explorer.tell(explorer.say(
+                        "Win+E will open Lynko after you restart the PC",
+                        "Win+E abrirá Lynko cuando reinicies la PC",
+                    ));
                 }
                 if now != on {
                     explorer.tell(explorer.say("Windows did not allow the change", "Windows no permitió el cambio"));

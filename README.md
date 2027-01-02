@@ -21,7 +21,14 @@ A fast file explorer for Windows that remembers what you deleted.
 Lynko reads the NTFS file table directly instead of walking folder by folder, so it knows every file on every drive and finds any of them in milliseconds. It follows the Windows change journal to stay up to date, and keeps a history of what was deleted, when, and from where.
 
 > [!NOTE]
-> Lynko is in early development. Today it includes a native Windows window (built with Rust and Slint) and a terminal tool, both built from source, and an installer.
+> Lynko is in early development and there is no ready-made download yet. You build it from source, which also gives you the installer.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/contents-dark.png">
+    <img alt="Search inside documents: five files that mention the salt flats, each with the sentence where it appears" src="docs/contents-light.png">
+  </picture>
+</p>
 
 <p align="center">
   <picture>
@@ -30,21 +37,51 @@ Lynko reads the NTFS file table directly instead of walking folder by folder, so
   </picture>
 </p>
 
+<p align="center"><sub>Measured with the terminal tool. The screenshots use sample files.</sub></p>
+
 ## What it does
 
-| | |
-|---|---|
-| **Native window** | Tabs, editable address bar, multiple selection, keyboard shortcuts (`F1`), pinned folders, and six built-in themes with light and dark modes |
-| **File operations** | Copy, move, rename (including clicking the name, with the icon updating as you type the extension), new folder, delete to the Recycle Bin, undo, and protection for system folders |
-| **Drag and drop** | Move or copy items inside Lynko (across folders, tabs, breadcrumbs, the sidebar and drive cards) and with other Windows programs |
-| **Views, sorting and groups** | Icon and Details views, icons in the Sort and View menus, groups for every sort order (name, date, type and size), motion when sorting, and View options for folder sizes, hidden files and file extensions |
-| **Shortcuts (`.lnk`)** | Shown with a shortcut arrow, displaying the target in the Details panel, opening folder targets inside Lynko, and offering "Open target location" in the context menu |
-| **Whole PC search** | Filter the current folder or search every file on every NTFS drive, ignoring case and accents. Your files come before system and cache files |
-| **Search inside documents** | Finds words inside PDF, Word, Excel, PowerPoint, OpenDocument, text and code files, in a folder or the whole PC, and shows the sentence |
-| **Live updates** | Files you create, move, rename or delete show up automatically |
-| **Deletion memory** | Name, path, date and, when known, size of what was deleted, even while Lynko was closed, with restore for items still in the Recycle Bin |
-| **Disk space** | Block view of what takes the most space on each drive or folder, plus lists for the Recycle Bin, installers in Downloads, `node_modules` and `target` folders, repeated files and the largest files |
-| **Light when idle** | Software-rendered window with no idle activity; after a minute without use, the index reader saves the index and releases memory |
+### Find anything
+
+- **Every file on the PC.** Search all NTFS drives, ignoring case and accents. Your files come before system and cache files.
+- **Inside documents.** Find words inside PDF, Word, Excel, PowerPoint, OpenDocument, text and code, in one folder or the whole PC, and see the sentence.
+- **What you deleted.** Name, path, date and, when known, size, even for what was deleted while Lynko was closed. What is still in the Recycle Bin can be restored.
+
+### Free up space
+
+- **See what takes space.** A block view of each drive and folder.
+- **Repeated files.** Compared byte by byte, from 1 MB up. Lynko marks the copies, always keeps one, and sends the rest to the Recycle Bin.
+- **Quick wins.** The Recycle Bin, installers in Downloads, `node_modules` and `target` folders, and the largest files.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/copies-dark.png">
+    <img alt="Repeated files, grouped, with every copy except one marked" width="49%" src="docs/copies-light.png">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/space-dark.png">
+    <img alt="Space: how full each drive is and what can be freed" width="49%" src="docs/space-light.png">
+  </picture>
+</p>
+
+### Everyday work
+
+- **Tabs and windows.** Reorder tabs or drag one out to open it in its own window.
+- **Copy, move, rename and delete,** with undo, drag and drop with other programs, and protection for system folders.
+- **Rename many items at once,** seeing every new name before applying it.
+- **Quick look** with the space bar: images, text and code, folders, compressed files, and the previews that Windows has for other types.
+- **Compress and extract** ZIP, 7Z and TAR, with pause and passwords when extracting.
+- **Groups in every order,** folder sizes, pinned folders, a full right-click menu, and keyboard shortcuts (`F1`).
+- **Yours.** Six themes, light and dark, any color, in English and Spanish.
+
+### Games
+
+- **All in one place,** from Steam, Epic Games, GOG Galaxy, Riot Games, CurseForge, Modrinth, Prism Launcher and Minecraft.
+- **Saved games.** Lynko looks for them, backs them up and restores them. Mods can be backed up too.
+
+### Light
+
+The window does nothing while you do nothing. After a minute without use, the reader saves its index and releases the memory.
 
 ## Quick start
 
@@ -120,6 +157,7 @@ How far back it can look after being closed depends on the size of the Windows c
 - **Your files:** the search engine never touches them. The window only copies, moves, renames or deletes what you ask it to, using Windows' own file operations. Deleted items go to the Recycle Bin unless you choose to delete them for good.
 - **The change journal:** Lynko turns it on for each drive it indexes, or enlarges it to 256 MB if it is smaller. This is disk space, not memory, and it stays that way after closing Lynko. It is skipped if the drive has less than 2 GB free. Use `--no-adjust` in the terminal tool to prevent it, and `fsutil usn queryjournal C:` to check it.
 - **Permission:** the window runs without administrator rights. Only when you ask it to search every drive, measure your drives or watch deletions does it start a separate reader with your permission, which can read the index but never changes your files, and it closes with the window. If you install Lynko, that reader becomes a Windows service that starts with the PC. It only answers the person who installed it, and only with names, sizes and dates, which include those of other accounts on the PC.
+- **`Win+E` and folders:** only if you turn it on. Lynko asks Windows to let go of `Win+E`, and a small process that starts with your session listens for that one combination and no other key. Turning it off puts everything back.
 - **Its own data:** the index and the deletion history live in `%LOCALAPPDATA%\Lynko`, and settings, custom themes and logs live in `%APPDATA%\Lynko`. The installed service keeps its index and history in its own Windows folder. To make the next search inside documents fast, the text of PDF and Office files is kept in `%LOCALAPPDATA%\Lynko\text`. They stay on your PC and Lynko never sends them anywhere.
 
 ## Limitations
@@ -128,18 +166,23 @@ How far back it can look after being closed depends on the size of the Windows c
 - Reading the NTFS file table needs administrator rights (asked only when using whole PC search, Space, live deletion watching, or the terminal tool).
 - Scanned PDF files without text, password-protected documents and files that are only in the cloud are not searched inside.
 - The installer is not signed, so Windows shows an unknown publisher.
+- There is no view with two folders side by side yet, and copies cannot be paused.
+- RAR files cannot be extracted.
 - It has been tested on one Windows 11 PC so far.
 
 ## Roadmap
 
 - [x] NTFS index, instant search, live updates and deletion memory
-- [x] Saved index and low memory when idle
-- [x] Native window with tabs, themes, file operations with undo, drag and drop, Deleted and Space views, whole PC search, groups, Sort and View menus with icons, sort motion, shortcuts (`.lnk`) and View options
-- [x] Installer and background reader service (permission asked once)
-- [x] Repeated files in Space and search inside documents
-- [ ] More Windows context menu options, USB eject, recent files and snap layouts
-- [ ] Local AI search by description (running on the PC or asking before sending anything out)
-- [ ] Actions in plain language, always with a preview and undo (running on the PC or asking before sending anything out)
+- [x] Native window with tabs, separate windows, themes, undo and drag and drop
+- [x] Space, repeated files and search inside documents
+- [x] Games, saved games and mods
+- [x] Installer and background reader service
+- [ ] Say which program is using a file, and offer to close it
+- [ ] Copies that can be paused, resumed, queued and verified
+- [ ] Two folders side by side, recent files, USB eject, joining tabs back, and snap layouts
+- [ ] Order files in plain language, always with a preview and undo
+- [ ] Find files by describing them, with AI that runs on the PC or asks before sending anything out
+- [ ] A signed installer to download
 
 ## Development
 

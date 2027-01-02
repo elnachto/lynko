@@ -562,6 +562,14 @@ pub fn release_folders() {
     FOLDERS.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
+pub fn run_keys() {}
+
+pub fn keys_ready() -> bool {
+    std::env::var_os("LYNKO_KEYS").is_some()
+}
+
+pub fn start_keys(_renew: bool) {}
+
 pub fn put_on_desktop() {}
 
 pub fn take_off_desktop() {}

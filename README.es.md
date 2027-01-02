@@ -21,7 +21,14 @@ Un explorador de archivos rápido para Windows que recuerda lo que borraste.
 Lynko lee directamente la tabla de archivos de NTFS en vez de recorrer carpeta por carpeta, así que conoce todos los archivos de todos los discos y encuentra cualquiera en milisegundos. Sigue el diario de cambios de Windows para mantenerse al día, y guarda un historial de qué se borró, cuándo y dónde estaba.
 
 > [!NOTE]
-> Lynko está en desarrollo temprano. Hoy incluye una ventana nativa para Windows (hecha con Rust y Slint) y una herramienta de terminal, ambas compiladas desde el código fuente, y un instalador.
+> Lynko está en desarrollo temprano y todavía no hay una descarga lista. Se compila desde el código fuente, y de ahí sale también el instalador.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/es/contents-dark.png">
+    <img alt="Búsqueda dentro de documentos: cinco archivos que mencionan el salar de Uyuni, cada uno con la frase donde aparece" src="docs/es/contents-light.png">
+  </picture>
+</p>
 
 <p align="center">
   <picture>
@@ -30,21 +37,51 @@ Lynko lee directamente la tabla de archivos de NTFS en vez de recorrer carpeta p
   </picture>
 </p>
 
+<p align="center"><sub>Medido con la herramienta de terminal. Las capturas usan archivos de ejemplo.</sub></p>
+
 ## Qué hace
 
-| | |
-|---|---|
-| **Ventana nativa** | Pestañas, barra de direcciones editable, selección múltiple, atajos de teclado (`F1`), carpetas fijadas y seis temas incluidos con modo claro y oscuro |
-| **Operaciones con archivos** | Copiar, mover, cambiar nombre (también haciendo clic sobre el nombre, con el icono actualizándose al escribir la extensión), nueva carpeta, enviar a la Papelera, deshacer y protección para carpetas del sistema |
-| **Arrastrar y soltar** | Mueve o copia elementos dentro de Lynko (entre carpetas, pestañas, barra de ruta, barra lateral y tarjetas de discos) y con otros programas de Windows |
-| **Vistas, orden y grupos** | Vistas de iconos y Detalles, iconos en los menús Ordenar y Ver, grupos para cada orden (nombre, fecha, tipo y tamaño), movimiento al ordenar y opciones en Ver para tamaño de carpetas, archivos ocultos y extensiones de archivo |
-| **Accesos directos (`.lnk`)** | Se muestran con su flecha de acceso directo, muestran el destino en el panel de detalles, abren carpetas de destino dentro de Lynko y ofrecen "Abrir ubicación del destino" en el menú contextual |
-| **Búsqueda en todo el equipo** | Filtra la carpeta actual o busca todos los archivos de todos los discos NTFS, sin importar mayúsculas ni acentos. Tus archivos salen antes que los del sistema |
-| **Búsqueda dentro de documentos** | Encuentra palabras dentro de PDF, Word, Excel, PowerPoint, OpenDocument, texto y código, en una carpeta o en todo el equipo, y muestra la frase |
-| **En vivo** | Lo que creas, mueves, renombras o borras aparece automáticamente |
-| **Memoria de borrados** | Nombre, ruta, fecha y, si se conoce, tamaño de lo que se borró, incluso con Lynko cerrado, con opción de restaurar lo que sigue en la Papelera |
-| **Espacio en disco** | Mapa de bloques con lo que más ocupa en cada disco o carpeta, además de listas para la Papelera, instaladores en Descargas, carpetas `node_modules` y `target`, archivos repetidos y los archivos más grandes |
-| **Ligero en reposo** | Ventana renderizada por software sin actividad en reposo; tras un minuto sin uso, el lector guarda el índice y libera la memoria |
+### Encuentra lo que sea
+
+- **Todos los archivos de la PC.** Busca en todos los discos NTFS, sin importar mayúsculas ni acentos. Tus archivos salen antes que los del sistema.
+- **Dentro de los documentos.** Encuentra palabras dentro de PDF, Word, Excel, PowerPoint, OpenDocument, texto y código, en una carpeta o en todo el equipo, y muestra la frase.
+- **Lo que borraste.** Nombre, ruta, fecha y, si se conoce, tamaño, incluso de lo que se borró con Lynko cerrado. Lo que sigue en la Papelera se puede restaurar.
+
+### Libera espacio
+
+- **Mira qué ocupa.** Un mapa de bloques de cada disco y carpeta.
+- **Archivos repetidos.** Comparados byte por byte, desde 1 MB. Lynko marca las copias, siempre deja una y manda el resto a la Papelera.
+- **Lo más fácil de limpiar.** La Papelera, los instaladores en Descargas, las carpetas `node_modules` y `target`, y los archivos más grandes.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/es/copies-dark.png">
+    <img alt="Archivos repetidos, agrupados, con todas las copias marcadas menos una" width="49%" src="docs/es/copies-light.png">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/es/space-dark.png">
+    <img alt="Espacio: cuánto ocupa cada disco y qué se puede liberar" width="49%" src="docs/es/space-light.png">
+  </picture>
+</p>
+
+### Para el día a día
+
+- **Pestañas y ventanas.** Cambia las pestañas de orden o arrastra una hacia afuera para abrirla en su propia ventana.
+- **Copia, mueve, renombra y borra,** con deshacer, arrastrar y soltar con otros programas, y protección para las carpetas del sistema.
+- **Renombra muchos elementos a la vez,** viendo cada nombre nuevo antes de aplicarlo.
+- **Vista rápida** con la barra espaciadora: imágenes, texto y código, carpetas, archivos comprimidos y las vistas previas que Windows tiene para otros tipos.
+- **Comprime y extrae** ZIP, 7Z y TAR, con pausa y con contraseña al extraer.
+- **Grupos en todos los órdenes,** tamaño de carpetas, carpetas fijadas, un menú contextual completo y atajos de teclado (`F1`).
+- **A tu gusto.** Seis temas, claro y oscuro, cualquier color, en español y en inglés.
+
+### Juegos
+
+- **Todos en un solo lugar,** desde Steam, Epic Games, GOG Galaxy, Riot Games, CurseForge, Modrinth, Prism Launcher y Minecraft.
+- **Partidas guardadas.** Lynko las busca, las respalda y las restaura. Los mods también se pueden respaldar.
+
+### Ligero
+
+La ventana no hace nada mientras tú no haces nada. Tras un minuto sin uso, el lector guarda su índice y libera la memoria.
 
 ## Cómo empezar
 
@@ -120,6 +157,7 @@ Hasta dónde puede mirar atrás después de estar cerrado depende del tamaño de
 - **Tus archivos:** el motor de búsqueda nunca los toca. La ventana solo copia, mueve, renombra o borra lo que tú le pides, con las operaciones del propio Windows. Lo borrado va a la Papelera, salvo que elijas eliminarlo para siempre.
 - **El diario de cambios:** Lynko lo activa en cada disco que indexa, o lo amplía a 256 MB si es más pequeño. Es espacio en disco, no memoria, y se queda así al cerrar Lynko. No lo hace si quedan menos de 2 GB libres. Usa `--no-adjust` en la herramienta de terminal para evitarlo y `fsutil usn queryjournal C:` para ver cómo está.
 - **Permiso:** la ventana funciona sin permisos de administrador. Solo cuando le pides buscar en todos tus discos, medir tus discos o seguir los borrados abre un lector aparte con tu permiso, que lee el índice pero nunca cambia tus archivos, y se cierra con la ventana. Si instalas Lynko, ese lector pasa a ser un servicio de Windows que arranca con la PC. Solo le responde a quien lo instaló, y solo con nombres, tamaños y fechas, que incluyen los de otras cuentas de la PC.
+- **`Win+E` y las carpetas:** solo si lo activas. Lynko le pide a Windows que suelte `Win+E`, y un proceso pequeño que arranca con tu sesión escucha esa única combinación y ninguna otra tecla. Al apagarlo, todo vuelve a como estaba.
 - **Sus propios datos:** el índice y el historial de borrados viven en `%LOCALAPPDATA%\Lynko`, y la configuración, temas propios y registros viven en `%APPDATA%\Lynko`. El servicio instalado guarda su índice y su historial en su propia carpeta de Windows. Para que la próxima búsqueda dentro de documentos sea rápida, el texto de los PDF y archivos de Office se guarda en `%LOCALAPPDATA%\Lynko\text`. Todo se queda en tu PC y Lynko nunca lo envía a ningún lado.
 
 ## Limitaciones
@@ -128,18 +166,23 @@ Hasta dónde puede mirar atrás después de estar cerrado depende del tamaño de
 - Leer la tabla de archivos NTFS necesita permisos de administrador (se piden solo al usar la búsqueda en todo el equipo, Espacio, seguimiento de borrados en vivo o la herramienta de terminal).
 - No busca dentro de PDF escaneados sin texto, documentos con contraseña ni archivos que solo están en la nube.
 - El instalador no está firmado, así que Windows muestra un editor desconocido.
+- Todavía no hay vista con dos carpetas lado a lado, y las copias no se pueden pausar.
+- No extrae archivos RAR.
 - Por ahora se probó en una sola PC con Windows 11.
 
 ## Plan
 
 - [x] Índice NTFS, búsqueda instantánea, cambios en vivo y memoria de borrados
-- [x] Índice guardado y poca memoria en reposo
-- [x] Ventana nativa con pestañas, temas, operaciones con deshacer, arrastrar y soltar, vistas Borrados y Espacio, búsqueda en todo el equipo, grupos, menús Ordenar y Ver con iconos, movimiento al ordenar, accesos directos (`.lnk`) y opciones de vista
-- [x] Instalador y servicio lector en segundo plano (permiso pedido una sola vez)
-- [x] Archivos repetidos en Espacio y búsqueda dentro de documentos
-- [ ] Más opciones de Windows en el menú contextual, expulsar USB, archivos recientes y diseños de ajuste de ventana
-- [ ] Búsqueda local con IA por descripción (en la PC o pidiendo permiso antes de enviar algo)
-- [ ] Acciones en lenguaje natural, siempre con vista previa y deshacer (en la PC o pidiendo permiso antes de enviar algo)
+- [x] Ventana nativa con pestañas, ventanas separadas, temas, deshacer, y arrastrar y soltar
+- [x] Espacio, archivos repetidos y búsqueda dentro de documentos
+- [x] Juegos, partidas guardadas y mods
+- [x] Instalador y servicio lector en segundo plano
+- [ ] Decir qué programa está usando un archivo y ofrecer cerrarlo
+- [ ] Copias que se puedan pausar, seguir, poner en cola y verificar
+- [ ] Dos carpetas lado a lado, archivos recientes, expulsar USB, volver a unir pestañas y diseños de ventana
+- [ ] Ordenar archivos en lenguaje natural, siempre con vista previa y deshacer
+- [ ] Encontrar archivos describiéndolos, con IA en la PC o pidiendo permiso antes de enviar algo
+- [ ] Un instalador firmado para descargar
 
 ## Desarrollo
 

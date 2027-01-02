@@ -54,6 +54,10 @@ fn main() -> Result<(), slint::PlatformError> {
             inside::run();
             return Ok(());
         }
+        (Some("--keys"), None) => {
+            system::run_keys();
+            return Ok(());
+        }
         (Some("--service"), Some(user)) => {
             let _ = system::run_service(&user);
             return Ok(());
