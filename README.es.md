@@ -21,7 +21,7 @@ Un explorador de archivos rápido para Windows que recuerda lo que borraste.
 Lynko lee directamente la tabla de archivos de NTFS en vez de recorrer carpeta por carpeta, así que conoce todos los archivos de todos los discos y encuentra cualquiera en milisegundos. Sigue el diario de cambios de Windows para mantenerse al día, y guarda un historial de qué se borró, cuándo y dónde estaba.
 
 > [!NOTE]
-> Lynko está en desarrollo temprano. Hoy incluye una ventana nativa para Windows (hecha con Rust y Slint) y una herramienta de terminal, ambas compiladas desde el código fuente. Todavía no hay instalador.
+> Lynko está en desarrollo temprano. Hoy incluye una ventana nativa para Windows (hecha con Rust y Slint) y una herramienta de terminal, ambas compiladas desde el código fuente, y un instalador.
 
 <p align="center">
   <picture>
@@ -40,14 +40,15 @@ Lynko lee directamente la tabla de archivos de NTFS en vez de recorrer carpeta p
 | **Vistas, orden y grupos** | Vistas de iconos y Detalles, iconos en los menús Ordenar y Ver, grupos para cada orden (nombre, fecha, tipo y tamaño), movimiento al ordenar y opciones en Ver para tamaño de carpetas, archivos ocultos y extensiones de archivo |
 | **Accesos directos (`.lnk`)** | Se muestran con su flecha de acceso directo, muestran el destino en el panel de detalles, abren carpetas de destino dentro de Lynko y ofrecen "Abrir ubicación del destino" en el menú contextual |
 | **Búsqueda en todo el equipo** | Filtra la carpeta actual o busca todos los archivos de todos los discos NTFS, sin importar mayúsculas ni acentos. Tus archivos salen antes que los del sistema |
+| **Búsqueda dentro de documentos** | Encuentra palabras dentro de PDF, Word, Excel, PowerPoint, OpenDocument, texto y código, en una carpeta o en todo el equipo, y muestra la frase |
 | **En vivo** | Lo que creas, mueves, renombras o borras aparece automáticamente |
 | **Memoria de borrados** | Nombre, ruta, fecha y, si se conoce, tamaño de lo que se borró, incluso con Lynko cerrado, con opción de restaurar lo que sigue en la Papelera |
-| **Espacio en disco** | Mapa de bloques con lo que más ocupa en cada disco o carpeta, además de listas para la Papelera, instaladores en Descargas, carpetas `node_modules` y `target`, y los archivos más grandes |
+| **Espacio en disco** | Mapa de bloques con lo que más ocupa en cada disco o carpeta, además de listas para la Papelera, instaladores en Descargas, carpetas `node_modules` y `target`, archivos repetidos y los archivos más grandes |
 | **Ligero en reposo** | Ventana renderizada por software sin actividad en reposo; tras un minuto sin uso, el lector guarda el índice y libera la memoria |
 
 ## Cómo empezar
 
-Necesitas Windows con discos NTFS y [Rust](https://rustup.rs). Todavía no hay instalador.
+Necesitas Windows con discos NTFS y [Rust](https://rustup.rs).
 
 Compila desde el código fuente y abre la ventana (no hace falta ser administrador para abrirla):
 
@@ -59,6 +60,15 @@ target\release\lynko-app.exe
 ```
 
 Cuando abres la búsqueda en todo el equipo, Espacio o el seguimiento en vivo de borrados en la ventana, Lynko pide permiso de administrador para iniciar su lector NTFS aparte.
+
+Para instalarlo, así pregunta una sola vez y aparece en el menú Inicio:
+
+```
+copy target\release\lynko-app.exe target\Lynko-Setup.exe
+target\Lynko-Setup.exe
+```
+
+El instalador también puede hacer que Lynko abra tus carpetas y `Win+E`. Viene apagado y se puede apagar en Personalizar. Para quitar Lynko, usa Aplicaciones instaladas de Windows.
 
 Si prefieres la herramienta de terminal, abre una terminal **como administrador** (porque Windows lo exige para leer la tabla de archivos) y ejecuta:
 
@@ -109,15 +119,15 @@ Hasta dónde puede mirar atrás después de estar cerrado depende del tamaño de
 
 - **Tus archivos:** el motor de búsqueda nunca los toca. La ventana solo copia, mueve, renombra o borra lo que tú le pides, con las operaciones del propio Windows. Lo borrado va a la Papelera, salvo que elijas eliminarlo para siempre.
 - **El diario de cambios:** Lynko lo activa en cada disco que indexa, o lo amplía a 256 MB si es más pequeño. Es espacio en disco, no memoria, y se queda así al cerrar Lynko. No lo hace si quedan menos de 2 GB libres. Usa `--no-adjust` en la herramienta de terminal para evitarlo y `fsutil usn queryjournal C:` para ver cómo está.
-- **Permiso:** la ventana funciona sin permisos de administrador. Solo cuando le pides buscar en todos tus discos, medir tus discos o seguir los borrados abre un lector aparte con tu permiso, que lee el índice pero nunca cambia tus archivos, y se cierra con la ventana.
-- **Sus propios datos:** el índice y el historial de borrados viven en `%LOCALAPPDATA%\Lynko`, y la configuración, temas propios y registros viven en `%APPDATA%\Lynko`. Todo se queda en tu PC y Lynko nunca lo envía a ningún lado.
+- **Permiso:** la ventana funciona sin permisos de administrador. Solo cuando le pides buscar en todos tus discos, medir tus discos o seguir los borrados abre un lector aparte con tu permiso, que lee el índice pero nunca cambia tus archivos, y se cierra con la ventana. Si instalas Lynko, ese lector pasa a ser un servicio de Windows que arranca con la PC. Solo le responde a quien lo instaló, y solo con nombres, tamaños y fechas, que incluyen los de otras cuentas de la PC.
+- **Sus propios datos:** el índice y el historial de borrados viven en `%LOCALAPPDATA%\Lynko`, y la configuración, temas propios y registros viven en `%APPDATA%\Lynko`. El servicio instalado guarda su índice y su historial en su propia carpeta de Windows. Para que la próxima búsqueda dentro de documentos sea rápida, el texto de los PDF y archivos de Office se guarda en `%LOCALAPPDATA%\Lynko\text`. Todo se queda en tu PC y Lynko nunca lo envía a ningún lado.
 
 ## Limitaciones
 
 - El índice (búsqueda en todo el equipo, medición de Espacio e historial de borrados) es solo para NTFS. Puedes navegar discos exFAT, FAT32 y memorias USB en la ventana, pero no se indexan.
 - Leer la tabla de archivos NTFS necesita permisos de administrador (se piden solo al usar la búsqueda en todo el equipo, Espacio, seguimiento de borrados en vivo o la herramienta de terminal).
-- Busca por nombre, no dentro de los archivos.
-- Todavía no hay instalador.
+- No busca dentro de PDF escaneados sin texto, documentos con contraseña ni archivos que solo están en la nube.
+- El instalador no está firmado, así que Windows muestra un editor desconocido.
 - Por ahora se probó en una sola PC con Windows 11.
 
 ## Plan
@@ -125,8 +135,9 @@ Hasta dónde puede mirar atrás después de estar cerrado depende del tamaño de
 - [x] Índice NTFS, búsqueda instantánea, cambios en vivo y memoria de borrados
 - [x] Índice guardado y poca memoria en reposo
 - [x] Ventana nativa con pestañas, temas, operaciones con deshacer, arrastrar y soltar, vistas Borrados y Espacio, búsqueda en todo el equipo, grupos, menús Ordenar y Ver con iconos, movimiento al ordenar, accesos directos (`.lnk`) y opciones de vista
-- [ ] Instalador y servicio lector en segundo plano (permiso pedido una sola vez)
-- [ ] Más opciones de Windows en el menú contextual, expulsar USB, archivos recientes, diseños de ajuste de ventana y archivos repetidos en Espacio
+- [x] Instalador y servicio lector en segundo plano (permiso pedido una sola vez)
+- [x] Archivos repetidos en Espacio y búsqueda dentro de documentos
+- [ ] Más opciones de Windows en el menú contextual, expulsar USB, archivos recientes y diseños de ajuste de ventana
 - [ ] Búsqueda local con IA por descripción (en la PC o pidiendo permiso antes de enviar algo)
 - [ ] Acciones en lenguaje natural, siempre con vista previa y deshacer (en la PC o pidiendo permiso antes de enviar algo)
 

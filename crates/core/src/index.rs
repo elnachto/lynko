@@ -694,6 +694,41 @@ impl Index {
         top_by_size(files, limit)
     }
 
+    pub fn same_size(&self, least: u64, wanted: impl Fn(&str) -> bool + Sync) -> Vec<(u32, u64)> {
+        let mut files: Vec<(u32, u64)> = self
+            .entries
+            .par_iter()
+            .enumerate()
+            .filter(|(i, e)| {
+                e.record >= RESERVED
+                    && e.record != NONE
+                    && !self.folder[e.record as usize]
+                    && self.primary[e.record as usize] == *i as u32
+                    && self.size.at(e.record as usize) >= least
+            })
+            .map(|(i, e)| (i as u32, self.size.at(e.record as usize)))
+            .filter(|(i, _)| wanted(&self.path(*i)))
+            .collect();
+        files.par_sort_unstable_by_key(|&(entry_id, size)| (Reverse(size), entry_id));
+        files
+    }
+
+    pub fn files_ending(&self, endings: &[&str], wanted: impl Fn(&str) -> bool + Sync) -> Vec<u32> {
+        self.entries
+            .par_iter()
+            .enumerate()
+            .filter(|(i, e)| {
+                e.record >= RESERVED
+                    && e.record != NONE
+                    && !self.folder[e.record as usize]
+                    && self.primary[e.record as usize] == *i as u32
+                    && ending(self.folded_name(*i)).is_some_and(|found| endings.iter().any(|end| end.as_bytes() == found))
+            })
+            .map(|(i, _)| i as u32)
+            .filter(|i| wanted(&self.path(*i)))
+            .collect()
+    }
+
     pub(crate) fn is_alive(&self, record: u32, sequence: u16) -> bool {
         self.exists(record) && self.sequence[record as usize] == sequence
     }
@@ -1011,6 +1046,11 @@ mod tests {
             assert!(!is_noise(path), "{path}");
         }
     }
+}
+
+fn ending(name: &[u8]) -> Option<&[u8]> {
+    let dot = name.iter().rposition(|byte| *byte == b'.')?;
+    (dot > 0).then(|| &name[dot + 1..])
 }
 
 fn keep_best(hits: &mut Vec<Hit>, limit: usize) {

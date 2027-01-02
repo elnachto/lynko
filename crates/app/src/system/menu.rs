@@ -78,6 +78,7 @@ const HIDDEN_VERBS: &[&str] = &[
     "opennewtab",
     "opennewwindow",
     "explore",
+    "lynko",
     "find",
     "openas",
     "cut",

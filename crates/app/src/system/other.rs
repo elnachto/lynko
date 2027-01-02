@@ -491,7 +491,7 @@ pub fn empty_bin(_owner: isize) {
     BIN.lock().unwrap().clear();
 }
 
-pub fn start_engine(_owner: isize) -> std::io::Result<(Reader, Writer)> {
+pub fn start_engine(_owner: isize, _quiet: bool) -> std::io::Result<(Reader, Writer)> {
     use std::process::{Command, Stdio};
     let mut child = Command::new(std::env::current_exe()?)
         .args(["--engine", "-"])
@@ -531,4 +531,58 @@ pub fn rename_new(from: &str, to: &str) -> std::io::Result<()> {
         return Err(std::io::ErrorKind::AlreadyExists.into());
     }
     std::fs::rename(from, to)
+}
+
+pub fn document_text(_path: &std::path::Path, _most: usize) -> Option<String> {
+    None
+}
+
+pub fn in_background(_command: &mut std::process::Command) {}
+
+pub fn reader_ready() -> bool {
+    false
+}
+
+pub fn installed() -> Option<std::path::PathBuf> {
+    std::env::var_os("LYNKO_INSTALLED").map(std::path::PathBuf::from)
+}
+
+static FOLDERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn has_folders() -> bool {
+    FOLDERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn take_folders() -> bool {
+    FOLDERS.store(true, std::sync::atomic::Ordering::Relaxed);
+    true
+}
+
+pub fn release_folders() {
+    FOLDERS.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn put_on_desktop() {}
+
+pub fn take_off_desktop() {}
+
+pub fn user_id() -> Option<String> {
+    Some("S-1-5-21-1-2-3-1000".to_string())
+}
+
+pub fn run_elevated(_words: &str, _owner: isize) -> Result<(), u32> {
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    Ok(())
+}
+
+pub fn run_service(_user: &str) -> std::io::Result<()> {
+    Ok(())
+}
+
+pub fn install_machine(_user: &str, _data: &str) -> u32 {
+    0
+}
+
+pub fn remove_machine(_forget: bool) -> u32 {
+    0
 }

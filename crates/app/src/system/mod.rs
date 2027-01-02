@@ -1,7 +1,11 @@
 #[cfg(windows)]
+mod documents;
+#[cfg(windows)]
 mod drag;
 #[cfg(windows)]
 mod files;
+#[cfg(windows)]
+mod install;
 #[cfg(windows)]
 mod menu;
 #[cfg(windows)]
@@ -9,7 +13,7 @@ mod pipe;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use {drag::*, files::*, menu::*, pipe::*, windows::*};
+pub use {documents::*, drag::*, files::*, install::*, menu::*, pipe::*, windows::*};
 
 #[cfg(not(windows))]
 mod other;

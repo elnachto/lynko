@@ -1,0 +1,93 @@
+import { Look, Say, Shape } from "look.slint";
+import { Caption, Glyph, Plain, Switch } from "parts.slint";
+
+export component SetupWindow inherits Window {
+    in property <image> logo;
+    in property <bool> removing;
+    in property <bool> updating;
+    in property <int> step;
+    in property <string> problem;
+    in-out property <bool> folders;
+    in-out property <bool> desktop: true;
+    in-out property <bool> forget;
+    callback start;
+    callback finish;
+    callback leave;
+
+    title: removing ? Say.t("Remove Lynko", "Quitar Lynko") : Say.t("Install Lynko", "Instalar Lynko");
+    no-frame: true;
+    default-font-family: "Figtree";
+    default-font-size: Look.body;
+    background: Look.window;
+    width: 440px * Look.scale;
+    height: 430px * Look.scale;
+    forward-focus: keys;
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape && root.step != 1) { root.leave(); return accept; }
+            if (event.text == Key.Return && root.step != 1) { if (root.step == 2) { root.finish(); } else { root.start(); } return accept; }
+            return reject;
+        }
+        Rectangle {
+            border-width: 1px;
+            border-color: Look.line;
+            WindowMoveArea { height: 40px; }
+            Caption { x: parent.width - 46px; y: 0px; height: 34px; shape: Shape.close; danger: true; enabled: root.step != 1; label: Say.t("Close", "Cerrar"); clicked => { root.leave(); } }
+            VerticalLayout {
+                padding: 28px;
+                padding-top: 52px;
+                spacing: 14px;
+                Image { height: 76px * Look.scale; source: root.logo; image-fit: contain; }
+                Text {
+                    text: root.step == 2 ? (root.removing ? Say.t("Lynko was removed", "Lynko se quitó") : Say.t("Lynko is ready", "Lynko está listo"))
+                        : root.step == 1 ? (root.removing ? Say.t("Removing...", "Quitando...") : Say.t("Installing...", "Instalando..."))
+                        : root.removing ? Say.t("Remove Lynko", "Quitar Lynko") : root.updating ? Say.t("Update Lynko", "Actualizar Lynko") : Say.t("Install Lynko", "Instalar Lynko");
+                    color: Look.ink;
+                    font-size: Look.title * 1.5;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    if root.step == 1: Rectangle {
+                        width: 200px;
+                        height: 4px;
+                        border-radius: 2px;
+                        background: Look.nav;
+                        clip: true;
+                        Rectangle {
+                            width: 70px;
+                            x: -70px + 270px * mod(animation-tick() / 1.4s, 1);
+                            border-radius: 2px;
+                            background: Look.accent;
+                        }
+                    }
+                    if root.step == 3: Text { width: 100%; text: root.problem; color: Look.danger; font-weight: 600; wrap: word-wrap; horizontal-alignment: center; }
+                    if root.step == 0: VerticalLayout {
+                        alignment: center;
+                        spacing: 4px;
+                        if !root.removing: Switch { text: Say.t("Open folders and Win+E with Lynko", "Abrir las carpetas y Win+E con Lynko"); on: root.folders; toggled => { root.folders = !root.folders; } }
+                        if !root.removing: Switch { text: Say.t("Shortcut on the desktop", "Acceso directo en el escritorio"); on: root.desktop; toggled => { root.desktop = !root.desktop; } }
+                        if root.removing: Switch { text: Say.t("Also forget settings and deletions", "Olvidar también ajustes y borrados"); on: root.forget; toggled => { root.forget = !root.forget; } }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    if root.step != 2: Plain { horizontal-stretch: 1; preferred-width: 0px; height: 38px * Look.scale; enabled: root.step != 1; text: Say.t("Cancel", "Cancelar"); clicked => { root.leave(); } }
+                    Plain {
+                        horizontal-stretch: 1;
+                        preferred-width: 0px;
+                        height: 38px * Look.scale;
+                        strong: true;
+                        enabled: root.step != 1;
+                        text: root.step == 2 ? (root.removing ? Say.t("Close", "Cerrar") : Say.t("Open Lynko", "Abrir Lynko"))
+                            : root.step == 3 ? Say.t("Try again", "Reintentar")
+                            : root.removing ? Say.t("Remove", "Quitar") : root.updating ? Say.t("Update", "Actualizar") : Say.t("Install", "Instalar");
+                        clicked => { if (root.step == 2) { root.finish(); } else { root.start(); } }
+                    }
+                }
+            }
+        }
+    }
+}

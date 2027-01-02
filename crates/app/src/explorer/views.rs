@@ -1,3 +1,4 @@
+use super::finds::{inside_of, searched, Arrival, INSIDE};
 use super::{current, model, paint, virtual_place, Explorer, BY_RELEVANCE, DELETED, FOUND, GAMES, GAME_SAVES, SEARCH, SPACE, STEP};
 use crate::blocks;
 use crate::engine::{self, Answer, Ask, Engine, Row};
@@ -16,7 +17,8 @@ const LARGE: &str = "large";
 const MODULES: &str = "modules";
 const INSTALLERS: &str = "installers";
 const BIN: &str = "bin";
-const SAVINGS: [&str; 4] = [BIN, INSTALLERS, MODULES, LARGE];
+pub const TWINS: &str = "twins";
+const SAVINGS: [&str; 5] = [BIN, INSTALLERS, MODULES, TWINS, LARGE];
 
 #[derive(Default)]
 pub enum Permit {
@@ -31,7 +33,7 @@ pub struct Savings {
     sizes: HashMap<&'static str, u64>,
 }
 
-fn entry(row: Row, state: State) -> Entry {
+pub fn entry(row: Row, state: State) -> Entry {
     Entry {
         state,
         name: folder::last_name(&row.path),
@@ -130,7 +132,7 @@ impl Explorer {
         if path == SPACE {
             return Some(self.say("Space", "Espacio"));
         }
-        if let Some(text) = path.strip_prefix(SEARCH) {
+        if let Some(text) = searched(path) {
             return Some(self.say(&format!("Search: {text}"), &format!("Buscar: {text}")));
         }
         if let Some(name) = path.strip_prefix(FOUND) {
@@ -146,13 +148,14 @@ impl Explorer {
         match name {
             BIN => self.say("Recycle Bin", "Papelera de reciclaje"),
             INSTALLERS => self.say("Installers in Downloads", "Instaladores en Descargas"),
+            TWINS => self.say("Repeated files", "Archivos repetidos"),
             MODULES => self.say("Project build folders", "Carpetas node_modules y target"),
             _ => self.say("Largest files", "Archivos más grandes"),
         }
     }
 
     pub(super) fn view_above(&self, path: &str) -> Option<String> {
-        if path == GAMES || path == DELETED || path == SPACE || path.starts_with(SEARCH) {
+        if path == GAMES || path == DELETED || path == SPACE || searched(path).is_some() {
             return Some(String::new());
         }
         if path.starts_with(GAME_SAVES) {
@@ -176,7 +179,7 @@ impl Explorer {
             6
         } else if location == DELETED {
             1
-        } else if location.starts_with(SEARCH) {
+        } else if searched(&location).is_some() {
             4
         } else if location.starts_with(FOUND) {
             2
@@ -205,6 +208,10 @@ impl Explorer {
         window.set_sort(sort);
         window.set_descending(descending);
         window.set_games_grouped(games_grouped);
+        window.set_twins(self.at_twins());
+        window.set_contents(inside_of(&self.location()).is_some());
+        window.set_whole(mode == 4 && !self.at_free_search());
+        window.set_free_search(self.at_free_search());
         self.show_permit();
         if mode != 3 {
             window.set_blocks(model(Vec::new()));
@@ -234,7 +241,7 @@ impl Explorer {
         }
         let (old_sort, old_descending) = self.sorting();
         let (sort, descending) = (sort.unwrap_or(old_sort), descending.unwrap_or(old_descending));
-        if (sort, descending) == (old_sort, old_descending) {
+        if (sort, descending) == (old_sort, old_descending) || self.at_twins() {
             return;
         }
         match self.mode() {
@@ -270,7 +277,21 @@ impl Explorer {
         window.set_permit(permit);
     }
 
+    pub(super) fn join_reader(&self) {
+        if self.reader.get() && matches!(*self.permit.borrow(), Permit::Missing) {
+            self.start_engine(true);
+        }
+    }
+
+    pub(super) fn permitted_already(&self) -> bool {
+        matches!(*self.permit.borrow(), Permit::Given(_))
+    }
+
     pub(super) fn ask_permit(&self) {
+        self.start_engine(false);
+    }
+
+    fn start_engine(&self, quiet: bool) {
         if !matches!(*self.permit.borrow(), Permit::Missing) {
             return;
         }
@@ -278,13 +299,14 @@ impl Explorer {
         self.show_permit();
         let engine = Engine::start(
             self.owner(),
-            |first| back(move |explorer| explorer.permitted(first)),
+            quiet,
+            move |first| back(move |explorer| explorer.permitted(first, quiet)),
             || back(|explorer| explorer.engine_lost()),
         );
         *self.starting.borrow_mut() = Some(engine);
     }
 
-    fn permitted(&self, first: Result<Answer, String>) {
+    fn permitted(&self, first: Result<Answer, String>, quiet: bool) {
         let engine = self.starting.borrow_mut().take();
         match (first, engine) {
             (Ok(first), Some(engine)) => {
@@ -292,6 +314,12 @@ impl Explorer {
                 if !first.problems.is_empty() {
                     *self.notice.borrow_mut() = Some(first.problems.join(". "));
                 }
+            }
+            (Err(_), _) if quiet => {
+                *self.permit.borrow_mut() = Permit::Missing;
+                self.reader.set(false);
+                self.show_permit();
+                return;
             }
             (Err(error), _) => {
                 *self.permit.borrow_mut() = Permit::Missing;
@@ -325,6 +353,10 @@ impl Explorer {
 
     pub(super) fn query(&self, turn: u64, x: f32, y: f32, fresh: bool) {
         let location = self.location();
+        let at = Arrival { turn, x, y, fresh };
+        if !self.free_view() {
+            self.join_reader();
+        }
         if location == DELETED {
             return self.query_deleted(turn, x, y, fresh);
         }
@@ -334,6 +366,18 @@ impl Explorer {
         if location == format!("{FOUND}{INSTALLERS}") {
             let downloads = self.downloads();
             std::thread::spawn(move || finish(engine::installers(&downloads)));
+            return;
+        }
+        if let Some((folder, text)) = inside_of(&location) {
+            if !self.query_inside(folder, text, at) {
+                self.answered(turn, Answer::default(), x, y, fresh);
+            }
+            return;
+        }
+        if self.at_twins() {
+            if !self.query_twins(at) {
+                self.answered(turn, Answer::default(), x, y, fresh);
+            }
             return;
         }
         if let Some(text) = location.strip_prefix(SEARCH) {
@@ -390,7 +434,7 @@ impl Explorer {
     pub(super) fn search_origin(&self) -> Option<String> {
         let tabs = self.tabs.borrow();
         let tab = &tabs[self.tab.get()];
-        if !tab.location().starts_with(SEARCH) {
+        if searched(tab.location()).is_none() {
             return None;
         }
         let before = tab.past.get(tab.position.checked_sub(1)?)?;
@@ -403,7 +447,10 @@ impl Explorer {
         match self.mode() {
             1 => self.load(0.0, 0.0, false),
             4 if text.is_empty() => self.leave_search(String::new()),
-            4 => self.search(&text),
+            4 => match inside_of(&self.location()) {
+                Some((folder, _)) => self.seek(format!("{INSIDE}{folder}|{text}")),
+                None => self.search(&text),
+            },
             0 if virtual_place(&self.location()) => {
                 if !text.is_empty() {
                     self.search(&text);
@@ -424,14 +471,17 @@ impl Explorer {
     }
 
     fn search(&self, text: &str) {
-        let location = format!("{SEARCH}{text}");
+        self.seek(format!("{SEARCH}{text}"));
+    }
+
+    pub(super) fn seek(&self, location: String) {
         {
             let mut tabs = self.tabs.borrow_mut();
             let tab = &mut tabs[self.tab.get()];
             if tab.location() == location {
                 return;
             }
-            if tab.location().starts_with(SEARCH) {
+            if searched(tab.location()).is_some() {
                 let position = tab.position;
                 tab.past[position] = location;
             } else {
@@ -447,7 +497,7 @@ impl Explorer {
         }
     }
 
-    fn leave_search(&self, text: String) {
+    pub(super) fn leave_search(&self, text: String) {
         {
             let mut tabs = self.tabs.borrow_mut();
             let tab = &mut tabs[self.tab.get()];
@@ -532,7 +582,7 @@ impl Explorer {
     }
 
     fn free_view(&self) -> bool {
-        self.location() == format!("{FOUND}{INSTALLERS}")
+        self.location() == format!("{FOUND}{INSTALLERS}") || self.at_free_search()
     }
 
     fn downloads(&self) -> String {
@@ -635,6 +685,7 @@ impl Explorer {
     }
 
     pub(super) fn show_overview(&self) {
+        self.join_reader();
         self.show_drives();
         self.show_savings();
         if let Some(notice) = self.notice.borrow_mut().take() {
@@ -669,7 +720,7 @@ impl Explorer {
         }
     }
 
-    fn saved(&self, sizes: &[(&'static str, u64)]) {
+    pub(super) fn saved(&self, sizes: &[(&'static str, u64)]) {
         self.savings.borrow_mut().sizes.extend(sizes.iter().copied());
         if self.location() == SPACE {
             self.show_savings();
@@ -679,7 +730,7 @@ impl Explorer {
     pub(super) fn show_savings(&self) {
         let Some(window) = self.window.upgrade() else { return };
         let sizes = self.savings.borrow().sizes.clone();
-        let icons = ["deleted", "application", "code", "duplicates"];
+        let icons = ["deleted", "application", "code", "duplicates", "video"];
         window.set_savings(model(
             SAVINGS
                 .iter()
@@ -689,7 +740,7 @@ impl Explorer {
                     icon: self.icon(icon, self.slot_pixels(26.0, false)),
                     size: sizes.get(name).map(|size| folder::size(*size, self.spanish)).unwrap_or_default().into(),
                     empties: *name == BIN,
-                    active: sizes.get(name).is_none_or(|size| *size > 0),
+                    active: *name == TWINS || sizes.get(name).is_none_or(|size| *size > 0),
                 })
                 .collect(),
         ));
@@ -828,8 +879,14 @@ impl Explorer {
                 self.say(&format!("{count} items"), &format!("{count} elementos"))
             });
         }
-        if (mode == 3 || mode == 4) && !matches!(*self.permit.borrow(), Permit::Given(_)) {
+        if (mode == 3 || mode == 4) && !matches!(*self.permit.borrow(), Permit::Given(_)) && !self.at_free_search() {
             return Some(String::new());
+        }
+        if inside_of(&self.location()).is_some() {
+            return Some(self.inside_status());
+        }
+        if self.at_twins() {
+            return Some(self.twins_status(count));
         }
         if self.mode() == 4 {
             let results = match (total, total > MOST_HITS) {

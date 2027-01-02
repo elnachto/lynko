@@ -214,6 +214,50 @@ fn list_zip_preview(path: &Path, limit: usize) -> Option<ArchivePreview> {
     })
 }
 
+pub fn read_members(path: &Path, wanted: impl Fn(&str) -> bool, mut each: impl FnMut(&str, &mut dyn Read)) -> Option<()> {
+    let mut file = File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    let (start, size, _) = locate_zip_cd(&mut file, length).ok()?;
+    if size > 16 * 1024 * 1024 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut list = vec![0u8; size as usize];
+    file.read_exact(&mut list).ok()?;
+    let mut members = Vec::new();
+    let mut rest = list.as_slice();
+    while rest.len() >= 46 && rest.starts_with(b"PK\x01\x02") {
+        let flags = read_u16_le(rest, 8)?;
+        let method = read_u16_le(rest, 10)?;
+        let mut compressed = u64::from(read_u32_le(rest, 20)?);
+        let mut uncompressed = u64::from(read_u32_le(rest, 24)?);
+        let mut offset = u64::from(read_u32_le(rest, 42)?);
+        let name = 46 + usize::from(read_u16_le(rest, 28)?);
+        let extra = name + usize::from(read_u16_le(rest, 30)?);
+        let end = extra + usize::from(read_u16_le(rest, 32)?);
+        let label = String::from_utf8_lossy(rest.get(46..name)?).into_owned();
+        parse_zip_extra(rest.get(name..extra)?, &mut uncompressed, &mut compressed, &mut offset, &mut None);
+        rest = rest.get(end..)?;
+        if flags & 1 == 0 && wanted(&label) {
+            members.push((label, method, compressed, offset));
+        }
+    }
+    members.sort();
+    for (label, method, compressed, offset) in members {
+        let Ok(data) = zip_data_offset(&mut file, offset) else { continue };
+        if file.seek(SeekFrom::Start(data)).is_err() {
+            continue;
+        }
+        let packed = (&mut file).take(compressed);
+        match method {
+            0 => each(&label, &mut BufReader::new(packed)),
+            8 => each(&label, &mut DeflateDecoder::new(BufReader::new(packed))),
+            _ => {}
+        }
+    }
+    Some(())
+}
+
 fn list_7z_preview(path: &Path, limit: usize) -> Option<ArchivePreview> {
     let file = File::open(path).ok()?;
     let reader = ArchiveReader::new_with_memory_limit(file, Password::empty(), SEVENZ_MEM_LIMIT_KB).ok()?;

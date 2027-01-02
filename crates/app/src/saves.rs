@@ -184,7 +184,15 @@ pub struct BackupOutcome {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct Nested {
+    label: &'static str,
+    path: PathBuf,
+    name: String,
+}
+
 pub struct SaveSearchRoots {
+    nested: std::sync::OnceLock<Vec<Nested>>,
     pub roots: Vec<(&'static str, PathBuf)>,
     pub steam_dir: Option<PathBuf>,
     pub local_app_data: Option<PathBuf>,
@@ -214,11 +222,55 @@ impl SaveSearchRoots {
             roots.push(("AppData Roaming", roaming));
         }
         Self {
+            nested: Default::default(),
             roots,
             steam_dir: crate::games::steam_root_dir(),
             local_app_data: local,
         }
     }
+
+    fn nested(&self) -> &[Nested] {
+        self.nested.get_or_init(|| {
+            self.roots
+                .iter()
+                .filter(|(label, _)| !matches!(*label, "AppData Local" | "AppData Roaming"))
+                .flat_map(|(label, root)| folders_in(root).into_iter().map(move |studio| (*label, studio)))
+                .filter(|(_, studio)| !is_ignored_dir_name(&folder_key(studio)))
+                .flat_map(|(label, studio)| folders_in(&studio).into_iter().map(move |path| (label, path)))
+                .map(|(label, path)| Nested { label, name: folder_key(&path), path })
+                .collect()
+        })
+    }
+}
+
+fn folders_in(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+fn folder_key(path: &Path) -> String {
+    path.file_name().map(|name| normalize_name(&name.to_string_lossy())).unwrap_or_default()
+}
+
+fn unity_identity(install: &Path) -> Option<(String, String)> {
+    let data = folders_in(install)
+        .into_iter()
+        .find(|path| path.to_string_lossy().ends_with("_Data") && path.join("app.info").is_file())?;
+    let text = fs::read_to_string(data.join("app.info")).ok()?;
+    let mut lines = text.trim_start_matches('\u{feff}').lines().map(str::trim).filter(|line| !line.is_empty());
+    Some((lines.next()?.to_string(), lines.next()?.to_string()))
+}
+
+fn only_logs(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else { return true };
+    entries.flatten().all(|entry| {
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        name.ends_with(".log") || name == "output_log.txt" || name == "unity" || name == "crashes"
+    })
 }
 
 pub fn normalize_name(raw: &str) -> String {
@@ -481,7 +533,26 @@ pub fn discover_saves_with_roots(
     let mut found: Vec<SaveFolder> = Vec::new();
     discover_launcher_saves(game, roots, &mut found);
 
-    let (game_keys, subtitle_keys, company_keys) = game_match_keys(game, extra_company, extra_product);
+    let (mut game_keys, subtitle_keys, mut company_keys) = game_match_keys(game, extra_company, extra_product);
+    if let Some((company, product)) = unity_identity(Path::new(&game.install_path)) {
+        for (label, root) in &roots.roots {
+            let place = root.join(&company).join(&product);
+            if *label == "AppData LocalLow" && !only_logs(&place) {
+                found.push(SaveFolder {
+                    path: clean_path(&place.to_string_lossy()),
+                    confidence: SaveConfidence::Certain,
+                    method: "Unity".to_string(),
+                });
+            }
+        }
+        let (product, company) = (normalize_name(&product), normalize_name(&company));
+        if !is_generic_product(&product) {
+            game_keys.push(product);
+        }
+        if !is_generic_company(&company) {
+            company_keys.push(company);
+        }
+    }
     let install_norm = norm_path(&game.install_path);
     if !game_keys.is_empty() {
         for (label, root) in &roots.roots {
@@ -535,6 +606,17 @@ pub fn discover_saves_with_roots(
                     }
                 }
             }
+        }
+    }
+
+    for nested in roots.nested() {
+        let matched = game_keys.iter().any(|key| key_matches_folder(&nested.name, key, false));
+        if matched && norm_path(&nested.path.to_string_lossy()) != install_norm && !only_logs(&nested.path) {
+            found.push(SaveFolder {
+                path: clean_path(&refine_save_subfolder(&nested.path).to_string_lossy()),
+                confidence: SaveConfidence::Probable,
+                method: format!("Studio folder ({})", nested.label),
+            });
         }
     }
 
@@ -602,7 +684,13 @@ pub fn folder_modified_unix(path: &str) -> i64 {
 pub fn discover_saves(game: &GameEntry, store: &GameSaveStore) -> Vec<SaveFolder> {
     let roots = SaveSearchRoots::system_default();
     let prefs = store.prefs_for(&game.id);
-    discover_saves_with_roots(game, &roots, &prefs, None, None)
+    let home = norm_path(&game.install_path);
+    let publisher = system::uninstall_entries()
+        .into_iter()
+        .find(|app| norm_path(&app.install_location) == home)
+        .map(|app| app.publisher.trim().to_string())
+        .filter(|publisher| !publisher.is_empty());
+    discover_saves_with_roots(game, &roots, &prefs, publisher.as_deref(), None)
 }
 
 pub fn discover_all_saves(games: &[GameEntry], store: &GameSaveStore) -> BTreeMap<String, Vec<SaveFolder>> {
@@ -1249,6 +1337,38 @@ mod tests {
     }
 
     #[test]
+    fn finds_saves_kept_under_the_name_of_the_studio() {
+        let dir = temp_dir("studio");
+        let low = dir.join("LocalLow");
+        let install = dir.join("Hollow Knight");
+        let saves = low.join("Team Cherry").join("Hollow Knight");
+        let _ = fs::create_dir_all(&saves);
+        let _ = fs::create_dir_all(install.join("hollow_knight_Data"));
+        let _ = fs::write(saves.join("user1.dat"), b"save");
+        let game = sample_game("steam:367520", "Hollow Knight", &install);
+        let find = || {
+            let roots = SaveSearchRoots {
+                nested: Default::default(),
+                roots: vec![("AppData LocalLow", low.clone())],
+                steam_dir: None,
+                local_app_data: None,
+            };
+            discover_saves_with_roots(&game, &roots, &GameSavePrefs::default(), None, None)
+        };
+        let guessed = find();
+        assert_eq!(guessed.len(), 1);
+        assert_eq!(guessed[0].confidence, SaveConfidence::Probable);
+        let _ = fs::write(install.join("hollow_knight_Data").join("app.info"), b"Team Cherry\nHollow Knight");
+        let known = find();
+        assert_eq!(known.len(), 1);
+        assert_eq!(known[0].confidence, SaveConfidence::Certain);
+        let _ = fs::remove_file(saves.join("user1.dat"));
+        let _ = fs::write(saves.join("Player.log"), b"log");
+        assert!(find().iter().all(|found| found.confidence != SaveConfidence::Certain));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn normalizes_matches_and_applies_user_overrides() {
         let dir = temp_dir("match");
         let steam = dir.join("Steam");
@@ -1265,6 +1385,7 @@ mod tests {
 
         let game = sample_game("steam:4200", "Alpha Quest: Deluxe", &install);
         let roots = SaveSearchRoots {
+            nested: Default::default(),
             roots: vec![("Saved Games", saved_games), ("AppData LocalLow", local_low)],
             steam_dir: Some(steam),
             local_app_data: None,

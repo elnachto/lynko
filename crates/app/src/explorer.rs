@@ -1,4 +1,6 @@
 mod drags;
+mod finds;
+mod frames;
 mod many;
 mod views;
 
@@ -38,7 +40,7 @@ const FOUND: &str = ":found:";
 const SEARCH: &str = ":search:";
 const BY_RELEVANCE: i32 = 4;
 const STEP: f32 = 24.0;
-const LOGO: &str = include_str!("../../../docs/logo.svg");
+pub const LOGO: &str = include_str!("../../../docs/logo.svg");
 const SORTS: [Sort; 4] = [Sort::Name, Sort::Modified, Sort::Kind, Sort::Size];
 
 thread_local! {
@@ -433,6 +435,8 @@ struct Explorer {
     permit: RefCell<views::Permit>,
     starting: RefCell<Option<Engine>>,
     savings: RefCell<views::Savings>,
+    finds: finds::Finds,
+    reader: Cell<bool>,
     other_sort: Cell<(i32, bool)>,
     total: Cell<usize>,
     newest: Cell<i64>,
@@ -1161,7 +1165,10 @@ impl Explorer {
         if path == DELETED {
             return self.icon("deleted", pixels);
         }
-        if path.starts_with(SEARCH) {
+        if let Some((folder, _)) = finds::inside_of(path).filter(|(folder, _)| !folder.is_empty()) {
+            return self.folder_icon(folder, pixels);
+        }
+        if finds::searched(path).is_some() {
             return self.icon("computer", pixels);
         }
         if path == SPACE || path.starts_with(FOUND) {
@@ -1474,6 +1481,9 @@ impl Explorer {
                         hidden: !game.available,
                         shortcut: false,
                         was: Default::default(),
+                        before: Default::default(),
+                        hit: Default::default(),
+                        after: Default::default(),
                         tint: 0,
                     };
                 }
@@ -1508,6 +1518,9 @@ impl Explorer {
                         hidden: false,
                         shortcut: false,
                         was: Default::default(),
+                        before: Default::default(),
+                        hit: Default::default(),
+                        after: Default::default(),
                         tint: 0,
                     };
                 }
@@ -1526,7 +1539,7 @@ impl Explorer {
                         marked,
                         faded: false,
                         name: entry.name.as_str().into(),
-                        icon: self.icon("archive", px),
+                        icon: self.icon("saves", px),
                         modified: folder::date(rec.manifest.created_unix, self.spanish).into(),
                         kind: files.into(),
                         size: folder::size(rec.manifest.total_bytes, self.spanish).into(),
@@ -1535,6 +1548,9 @@ impl Explorer {
                         hidden: false,
                         shortcut: false,
                         was: Default::default(),
+                        before: Default::default(),
+                        hit: Default::default(),
+                        after: Default::default(),
                         tint: 0,
                     };
                 }
@@ -1543,7 +1559,11 @@ impl Explorer {
         let extensions = self.settings.borrow().file_extensions;
         let shown = |name: &str| folder::shown_name(name, entry.folder, extensions).into();
         let fresh = self.new_name(&entry.path);
+        let quote = if mode == 4 { self.quote(&entry.path) } else { None }.unwrap_or_default();
         Item {
+            before: quote.before.into(),
+            hit: quote.hit.into(),
+            after: quote.after.into(),
             marked,
             faded: self.cut.borrow().contains(&entry.path),
             tint: fresh.as_ref().map_or(0, |fresh| if fresh.wrong { 2 } else { 1 }),
@@ -3288,6 +3308,7 @@ impl Explorer {
                         window.set_menu_game_state(GameMenuState {
                             id: game.id.as_str().into(),
                             available: game.available,
+                            several: self.items.marked.borrow().len() > 1,
                             can_play: game.launch_target.is_some(),
                             has_mods: game.mods_path.is_some(),
                             has_saves,
@@ -4573,7 +4594,11 @@ impl Explorer {
         let Some(game) = target else { return };
         match action {
             "folder" => {
-                if game.available {
+                let marked = self.items.marked_entries();
+                let path = format!(":game:{id}");
+                if marked.len() > 1 && marked.iter().any(|entry| entry.path == path) {
+                    self.open_all(marked);
+                } else if game.available {
                     self.go(&game.install_path, STEP, 0.0);
                 }
             }
@@ -5107,6 +5132,10 @@ impl Explorer {
     }
 
     fn fact_action(&self, action: &str) {
+        let marked = self.items.marked_entries();
+        if marked.len() > 1 && action == "folder" {
+            return self.open_all(marked);
+        }
         let Some(entry) = self.selected() else { return };
         if let Some(id) = entry.path.strip_prefix(":game:") {
             self.game_action(id, action);
@@ -6859,10 +6888,11 @@ impl Explorer {
         self.turn.set(turn);
         self.pictures.borrow_mut().forget_waiting();
         let location = self.location();
+        self.watch_turn(turn, &location);
         if fresh {
             window.invoke_focus_keys();
             let kept = self.keep_filter.borrow_mut().take().unwrap_or_default();
-            let text = location.strip_prefix(SEARCH).unwrap_or(&kept);
+            let text = finds::searched(&location).unwrap_or(&kept);
             if window.get_filter() != text {
                 window.set_filter(text.into());
             }
@@ -6872,7 +6902,7 @@ impl Explorer {
             self.close_many();
             self.other_sort.set(if location == DELETED {
                 (1, true)
-            } else if location.starts_with(SEARCH) {
+            } else if finds::searched(&location).is_some() {
                 (BY_RELEVANCE, false)
             } else {
                 (3, true)
@@ -7304,6 +7334,8 @@ impl Explorer {
             self.arrange_games(filter.as_str())
         } else if mode == 6 {
             self.arrange_game_saves(filter.as_str())
+        } else if self.at_twins() {
+            self.arrange_twins(filter.as_str())
         } else if relevant {
             let order: Vec<usize> = (0..entries.len()).collect();
             let groups = vec![Group {
@@ -7394,7 +7426,18 @@ impl Explorer {
         self.items.mark(rows);
         window.set_selected(cursor.map_or(-1, |row| row as i32));
         self.show_facts();
+        if self.at_twins() {
+            self.show_twins();
+        }
         self.selection_moved();
+    }
+
+    fn show_status(&self) {
+        let Some(window) = self.window.upgrade() else { return };
+        if self.items.marked.borrow().is_empty() {
+            let count = self.items.order.borrow().len();
+            window.set_status(self.view_status(count).unwrap_or_default().into());
+        }
     }
 
     fn marked_paths(&self) -> HashSet<String> {
@@ -7602,9 +7645,18 @@ impl Explorer {
                     } else {
                         self.say(&format!("{games_count} games"), &format!("{games_count} juegos"))
                     };
-                    add("Content", "Contenido", label);
+                    if marked.len() > 1 {
+                        add("Size", "Tamaño", folder::size(marked.iter().map(|entry| entry.size).sum(), self.spanish));
+                        actions.push(PanelAction {
+                            id: "folder".into(),
+                            label: self.say("Open folders", "Abrir carpetas").into(),
+                        });
+                        window.set_fact_name(self.say(&format!("{count} games"), &format!("{count} juegos")).into());
+                    } else {
+                        add("Content", "Contenido", label);
+                        window.set_fact_name(self.say("Games", "Juegos").into());
+                    }
                     window.set_fact_icon(self.icon("games", self.fact_icon_pixels()));
-                    window.set_fact_name(self.say("Games", "Juegos").into());
                 }
             }
             window.set_fact_preview_can_ql(has_game);
@@ -7679,7 +7731,7 @@ impl Explorer {
                             id: "open".into(),
                             label: self.say("Open folder", "Abrir carpeta").into(),
                         });
-                        window.set_fact_icon(self.icon("archive", self.fact_icon_pixels()));
+                        window.set_fact_icon(self.icon("saves", self.fact_icon_pixels()));
                         window.set_fact_name(e.name.as_str().into());
                     }
                 }
@@ -7842,38 +7894,11 @@ impl Explorer {
         };
         self.dark.set(dark);
         let tone = self.tone();
-        let shade = |light, share| paint(tone.shade(light, share));
         let neutral = {
             let themes = self.themes.borrow();
             themes.list[themes.position(&settings.theme)].neutral
         };
-        let calm = |light, share| paint(tone.shade(light, if neutral { 0.0 } else { share }));
-        let look = window.global::<Look>();
-        look.set_dark(dark);
-        if dark {
-            look.set_window(calm(0.235, 0.24));
-            look.set_pane(calm(0.285, 0.26));
-            look.set_ink(calm(0.965, 0.08));
-            look.set_muted(calm(0.81, 0.26));
-            look.set_line(calm(0.38, 0.34));
-            look.set_hover(calm(0.325, 0.28));
-            look.set_selected(shade(0.41, 0.42));
-            look.set_nav(calm(0.33, 0.28));
-            look.set_accent(shade(0.8, 1.0));
-            look.set_menu(calm(0.325, 0.3));
-        } else {
-            look.set_window(calm(if neutral { 0.963 } else { 0.945 }, 0.11));
-            look.set_pane(Color::from_rgb_u8(255, 255, 255));
-            look.set_ink(calm(0.27, 0.28));
-            look.set_muted(calm(0.47, 0.25));
-            look.set_line(calm(0.9, 0.15));
-            look.set_hover(calm(0.965, 0.08));
-            look.set_selected(shade(0.905, 0.27));
-            look.set_nav(calm(0.905, 0.17));
-            look.set_accent(shade(0.49, 0.7));
-            look.set_menu(Color::from_rgb_u8(255, 255, 255));
-        }
-        look.set_bar(shade(0.64, 0.9));
+        dress(&window.global::<Look>(), tone, dark, neutral);
         window.window().set_dark_title(match settings.appearance.as_str() {
             "light" => Some(false),
             "dark" => Some(true),
@@ -7913,9 +7938,7 @@ impl Explorer {
                 })
                 .collect(),
         ));
-        let logo = LOGO
-            .replace("#0E7A57", &hex(tone.shade(tone.light - 0.22, 0.72)))
-            .replace("#2CC58C", &hex(tone.shade(tone.light, 1.0)));
+        let logo = logo(tone);
         window.set_logo(Image::load_from_svg_data(logo.as_bytes()).unwrap_or_default());
         window.set_program_icons(settings.program_icons);
         window.set_details(settings.details);
@@ -8027,6 +8050,12 @@ impl Explorer {
         let Some(entry) = usize::try_from(row).ok().and_then(|row| self.items.entry(row)) else {
             return;
         };
+        if matches!(self.mode(), 0 | 4 | 5 | 6) {
+            let marked = self.items.marked_entries();
+            if marked.len() > 1 && marked.iter().any(|other| other.path == entry.path) {
+                return self.open_all(marked);
+            }
+        }
         if self.mode() != 0 {
             self.open_entry(&entry);
         } else if entry.folder {
@@ -8230,6 +8259,7 @@ impl Explorer {
             ("Delete", "Eliminar", "Del"),
             ("Open", "Abrir", "Enter"),
             ("Delete for good", "Eliminar para siempre", "Shift Del"),
+            ("New window", "Ventana nueva", "Ctrl N"),
             ("Open in new tab", "Abrir en otra pestaña", "Ctrl Enter"),
             ("New folder", "Nueva carpeta", "Ctrl Shift N"),
             ("Back and forward", "Atrás y adelante", "Alt ← | →"),
@@ -8246,6 +8276,7 @@ impl Explorer {
             ("Properties", "Propiedades", "Alt Enter"),
             ("Details panel", "Panel de detalles", "Alt P"),
             ("Jump to a name", "Saltar a un nombre", "A - Z"),
+            ("Quick look", "Vista rápida", "Space"),
             ("Refresh", "Actualizar", "F5"),
         ]
         .into_iter()
@@ -8256,6 +8287,7 @@ impl Explorer {
                     .map(|key| match (key, self.spanish) {
                         ("Shift", true) => "Mayús".into(),
                         ("Del", true) => "Supr".into(),
+                        ("Space", true) => "Espacio".into(),
                         _ => key.into(),
                     })
                     .collect(),
@@ -8558,6 +8590,9 @@ impl Explorer {
         if self.guarded(&paths) {
             return;
         }
+        if !paths.is_empty() && self.at_twins() {
+            return self.delete_twins(paths, forever);
+        }
         if !paths.is_empty() && self.mode() != 1 {
             self.run(Job::Delete { paths, forever }, false);
         }
@@ -8729,6 +8764,7 @@ impl Explorer {
         self.show_system();
         self.show_clipboard();
         self.accept_drags();
+        self.catch_settings();
         let refresh = self.refresh_on_focus.replace(false);
         if refresh && self.mode() == 0 && !virtual_place(&self.location()) {
             self.folder_sizes.borrow_mut().mark_ancestors_stale(&self.location());
@@ -9403,6 +9439,41 @@ fn format_eta(seconds: f64, spanish: bool) -> String {
     }
 }
 
+pub fn dress(look: &Look<'_>, tone: Tone, dark: bool, neutral: bool) {
+    let shade = |light, share| paint(tone.shade(light, share));
+    let calm = |light, share| paint(tone.shade(light, if neutral { 0.0 } else { share }));
+    look.set_dark(dark);
+    if dark {
+        look.set_window(calm(0.235, 0.24));
+        look.set_pane(calm(0.285, 0.26));
+        look.set_ink(calm(0.965, 0.08));
+        look.set_muted(calm(0.81, 0.26));
+        look.set_line(calm(0.38, 0.34));
+        look.set_hover(calm(0.325, 0.28));
+        look.set_selected(shade(0.41, 0.42));
+        look.set_nav(calm(0.33, 0.28));
+        look.set_accent(shade(0.8, 1.0));
+        look.set_menu(calm(0.325, 0.3));
+    } else {
+        look.set_window(calm(if neutral { 0.963 } else { 0.945 }, 0.11));
+        look.set_pane(Color::from_rgb_u8(255, 255, 255));
+        look.set_ink(calm(0.27, 0.28));
+        look.set_muted(calm(0.47, 0.25));
+        look.set_line(calm(0.9, 0.15));
+        look.set_hover(calm(0.965, 0.08));
+        look.set_selected(shade(0.905, 0.27));
+        look.set_nav(calm(0.905, 0.17));
+        look.set_accent(shade(0.49, 0.7));
+        look.set_menu(Color::from_rgb_u8(255, 255, 255));
+    }
+    look.set_bar(shade(0.64, 0.9));
+}
+
+pub fn logo(tone: Tone) -> String {
+    LOGO.replace("#0E7A57", &hex(tone.shade(tone.light - 0.22, 0.72)))
+        .replace("#2CC58C", &hex(tone.shade(tone.light, 1.0)))
+}
+
 fn sync_child_look(main: &AppWindow, target_look: &Look<'_>, target_say: &Say<'_>) {
     let src_look = main.global::<Look>();
     let src_say = main.global::<Say>();
@@ -9423,7 +9494,7 @@ fn sync_child_look(main: &AppWindow, target_look: &Look<'_>, target_say: &Say<'_
     target_say.set_spanish(src_say.get_spanish());
 }
 
-fn window_hwnd(window: &slint::Window) -> isize {
+pub fn window_hwnd(window: &slint::Window) -> isize {
     use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use slint::winit_030::WinitWindowAccessor;
     let owner = Cell::new(0);
@@ -9480,10 +9551,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
     let window = AppWindow::new()?;
     let spanish = system::spanish();
     window.global::<Say>().set_spanish(spanish);
-    let start = std::env::args()
-        .nth(1)
-        .filter(|path| path == GAMES || std::path::Path::new(path).is_dir())
-        .unwrap_or_else(|| HOME.to_string());
+    let opening = frames::opening(std::env::args().skip(1), |path| std::path::Path::new(path).is_dir());
+    let start = opening.location.unwrap_or_else(|| HOME.to_string());
     let items = Rc::new(Items {
         entries: RefCell::default(),
         order: RefCell::default(),
@@ -9599,6 +9668,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
         permit: RefCell::default(),
         starting: RefCell::default(),
         savings: RefCell::default(),
+        finds: finds::Finds::default(),
+        reader: Cell::new(false),
         other_sort: Cell::new((1, true)),
         total: Cell::new(0),
         newest: Cell::new(0),
@@ -9618,6 +9689,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     explorer.show_undo();
     explorer.show_clipboard();
     explorer.show_look();
+    explorer.show_installed();
     explorer.load(0.0, 0.0, true);
     if explorer.games.borrow().is_empty() {
         explorer.refresh_games();
@@ -9631,6 +9703,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         slint::CloseRequestResponse::HideWindow
     });
     window.show()?;
+    frames::settle_window(&window, opening.at);
     watch(&window);
     let result = slint::run_event_loop();
     explorer.stop_games_work();
@@ -9711,6 +9784,10 @@ fn connect(window: &AppWindow) {
             }
         })
     });
+    window.on_new_window(|| with(|e| e.new_window()));
+    window.on_open_in_window(|i| with(|e| if let Ok(row) = usize::try_from(i) { e.open_in_window(row) }));
+    window.on_move_tab(|id, to| with(|e| e.move_tab(id, to)));
+    window.on_tear_tab(|id, x, y| with(|e| e.tear_tab(id, x, y)));
     window.on_close_current_tab(|| with(|e| e.close_tab(e.tab.get())));
     window.on_next_tab(|by| with(|e| e.next_tab(by)));
     window.on_number_tab(|i| {
@@ -9839,6 +9916,9 @@ fn connect(window: &AppWindow) {
         })
     });
     window.on_search_all(|all| with(|e| e.search_all(all)));
+    window.on_search_in(|whole, contents| with(|e| e.search_in(whole, contents)));
+    window.on_mark_twins(|| with(|e| e.mark_twins()));
+    window.on_set_folders(|on| with(|e| e.set_folders(on)));
     window.on_filtered(|_| {
         with(|e| {
             e.filtered();

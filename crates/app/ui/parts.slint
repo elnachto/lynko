@@ -362,8 +362,43 @@ export component Heading inherits Text {
     font-weight: 700;
 }
 
+export component Switch inherits Rectangle {
+    in property <string> text;
+    in property <bool> on;
+    callback toggled;
+    height: Look.row;
+    border-radius: 8px;
+    background: touch.has-hover ? Look.hover : Look.hover.with-alpha(0);
+    animate background { duration: Look.quick; }
+    accessible-role: switch;
+    accessible-label: text;
+    accessible-checkable: true;
+    accessible-checked: on;
+    accessible-action-default => { root.toggled(); }
+    Text { x: 8px; width: parent.width - 62px; text: root.text; color: Look.ink; vertical-alignment: center; overflow: elide; }
+    Rectangle {
+        x: parent.width - 42px;
+        width: 34px;
+        height: 20px;
+        border-radius: 10px;
+        background: root.on ? Look.accent : Look.muted.mix(Look.pane, 0.45);
+        animate background { duration: Look.quick; }
+        Rectangle {
+            x: root.on ? 17px : 3px;
+            width: 14px;
+            height: 14px;
+            border-radius: 7px;
+            background: Look.pane;
+            animate x { duration: Look.soft; easing: ease-out; }
+        }
+    }
+    touch := TouchArea { clicked => { root.toggled(); } }
+    Reach { chosen => { root.toggled(); } }
+}
+
 export component Caption inherits Rectangle {
     in property <string> shape;
+    in property <bool> enabled: true;
     in property <string> label;
     in property <bool> danger;
     callback clicked;
@@ -375,7 +410,7 @@ export component Caption inherits Rectangle {
     accessible-action-default => { root.clicked(); }
     Glyph { side: 16px; stroke-width: 1.1px; stroke: root.danger && touch.has-hover ? white : Look.ink; commands: root.shape; }
     touch := TouchArea {
-        clicked => { Tip.hide(); root.clicked(); }
+        clicked => { Tip.hide(); if (root.enabled) { root.clicked(); } }
         changed has-hover => {
             if (root.label != "") {
                 if (self.has-hover) {
@@ -392,8 +427,11 @@ export component TabView inherits Rectangle {
     in property <TabInfo> info;
     in property <length> full;
     in property <bool> aimed;
+    in property <bool> alone;
     callback picked;
     callback closed;
+    callback carried(length, length);
+    callback dropped;
     property <bool> closing: info.closing;
     property <bool> moving;
     property <duration> born;
@@ -426,9 +464,16 @@ export component TabView inherits Rectangle {
         background: root.info.active ? Look.pane : touch.has-hover ? Look.nav : transparent;
         animate background { duration: Look.soft; }
         touch := TouchArea {
-            enabled: !root.closing;
-            clicked => { root.picked(); }
+            property <bool> carrying;
+            enabled: !root.closing && !root.alone;
+            clicked => { if (!self.carrying) { root.picked(); } }
+            moved => {
+                if (self.pressed && (abs(self.mouse-x - self.pressed-x) > 8px || abs(self.mouse-y - self.pressed-y) > 8px)) { self.carrying = true; }
+                if (self.pressed && self.carrying) { root.carried(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+            }
             pointer-event(event) => {
+                if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) { self.carrying = false; }
+                if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) { if (self.carrying) { root.dropped(); } }
                 if (event.button == PointerEventButton.middle && event.kind == PointerEventKind.up) { root.closed(); }
             }
         }

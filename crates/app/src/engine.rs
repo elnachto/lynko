@@ -1,16 +1,23 @@
 use crate::folder::extension;
-use crate::system;
+use crate::{inside, system};
 use lynko_core::{volume, Drive, History, Index, Options};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 const IDLE_AFTER: Duration = Duration::from_secs(60);
 const MOST_FILES: usize = 100;
 const MOST_CHILDREN: usize = 2000;
+const MOST_ASKED: usize = 5000;
+const MOST_TWINS: usize = 40_000;
+const MOST_DOCUMENTS: usize = 60_000;
+const LONGEST_ASK: u64 = 64 * 1024;
+const LEAST_TWIN: u64 = 1 << 20;
+const SETTLE: Duration = Duration::from_secs(120);
 const INSTALLERS: [&str; 6] = ["exe", "msi", "msix", "appx", "iso", "msixbundle"];
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -25,6 +32,8 @@ pub enum Ask {
     Large,
     Modules,
     Search { text: String, limit: usize },
+    Twins,
+    Documents,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -57,12 +66,13 @@ pub struct Engine {
 impl Engine {
     pub fn start(
         owner: isize,
+        quiet: bool,
         ready: impl FnOnce(Result<Answer, String>) + Send + 'static,
         lost: impl FnOnce() + Send + 'static,
     ) -> Self {
         let (calls, waiting) = channel::<Call>();
         std::thread::spawn(move || {
-            let opened = system::start_engine(owner).and_then(|(reader, mut writer)| {
+            let opened = system::start_engine(owner, quiet).and_then(|(reader, mut writer)| {
                 let mut reader = BufReader::new(reader);
                 let first = exchange(&mut reader, &mut writer, &Ask::Pulse)?;
                 Ok((reader, writer, first))
@@ -105,68 +115,144 @@ fn exchange(reader: &mut impl BufRead, writer: &mut impl Write, ask: &Ask) -> io
     Ok(serde_json::from_str(&line)?)
 }
 
-fn data_folder() -> Option<PathBuf> {
+pub fn data_folder() -> Option<PathBuf> {
     if let Some(folder) = std::env::var_os("LYNKO_DATA") {
         return Some(PathBuf::from(folder));
     }
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Lynko"))
 }
 
-pub fn run(line: &str) -> io::Result<()> {
-    let (reader, writer) = system::join_window(line)?;
-    let data = data_folder().filter(|folder| std::fs::create_dir_all(folder).is_ok());
-    let options = Options {
-        data,
-        adjust: true,
-        reindex: false,
-    };
-    let origins = match std::env::var("LYNKO_DRIVES") {
+fn places() -> Vec<String> {
+    match std::env::var("LYNKO_DRIVES") {
         Ok(list) if cfg!(not(windows)) => list.split(',').map(String::from).collect(),
         _ => volume::fixed_drives(),
-    };
-    serve(BufReader::new(reader), writer, &origins, &options)
+    }
 }
 
-fn serve(reader: impl BufRead, mut writer: impl Write, origins: &[String], options: &Options) -> io::Result<()> {
-    let opened: Vec<io::Result<Drive>> = std::thread::scope(|scope| {
-        let threads: Vec<_> = origins
-            .iter()
-            .map(|origin| scope.spawn(|| Drive::open(origin, options).map(|(drive, _)| drive)))
-            .collect();
-        threads.into_iter().filter_map(|thread| thread.join().ok()).collect()
-    });
-    let mut problems = Vec::new();
-    let mut drives = Vec::new();
-    for (origin, drive) in origins.iter().zip(opened) {
-        match drive {
-            Ok(drive) => drives.push(drive),
-            Err(error) => problems.push(format!("{origin} {error}")),
-        }
-    }
-    let drives = Arc::new(drives);
-    let caretaker = Arc::clone(&drives);
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(5));
-        for drive in caretaker.iter() {
-            drive.go_idle(IDLE_AFTER);
-            drive.maintain(IDLE_AFTER);
-        }
-    });
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
-        let Ok(ask) = serde_json::from_str::<Ask>(&line) else { break };
-        let mut answer = reply(&drives, ask);
-        answer.problems.extend(problems.iter().cloned());
-        let mut text = serde_json::to_string(&answer)?;
-        text.push('\n');
-        if writer.write_all(text.as_bytes()).and_then(|()| writer.flush()).is_err() {
-            break;
-        }
-    }
-    for drive in drives.iter() {
-        drive.go_idle(Duration::ZERO);
-    }
+pub fn run(line: &str) -> io::Result<()> {
+    let (reader, writer) = system::join_window(line)?;
+    let hub = Arc::new(Hub::open(data_folder()));
+    hub.look_after();
+    hub.serve(BufReader::new(reader), writer)?;
+    hub.rest();
     Ok(())
+}
+
+struct Hub {
+    drives: Vec<Drive>,
+    problems: Vec<String>,
+}
+
+impl Hub {
+    fn open(data: Option<PathBuf>) -> Self {
+        let options = Options {
+            data: data.filter(|folder| std::fs::create_dir_all(folder).is_ok()),
+            adjust: true,
+            reindex: false,
+        };
+        let origins = places();
+        let opened: Vec<io::Result<Drive>> = std::thread::scope(|scope| {
+            let threads: Vec<_> = origins
+                .iter()
+                .map(|origin| scope.spawn(|| Drive::open(origin, &options).map(|(drive, _)| drive)))
+                .collect();
+            threads.into_iter().filter_map(|thread| thread.join().ok()).collect()
+        });
+        let mut hub = Self {
+            drives: Vec::new(),
+            problems: Vec::new(),
+        };
+        for (origin, drive) in origins.iter().zip(opened) {
+            match drive {
+                Ok(drive) => hub.drives.push(drive),
+                Err(error) => hub.problems.push(format!("{origin} {error}")),
+            }
+        }
+        hub
+    }
+
+    fn look_after(self: &Arc<Self>) {
+        let hub = Arc::clone(self);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(5));
+            for drive in &hub.drives {
+                drive.go_idle(IDLE_AFTER);
+                drive.maintain(IDLE_AFTER);
+            }
+        });
+    }
+
+    fn rest(&self) {
+        for drive in &self.drives {
+            drive.go_idle(Duration::ZERO);
+        }
+    }
+
+    fn serve(&self, mut reader: impl BufRead, mut writer: impl Write) -> io::Result<()> {
+        while let Some(ask) = hear(&mut reader)? {
+            let mut answer = reply(&self.drives, ask);
+            answer.problems.extend(self.problems.iter().cloned());
+            let mut text = serde_json::to_string(&answer)?;
+            text.push('\n');
+            if writer.write_all(text.as_bytes()).and_then(|()| writer.flush()).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn hear(reader: &mut impl BufRead) -> io::Result<Option<Ask>> {
+    let mut line = String::new();
+    if reader.take(LONGEST_ASK).read_line(&mut line).is_err() || !line.ends_with('\n') {
+        return Ok(None);
+    }
+    Ok(serde_json::from_str::<Ask>(&line).ok())
+}
+
+static READER: Mutex<Option<Arc<Hub>>> = Mutex::new(None);
+static READER_DATA: OnceLock<PathBuf> = OnceLock::new();
+
+fn reader() -> Option<Arc<Hub>> {
+    let mut hub = READER.lock().ok()?;
+    if hub.is_none() {
+        let opened = Arc::new(Hub::open(READER_DATA.get().cloned()));
+        opened.look_after();
+        *hub = Some(opened);
+    }
+    hub.clone()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn open_reader(data: PathBuf) {
+    let known = std::fs::read_dir(&data)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|file| file.path().extension().is_some_and(|extension| extension == "index"));
+    let _ = READER_DATA.set(data);
+    std::thread::spawn(move || {
+        if known {
+            std::thread::sleep(SETTLE);
+        }
+        reader();
+    });
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn close_reader() {
+    if let Ok(hub) = READER.lock() {
+        if let Some(hub) = hub.as_ref() {
+            hub.rest();
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn answer_window(from: Reader, to: Writer) {
+    if let Some(hub) = reader() {
+        let _ = hub.serve(BufReader::new(from), to);
+    }
 }
 
 fn reply(drives: &[Drive], ask: Ask) -> Answer {
@@ -186,11 +272,13 @@ fn reply(drives: &[Drive], ask: Ask) -> Answer {
             rows: Vec::new(),
             ..deleted(&histories, "", 1)
         },
-        Ask::Deleted { text, limit } => deleted(&histories, &text, limit),
+        Ask::Deleted { text, limit } => deleted(&histories, &text, limit.min(MOST_ASKED)),
         Ask::Folder { path, .. } => measured(&indexes, &path),
         Ask::Large => large(&indexes),
         Ask::Modules => modules(&indexes),
-        Ask::Search { text, limit } => search(&indexes, &histories, &text, limit),
+        Ask::Search { text, limit } => search(&indexes, &histories, &text, limit.min(MOST_ASKED)),
+        Ask::Twins => twins(&indexes),
+        Ask::Documents => documents(&indexes),
     }
 }
 
@@ -317,6 +405,48 @@ fn large(indexes: &[&Index]) -> Answer {
     sum(rows)
 }
 
+fn twins(indexes: &[&Index]) -> Answer {
+    let files: Vec<_> = indexes
+        .iter()
+        .flat_map(|index| index.same_size(LEAST_TWIN, yours).into_iter().map(move |(entry, size)| (index, entry, size)))
+        .collect();
+    let mut times: HashMap<u64, usize> = HashMap::new();
+    for (.., size) in &files {
+        *times.entry(*size).or_default() += 1;
+    }
+    let mut found: Vec<_> = files.into_iter().filter(|(.., size)| times[size] > 1).collect();
+    found.sort_by_key(|(.., size)| (std::cmp::Reverse(size * (times[size] as u64 - 1)), *size));
+    found.truncate(MOST_TWINS);
+    let rows: Vec<Row> = found.into_iter().map(|(index, entry, size)| row(index, entry, size)).collect();
+    Answer {
+        count: rows.len(),
+        rows,
+        ..Default::default()
+    }
+}
+
+fn documents(indexes: &[&Index]) -> Answer {
+    let mut rows: Vec<(bool, Row)> = Vec::new();
+    for (endings, code) in [(&inside::DOCUMENTS[..], false), (&inside::CODE[..], true)] {
+        for index in indexes {
+            let found = index.files_ending(endings, |path| yours(path) && !made_by_tools(path));
+            rows.extend(found.into_iter().map(|entry| (code, row(index, entry, index.size(entry)))));
+        }
+    }
+    rows.sort_by_key(|(code, row)| (*code, std::cmp::Reverse(row.date)));
+    rows.truncate(MOST_DOCUMENTS);
+    Answer {
+        count: rows.len(),
+        rows: rows.into_iter().map(|(_, row)| row).collect(),
+        ..Default::default()
+    }
+}
+
+pub fn made_by_tools(path: &str) -> bool {
+    let folders = ["node_modules", "target", "site-packages", "__pycache__", "venv"];
+    path.split(['\\', '/']).any(|part| folders.iter().any(|folder| part.eq_ignore_ascii_case(folder)))
+}
+
 fn modules(indexes: &[&Index]) -> Answer {
     let mut rows = Vec::new();
     for index in indexes {
@@ -383,6 +513,14 @@ mod tests {
     fn hides_what_only_the_drive_uses() {
         assert!(internal("C:\\$LogFile"));
         assert!(!internal("C:\\$Recycle.Bin") && !internal("C:\\web\\$a") && !internal("C:\\Users"));
+    }
+
+    #[test]
+    fn hears_only_short_and_known_questions() {
+        let heard = |text: &str| hear(&mut text.as_bytes()).unwrap();
+        assert!(matches!(heard("\"Large\"\n"), Some(Ask::Large)));
+        assert!(heard("").is_none() && heard("\"Large\"").is_none() && heard("\"Erase\"\n").is_none());
+        assert!(heard(&format!("{}\n", "x".repeat(1 << 17))).is_none());
     }
 
     #[test]
